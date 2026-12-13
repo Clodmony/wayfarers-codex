@@ -79,9 +79,9 @@ if [ $UNINSTALL = 1 ]; then
   fi
   for f in $FILES wayfarers_codex.log proton-log; do rm -f "$DIR/$f"; done
   rm -rf "${DIR:?}/$ME3_WIN" "${DIR:?}/proton-logs"
-  # The maps, the walking paths, the item list and the icons are made from
-  # your game files and are rebuilt on the next start.
-  for m in map map-underground map-dlc paths icons; do
+  # The maps, the walking paths, the dungeons' floor plans, the item list and
+  # the icons are made from your game files and are rebuilt on the next start.
+  for m in map map-underground map-dlc paths dungeons icons; do
     rm -rf "${DIR:?}/$DATA/$m" "${DIR:?}/$DATA/$m.partial"
   done
   rm -f "$DIR/$DATA/items.json" "$DIR/$DATA/items.json.partial"

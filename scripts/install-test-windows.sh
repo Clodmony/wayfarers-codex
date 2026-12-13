@@ -153,9 +153,20 @@ pass "$(grep -qF "path = 'SeamlessCoop/ersc.dll'" "$DIR/wayfarers-codex-coop.me3
 pass "$([[ $before == "$(steam_state)" ]] && echo 1)" "full: Steam's folder and registry entry unchanged"
 # Data the player made, then the installed copy runs again.
 mkdir -p "$DIR/wayfarers_codex/routes" "$DIR/wayfarers_codex/map" "$DIR/wayfarers_codex/map-underground" \
-  "$DIR/wayfarers_codex/map-dlc.partial" "$DIR/wayfarers_codex/paths.partial" "$DIR/wayfarers_codex/icons"
+  "$DIR/wayfarers_codex/map-dlc.partial" "$DIR/wayfarers_codex/paths.partial" "$DIR/wayfarers_codex/dungeons" \
+  "$DIR/wayfarers_codex/dungeons.partial" "$DIR/wayfarers_codex/icons" "$DIR/wayfarers_codex/logbook" "$DIR/wayfarers_codex/explored"
+echo x > "$DIR/wayfarers_codex/dungeons/plans.json"
 echo '{"name":"mine"}' > "$DIR/wayfarers_codex/routes/mine.json"
 echo '[]' > "$DIR/wayfarers_codex/markers.json"
+# Everything else that is the player's.
+for f in state.json config.toml devices.json logbook/slot0.json explored/slot0.json; do
+  echo "# keep $f" > "$DIR/wayfarers_codex/$f"
+done
+player_data() {
+  (cd "$DIR/wayfarers_codex" && sha256sum routes/mine.json markers.json state.json config.toml devices.json \
+    logbook/slot0.json explored/slot0.json 2>&1)
+}
+kept=$(player_data)
 w "$DIR/install.exe" --no-pause > "$C/2.out" 2>&1; echo $? > "$C/2.out.rc"
 pass "$([[ $(rc "$C/2.out") == 0 ]] && has "$C/2.out" Ready. && [[ -f $DIR/wayfarers_codex/routes/mine.json ]] && echo 1)" \
   "full: run again from the installed copy: Ready, data kept"
@@ -163,6 +174,8 @@ pass "$(grep -c 'Made by the Wayfarer' "$prof" | grep -qx 1 && grep -c '^path = 
 run_install "$C/3.out"
 pass "$([[ $(rc "$C/3.out") == 0 ]] && echo 1)" "full: run a third time from the zip: exit $(rc "$C/3.out")"
 run_install "$C/u.out" --uninstall
+pass "$([[ ! -e $DIR/wayfarers_codex/dungeons && ! -e $DIR/wayfarers_codex/dungeons.partial ]] && echo 1)" "full: uninstall removes the dungeons' floor plans"
+pass "$([[ $(player_data) == "$kept" ]] && echo 1)" "full: uninstall keeps routes, markers, logbook, explored maps, settings and devices unchanged"
 pass "$([[ ! -e $DIR/wayfarers_codex.dll && ! -e $DIR/install.exe && ! -e $DIR/wayfarers_codex/map && ! -e $DIR/wayfarers_codex/map-underground \
   && ! -e $DIR/wayfarers_codex/map-dlc.partial && ! -e $DIR/wayfarers_codex/paths.partial && ! -e $DIR/wayfarers_codex/icons && -f $DIR/wayfarers_codex/routes/mine.json && -f $DIR/wayfarers_codex/markers.json ]] && echo 1)" \
   "full: uninstall removes the mod and the map, keeps routes and markers"

@@ -71,7 +71,7 @@ bar and the map's buttons step aside, and come back when it closes.
   finished routes**). **Delete** for the route you follow is at the top of
   the Route tab.
 - **The explored map:** the mod records where your character has been, as
-  squares of 64 m (a quarter of the game's map blocks, the Grid), each
+  squares of 64 m (a quarter of the game's map blocks, the block grid), each
   square you walked through and those within 40 m of your way, on every
   map. The rest of the map is drawn slightly darker; where you have been
   looks as before. Each character has its own (told apart by save slot
@@ -605,7 +605,7 @@ bar and the map's buttons step aside, and come back when it closes.
 - **Position tab:** the raw position values, and the explored map's
   settings (see above).
 - **Follow** keeps the map centred on you (and brings you back to your own
-  map); **Grid** shows the game's map blocks.
+  map); **Block grid** (in the Layers box) shows the game's map blocks.
 
 ## With a controller
 

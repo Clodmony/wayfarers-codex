@@ -250,7 +250,7 @@ function showMapState() {
       ? "The map could not be built from your game files"
       : `The ${MAP_TITLE[failed[0]]} map could not be built from your game files`,
     ...failed.map((n) => `${MAP_TITLE[n]}: ${mapsInfo[n].error || "unknown error"}`),
-    "Routes, markers and the live position still work, without the map picture (tick Grid for the block grid). " +
+    "Routes, markers and the live position still work, without the map picture (tick Block grid in the Layers box for the block grid). " +
       "A game update or damaged game files can cause this: verify the game files in Steam and restart the game.",
   ] : null);
 }

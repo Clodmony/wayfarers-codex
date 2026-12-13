@@ -226,14 +226,28 @@ pass "$([[ ! -e $T/inplace/home/$DEST ]] && ! ls "$mine"/*.before-update* > /dev
 
 # 3. Uninstall: mod gone, map gone, data kept; again: nothing to do.
 mkdir -p "$d/wayfarers_codex/map/0" "$d/wayfarers_codex/map-underground/0" "$d/wayfarers_codex/map-dlc.partial" \
-  "$d/wayfarers_codex/paths" "$d/wayfarers_codex/icons"
+  "$d/wayfarers_codex/paths" "$d/wayfarers_codex/dungeons" "$d/wayfarers_codex/dungeons.partial" "$d/wayfarers_codex/icons"
 echo x > "$d/wayfarers_codex/icons/items-64.png"
 echo x > "$d/wayfarers_codex/map/0/0_0.jpg"
+echo x > "$d/wayfarers_codex/dungeons/plans.json"
+# Everything that is the player's (routes/my-route.json and config.toml are
+# there since case 2).
+mkdir -p "$d/wayfarers_codex/logbook" "$d/wayfarers_codex/explored"
+for f in markers.json state.json devices.json logbook/slot0.json explored/slot0.json; do
+  echo "{\"keep\": \"$f\"}" > "$d/wayfarers_codex/$f"
+done
+player_data() {
+  (cd "$d/wayfarers_codex" && sha256sum routes/my-route.json config.toml markers.json state.json devices.json \
+    logbook/slot0.json explored/slot0.json 2>&1)
+}
+kept=$(player_data)
 run good --uninstall
 pass "$([[ $rc == 0 && ! -e $d/wayfarers_codex.dll && ! -e $d/wayfarers-codex.me3 && ! -e $d/install.sh && ! -e $d/wayfarers_codex/map \
   && ! -e $d/wayfarers_codex/map-underground && ! -e $d/wayfarers_codex/map-dlc.partial && ! -e $d/wayfarers_codex/paths && ! -e $d/wayfarers_codex/icons ]] && echo 1)" \
   "uninstall: mod files, the maps, the walking paths and the icons removed"
-pass "$([[ -f $d/wayfarers_codex/routes/my-route.json ]] && has "$out" "Kept your routes" && echo 1)" "uninstall: routes and settings kept, and said so"
+pass "$([[ ! -e $d/wayfarers_codex/dungeons && ! -e $d/wayfarers_codex/dungeons.partial ]] && echo 1)" "uninstall: the dungeons' floor plans removed"
+pass "$([[ $(player_data) == "$kept" ]] && has "$out" "Kept your routes" && echo 1)" \
+  "uninstall: routes, markers, logbook, explored maps, settings and devices kept unchanged, and said so"
 run good --uninstall
 pass "$([[ $rc == 0 ]] && has "$out" "not installed" && echo 1)" "uninstall twice: nothing to remove"
 

@@ -584,8 +584,8 @@ data.
                 failed.push(format!("{} ({e})", p.display()));
             }
         }
-        // The maps, the walking paths and the icons are made from your game
-        // files and are rebuilt on the next start.
+        // The maps, the walking paths, the dungeons' floor plans and the icons
+        // are made from your game files and are rebuilt on the next start.
         for d in [
             "map",
             "map.partial",
@@ -595,6 +595,8 @@ data.
             "map-dlc.partial",
             "paths",
             "paths.partial",
+            "dungeons",
+            "dungeons.partial",
             "icons",
             "symbols",
             "symbols.partial",

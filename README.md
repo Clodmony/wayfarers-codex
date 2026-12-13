@@ -16,6 +16,8 @@ yet.
 2. **Play:** start Elden Ring with me3 and the mod’s profile ([Play](#play)).
 3. **Open** <http://localhost:47811> on any screen of that PC; for a phone or
    tablet, switch on [LAN access](MANUAL.md#phones-and-tablets-lan-access).
+   It also opens in the Steam overlay’s browser (Shift+Tab or the Steam
+   button) and works [with a controller](MANUAL.md#with-a-controller) there.
 
 ## Screenshots
 
@@ -84,7 +86,8 @@ belong to the game’s owners.
   your game's language, cut from your own game files. Items you pick up
   are marked live. Fine categories, a search over all maps and one switch
   to hide what you have. Spoiler-free mode hides names and icons until
-  you find them.
+  you find them. Plants and materials to gather and ore to mine are
+  listed too.
 - **Merchants:** every merchant on the map with what it sells, from the
   game's own shop rows: the price, how many, what is sold out, and the
   bell bearings' stocks at the Twin Maiden Husks. The search tells who
@@ -101,6 +104,14 @@ belong to the game’s owners.
 - **Places:** Sites of Grace, dungeons, bosses and landmarks on all three
   maps with the game's own map symbols, lit or discovered as in your save,
   searchable, one click to go there.
+- **Quests:** the Quests tab follows every questline of the base game and
+  Shadow of the Erdtree from your save: its NPC, the current step, where
+  the NPCs stand on the map and what the quest rewards. Spoiler-free mode
+  shows only the NPCs you have met.
+- **Travel here:** a Site of Grace you have lit has a “Travel here”
+  button: press it twice and the game travels your character there, by the
+  rules of its own map. Not in co-op (Seamless Co-op included) or other
+  multiplayer.
 - **Quick routes:** press Route on the map and click where you want to go;
   or "Go here" on any item, grace, place or boss, or a right-click
   anywhere on the map.
@@ -365,9 +376,11 @@ Linux:
 ```
 
 (add `--dir <folder>` if you installed elsewhere). This removes the mod,
-the built maps, the walking paths, the item list and the icons.
+the built maps, the walking paths, the item list and the icons. If you set
+Elden Ring's Launch Options in Steam to `steam-launch.sh`, clear them.
 
-Your routes, markers, explored maps, settings and paired devices stay in the data folder;
+Your routes, markers, logbook, explored maps, settings and paired devices
+stay in the data folder;
 delete `%LOCALAPPDATA%\WayfarersCodex` (Windows) or
 `~/.local/share/wayfarers-codex` (Linux) to remove them too. Your game,
 saves, Steam and me3 are never changed.
@@ -432,8 +445,8 @@ The page shows the reason (each map is built on its own; a map tab with ⚠
 could not be built). Usually a game update changed the files or a
 file is damaged: in Steam, Elden Ring > Properties > Installed Files >
 Verify integrity of game files, then start the game again. The position,
-routes and markers work without the map picture (tick Grid for the block
-grid).
+routes and markers work without the map picture (tick **Block grid** in the
+map's **Layers** box for the block grid).
 
 ### "Walking paths could not be built from your game files"
 
@@ -460,8 +473,8 @@ close the other program: on Windows `netstat -ano | findstr :47811` in a
 command prompt shows its process id (the last column; Task Manager >
 Details shows which program that is), on Linux `ss -ltnp | grep 47811`.
 If "Not reachable from the LAN" shows on the Devices tab, another program
-holds the port on the network side; LAN access stays off until it is
-free.
+holds the port on the network side; LAN access stays off until it is free
+and you switch it off and on again (or restart the game).
 
 ### Nothing at all
 
