@@ -197,19 +197,19 @@ fn the_text_and_picture_by_what_tells_of_the_boss() {
             (
                 191,
                 "Godrick's Great Rune",
-                "A Great Rune of the shardbearer Godrick.",
+                "A made-up rune that Godrick left behind.",
                 true,
             ),
             (
                 2950,
                 "Remembrance of the Grafted",
-                "Remembrance of Godrick the Grafted, hewn into the Erdtree.",
+                "A made-up memory of Godrick the Grafted.",
                 true,
             ),
             (
                 300,
                 "Golden Halberd",
-                "Halberd wielded by the Tree Sentinels.",
+                "A made-up pole for the Tree Sentinels.",
                 true,
             ),
             (
@@ -239,14 +239,14 @@ fn the_text_and_picture_by_what_tells_of_the_boss() {
             (
                 8000,
                 "Margit's Shackle",
-                "A shackle that binds the Fell Omen.",
+                "A shackle made up to hold the Fell Omen.",
                 false,
             ),
             (10060, "Dragon Heart", "Heart of a dragon.", true),
             (
                 6000,
                 "Agheel's Flame",
-                "Power of the Flying Dragon Agheel.",
+                "Made-up fire of the Flying Dragon Agheel.",
                 false,
             ),
             (6001, "Dragonfire", "Breath of a flying dragon.", false),
@@ -315,7 +315,7 @@ fn the_text_and_picture_by_what_tells_of_the_boss() {
     assert_eq!(b[&60510].about, None);
     assert_eq!(
         b[&60510].text.as_deref(),
-        Some("A shackle that binds the Fell Omen.")
+        Some("A shackle made up to hold the Fell Omen.")
     );
     // Agheel by his name; Greyll has nothing ("Flying Dragon" is not his).
     assert_eq!(

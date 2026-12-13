@@ -6,12 +6,12 @@
 //! (a fog gate that goes once its boss is beaten, a door that opens, a
 //! lift that moves). The same models placed without one are scenery.
 //!
-//! The models are the game's asset ids; what each one is comes from the
-//! asset names of Smithbox (GPL-3.0). Ladders are also read from the
-//! events (stage 47): an asset the scripts register as a ladder
-//! (`2009:00`, RegisterLadder) is one whatever its model (the Realm of
-//! Shadow's catacombs and forges have ladder models of their own the list
-//! did not name).
+//! The models are the game's asset ids; what each one is was identified
+//! with the help of Smithbox's asset name list (facts only, nothing
+//! copied). Ladders are also read from the events (stage 47): an asset the
+//! scripts register as a ladder (`2009:00`, RegisterLadder) is one
+//! whatever its model (the Realm of Shadow's catacombs and forges have
+//! ladder models of their own the list did not name).
 
 use std::collections::HashSet;
 

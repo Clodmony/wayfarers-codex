@@ -209,7 +209,7 @@ pub(crate) fn names() -> Names {
         (1190, Some("%null%")),
     ]);
     let goods_caption = fmg(&[
-        (10100, Some("Shard from a stone.\r\nUsed in smithing.")),
+        (10100, Some("A made-up pebble.\r\nFor made-up forging.")),
         (8920, Some("[ERROR]")),
         // An item no pickup gives: not in the list.
         (9999, Some("Never listed")),
@@ -573,7 +573,7 @@ fn a_mod_text_file_that_lacks_texts_is_completed_from_the_game() {
     assert_eq!(n.place(30000), Some("Tombsward Catacombs"));
     assert_eq!(
         n.text(1, 10100).and_then(|t| t.caption).as_deref(),
-        Some("Shard from a stone.\nUsed in smithing.")
+        Some("A made-up pebble.\nFor made-up forging.")
     );
     // Nothing left to add the second time; a whole copy adds nothing.
     let mut again = n.clone();
@@ -697,7 +697,7 @@ fn items_carry_their_icons_and_the_games_texts() {
         f.texts.get("1:10100"),
         Some(&ItemText {
             info: Some("Strengthens armaments to +3".into()),
-            caption: Some("Shard from a stone.\nUsed in smithing.".into()),
+            caption: Some("A made-up pebble.\nFor made-up forging.".into()),
         })
     );
     assert_eq!(
@@ -1282,7 +1282,7 @@ fn game_texts() -> crate::GameTexts {
     put(
         24,
         fmg(&[
-            (10100, Some("Shard from a stone.\r\nUsed in smithing.")),
+            (10100, Some("A made-up pebble.\r\nFor made-up forging.")),
             (8920, Some("[ERROR]")),
             (9999, Some("Never listed")),
         ]),

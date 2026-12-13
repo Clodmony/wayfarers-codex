@@ -186,20 +186,20 @@ fn names() -> Names {
     }
     n.arts_captions.insert(
         115,
-        "Skill: Square Off\n\nThis skill starts with the sword held level.".into(),
+        "Skill: Square Off\n\nA made-up skill that begins with a level blade.".into(),
     );
     n.arts.insert(1177, "Corpse Piler".into());
     n.weapon_effects
-        .insert(6501, "Causes blood loss buildup (<?bleedATKpwr?>)".into());
+        .insert(6501, "Raises made-up bleeding (<?bleedATKpwr?>)".into());
     n.goods_effects
-        .insert(20720, "Easily found everywhere in the Lands Between".into());
+        .insert(20720, "Grows all over the made-up country".into());
     for (id, text) in [
         (60015, "Straight Sword"),
         (60145, "Medium Shield"),
         (61000, "Sorcery"),
         (62001, "Heavy"),
         (11351, "Gewicht"),
-        (63000, "Usable on swords, axes, and\nhammers"),
+        (63000, "Made up for blades, picks, and\nclubs"),
     ] {
         n.menu.insert(id, text.to_string());
     }
@@ -346,7 +346,7 @@ fn a_longsword_s_attack_scaling_and_skill() {
     assert_eq!(s.name, "Square Off");
     assert_eq!(
         s.text.as_deref(),
-        Some("This skill starts with the sword held level.")
+        Some("A made-up skill that begins with a level blade.")
     );
     assert_eq!(s.fp, Some([Some(0), Some(6), Some(8)]));
     assert_eq!(f.stats.by_kind["weapon"], 1);
@@ -418,7 +418,7 @@ fn a_weapon_s_own_skill_and_passive_effect() {
     let f = facts(&[(2, 9040000)]);
     let r = &f.items["2:9040000"];
     assert_eq!((r.skill, r.skill_fixed), (Some(1177), true));
-    assert_eq!(r.fx, vec!["Causes blood loss buildup".to_string()]);
+    assert_eq!(r.fx, vec!["Raises made-up bleeding".to_string()]);
     assert_eq!(r.atk, Some([76, 0, 76, 0, 0]));
     assert_eq!(
         r.scl.as_ref().map(|s| s.join(",")).as_deref(),
@@ -472,7 +472,7 @@ fn armour_talismans_spells_ashes_and_goods() {
     assert_eq!(rowa.kind, "goods");
     assert_eq!(
         rowa.note.as_deref(),
-        Some("Easily found everywhere in the Lands Between")
+        Some("Grows all over the made-up country")
     );
     assert_eq!(rowa.crafts, vec!["Rowa Raisin", "Pickled Turtle Neck"]);
     assert_eq!((rowa.held, rowa.stored), (Some(999), Some(999)));
@@ -490,7 +490,7 @@ fn armour_talismans_spells_ashes_and_goods() {
     );
     assert_eq!(
         ash.on.as_deref(),
-        Some("Usable on swords, axes, and hammers")
+        Some("Made up for blades, picks, and clubs")
     );
     assert_eq!(f.skills[&100].fp, Some([Some(20), None, None]));
     // An item the params do not know has no facts.
@@ -582,7 +582,7 @@ fn a_boss_s_text_and_picture() {
         "2:18050000".into(),
         ItemText {
             info: None,
-            caption: Some("Halberd wielded by the Tree Sentinels.".into()),
+            caption: Some("A made-up pole for the Tree Sentinels.".into()),
         },
     );
     let f = build(&params(), &detail(), &names(), &l);

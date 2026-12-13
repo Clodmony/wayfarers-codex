@@ -426,6 +426,69 @@ the tests and find your way around the code is in
 [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome:
 <https://github.com/Clodmony/wayfarers-codex>.
 
+## Credits
+
+Thank you to the people behind these projects and pages. Naming them here
+does not mean that they endorse or support this mod.
+
+What the mod runs on, ships with or works beside:
+
+- [me3](https://github.com/garyttierney/me3) (garyttierney): the mod loader
+  that starts the game with the mod.
+- [fromsoftware-rs](https://github.com/vswarte/fromsoftware-rs) (vswarte):
+  Rust bindings to the game's structures, built into the DLL.
+- [Leaflet](https://leafletjs.com): the map library of the page.
+- [Seamless Co-op](https://www.nexusmods.com/eldenring/mods/510) (LukeYui):
+  the mod works beside it; it is not included.
+- [ModEngine 2](https://github.com/soulsmods/ModEngine2) (soulsmods): the mod
+  also reads its configuration to find your other mods.
+- Many Rust crates: `THIRD-PARTY-NOTICES.txt` in each release lists those
+  linked into the mod, with their licences.
+
+References used while building it; apart from the parts named above, their
+code is not in the mod:
+
+- [Map for Goblins DLL](https://github.com/VirusAlex/ERR-MapForGoblins-DLL)
+  (VirusAlex, from Gacsam's
+  [Goblin-ERR](https://github.com/Gacsam/Goblin-ERR)): how the game stores
+  gathered pickups.
+- [Smithbox](https://github.com/vawser/Smithbox) (vawser): which map assets
+  are doors, ladders and lifts, and the layout of navigation files.
+- [SoulsFormats](https://github.com/JKAnderson/SoulsFormats) (JKAnderson) and
+  [SoulsFormatsNEXT](https://github.com/soulsmods/SoulsFormatsNEXT)
+  (soulsmods): facts about the game's file formats.
+- [Paramdex](https://github.com/soulsmods/Paramdex) (soulsmods): what fields
+  of the game's parameter tables mean.
+- [EMEDF](https://soulsmods.github.io/emedf/er-emedf.html) (soulsmods): what
+  the instructions of the game's event scripts do.
+- [fsvfs](https://github.com/Dasaav-dsv/fsvfs) (Dasaav-dsv) and
+  [erdb](https://github.com/EldenRingDatabase/erdb) (EldenRingDatabase):
+  finding the map tiles and other files in the game's archives.
+- [ER-Save-Editor](https://github.com/ClayAmore/ER-Save-Editor) (ClayAmore)
+  and the
+  [Elden Ring Save Manager documentation](https://elden-ring-save-manager.readthedocs.io/en/main/):
+  the layout of the save file.
+- [fxr](https://github.com/EvenTorset/fxr) (EvenTorset): the field names of
+  the game's effect files.
+- [ER_Route_tracker](https://github.com/Sully-/ER_Route_tracker) (Sully-) and
+  [fromsoft-formats](https://github.com/Kalmarv/fromsoft-formats) (Kalmarv):
+  ideas.
+- [Rodan's Juicy Elden Ring Doc](https://docs.google.com/spreadsheets/d/1evpDLAfi1b3cYfGilDtMWXDvynwyN_lbX1chnSSR7Uk/edit):
+  a list of character model ids, for naming enemies.
+- The wikis of [Elden Ring Reforged](https://err.fandom.com/wiki/ELDEN_RING_Reforged_Wiki)
+  and the site of [The Convergence](https://www.convergencemod.com): how
+  large mods are set up.
+- Guides and wikis, for questlines, dungeons and enemy names: the
+  [Elden Ring Wiki on wiki.gg](https://eldenring.wiki.gg) (the page also links
+  to it), [Fextralife](https://eldenring.wiki.fextralife.com),
+  [Game8](https://game8.co/games/Elden-Ring),
+  [GamerGuides](https://www.gamerguides.com/elden-ring),
+  [PC Gamer](https://www.pcgamer.com),
+  [GamesRadar](https://www.gamesradar.com) and
+  [Gamepressure](https://www.gamepressure.com/elden-ring/).
+- [Map Genie](https://mapgenie.io/elden-ring): the model for how a game map
+  should feel to use; nothing of it is copied.
+
 ## Licence
 
 MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).

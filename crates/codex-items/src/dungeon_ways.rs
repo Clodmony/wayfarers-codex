@@ -759,7 +759,7 @@ pub const WAYS: &[DungeonWay] = &[
         why: "the ledge lies 15 m over the cavern before the Chief Bloodfiend (navmesh, 0.8 m \
               across); event 43002500 acts on the asset AEG440_151 (43001500) when the player \
               steps into region 43002500 at its edge, the same event as at Belurat Gaol's \
-              drop; guides: descend into the blood-soaked pool to reach the Chief Bloodfiend",
+              drop; guides: the Chief Bloodfiend is reached by going down into the pool of blood",
     },
 ];
 

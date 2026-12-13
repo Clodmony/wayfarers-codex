@@ -41,9 +41,9 @@ pub const STEPS: &[Join] = &[
     // cliffs below the Ancestral Woods, each landing farther out than the
     // drop rule's 2.2 m. The first is 13.3 m down and 7.3 m out; the
     // second, off the lower ledges' foot, is 6.3 m down and 5.6 m out.
-    // Nothing else leads to the lake; the guides' way: "reach this boss
-    // from the Ancestral Woods Site of Grace by carefully dropping down
-    // from above" (Fextralife, Dragonkin Soldier).
+    // Nothing else leads to the lake. The guides go the same way: start
+    // at the Ancestral Woods grace and climb down to the boss with care
+    // (Fextralife, Dragonkin Soldier).
     Join::plain(
         MapName::Underground,
         [5064.0, 6681.5, -225.5],
@@ -251,9 +251,9 @@ pub const WAYS: &[Way] = &[
     // part (AEG257_001_0500, the academy's only one of that model) has no
     // entity id: no script runs it, it turns on its own, so neither the
     // lift events nor the ladder list know it. The navmesh has its two
-    // landings 27.6 m above each other and nothing between; the way is
-    // the guides' ("jump on the platform and ride it to the top",
-    // Fextralife's Raya Lucaria walkthrough). Without it the whole upper
+    // landings 27.6 m above each other and nothing between; the guides
+    // use it the same way, stepping on and letting it carry them up
+    // (Fextralife's Raya Lucaria walkthrough). Without it the whole upper
     // academy (the Schoolhouse, the Debate Parlor, the Red Wolf, the
     // Grand Library, Rennala) is only reached by dropping from it.
     over(
@@ -269,10 +269,10 @@ pub const WAYS: &[Way] = &[
     // back up). On the way down the player jumps off onto a rocky
     // platform (325 m: the Avionette Soldier Ashes) and back on. The
     // navmesh has the lift's stops in its column (370.2, 302.2, 265.0 m)
-    // and nothing between; the way is the guides' (Fextralife: Longtail
-    // Cat Talisman, "board the lift, descend using the lift"; Avionette
-    // Soldier Ashes, "jump off the lift early onto a rocky platform";
-    // Academy of Raya Lucaria, "ride the lift back to the top").
+    // and nothing between; the guides use it the same way (Fextralife:
+    // Longtail Cat Talisman, taking the lift down; Avionette Soldier
+    // Ashes, hopping off part-way onto a ledge of rock; Academy of Raya
+    // Lucaria, going back up on it).
     over(
         LinkKind::Lift,
         [1927.2, 4958.8, 370.2],
@@ -291,10 +291,10 @@ pub const WAYS: &[Way] = &[
     // Cliffs above Deeproot (stage 50d). The two blocks' ground lies 9 m
     // apart there (679 m and 670.5 m), on two maps; nothing else leads to
     // the cliffs and the climb below them, which leads only down. The
-    // way is the guides' ("roll into the southeastern wall to reveal a
-    // hidden passage with a chest", "roll into the wall behind the chest
-    // to reveal yet another hidden passage and the Root-Facing Cliffs
-    // grace", Fextralife, Deeproot Depths).
+    // guides know the same way: a roll at the south-east wall opens a
+    // hidden passage with a chest in it, and a second roll, behind that
+    // chest, opens another to the Root-Facing Cliffs grace (Fextralife,
+    // Deeproot Depths).
     Way {
         kind: LinkKind::Descent,
         from: (MapName::Overworld, [4640.8, 3425.2, 679.0]),
