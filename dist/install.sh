@@ -25,13 +25,17 @@
 #   - on an update, keeps the mods you added to the two profiles
 #     ([[packages]] and [[natives]] entries). If a profile holds something
 #     else of yours, the old one is kept beside it (<name>.me3.before-update)
-#     and you are told what to add again.
+#     and you are told what to add again. A copy of those entries stays in
+#     the data folder (wayfarers_codex/profile-mods), so they come back even
+#     when a new zip was unpacked over the folder first.
 # It only reads Steam's files and never changes them, nor the game folder,
 # nor me3's settings. Running it again is safe: it updates the mod files and
 # leaves your data alone.
 set -u
 
 SUPPORTED_VERSIONS="2.7.2.0 2.7.2.1"
+# This release (the crates' version; scripts/check-versions.py checks it).
+CODEX_VERSION=0.5.5
 ME3_TESTED=0.13.0
 # me3's release archive of ME3_TESTED (me3-linux-amd64.tar.gz), for --steam.
 ME3_TESTED_SHA256=f31579deebf75b4702059694b664bdd8917c4773ab0c266715ca8f92e1e93fc1
@@ -40,6 +44,8 @@ PORT=47811
 FILES="wayfarers_codex.dll wayfarers-codex.me3 wayfarers-codex-coop.me3 README.md MANUAL.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt install.sh steam-launch.sh"
 ME3_WIN=me3-win
 DATA=wayfarers_codex
+# The copies of the player's entries in the profiles, in the data folder.
+RECORDS=profile-mods
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wayfarers-codex"
@@ -90,6 +96,8 @@ if [ $UNINSTALL = 1 ]; then
   rm -f "$DIR/$DATA/quests.json" "$DIR/$DATA/quests.json.partial"
   rm -f "$DIR/$DATA/details.json" "$DIR/$DATA/details.json.partial"
   rm -rf "${DIR:?}/$DATA/symbols" "${DIR:?}/$DATA/symbols.partial"
+  # The copies of the mods added to the profiles go with the profiles.
+  rm -rf "${DIR:?}/$DATA/$RECORDS"
   echo "Removed Wayfarer’s Codex from $DIR."
   echo "If you set Elden Ring's Launch Options in Steam to steam-launch.sh, clear them."
   if [ -d "$DIR/$DATA" ] && [ -n "$(ls -A "$DIR/$DATA" 2> /dev/null)" ]; then
@@ -251,8 +259,70 @@ $(printf '%s\n' "$3" | sed 's/^/             /')
 "
 }
 
+# The copy of the player's entries in the profile <name>: an unpacked zip
+# replaces the profiles but never the data folder. The DLL keeps it on every
+# start, install.exe as this script does (crates/codex-core/src/profile.rs).
+record_of() {  # <name>
+  printf '%s/%s/%s/%s.txt' "$DIR" "$DATA" "$RECORDS" "$1"
+}
+
+# Prints the entries to put back into the profile <file>, named <name>: the
+# copy's, when the profile holds nothing of the player's and looks reset by
+# an update (the copy is of another release, or the profile is not newer
+# than the copy; a player's own edit makes it newer). Their paths go to the
+# file $KEPT names.
+restore_due() {  # <file> <name>
+  local file=$1 rec ver coop=0 out
+  rec=$(record_of "$2")
+  case $2 in *-coop.me3) coop=1 ;; esac
+  [ -f "$file" ] && [ -f "$rec" ] || return 0
+  ver=$(sed -n 's/^# version //p' "$rec" | head -1)
+  [ -n "$ver" ] || return 0
+  [ "$ver" != "$CODEX_VERSION" ] || [ ! "$file" -nt "$rec" ] || return 0
+  out="$DIR/$2.check"
+  rm -f "$out.report"
+  COOP_PROFILE=$coop REPORT="$out.report" KEPT=/dev/null player_entries "$file" > "$out" || return 1
+  if [ -s "$out" ] || [ -s "$out.report" ]; then
+    rm -f "$out" "$out.report"
+    return 0
+  fi
+  COOP_PROFILE=$coop REPORT="$out.report" KEPT="$KEPT" player_entries "$rec" > "$out" || return 1
+  [ -s "$out.report" ] || cat "$out"
+  rm -f "$out" "$out.report"
+}
+
+# Keeps the copy in step with the profile <name> as now written: its
+# entries, or no copy when it has none. One that cannot be read safely
+# leaves the copy alone.
+remember() {  # <name>
+  local name=$1 rec coop=0 out="$DIR/$1.remember"
+  rec=$(record_of "$name")
+  case $name in *-coop.me3) coop=1 ;; esac
+  rm -f "$out.report"
+  COOP_PROFILE=$coop REPORT="$out.report" KEPT=/dev/null player_entries "$DIR/$name" > "$out" || { rm -f "$out"; return 0; }
+  if grep -q 'could not be read safely' "$out.report" 2> /dev/null; then
+    :
+  elif [ -s "$out" ]; then
+    {
+      printf '# The mods you added to %s, as Wayfarer’s Codex last saw them.\n' "$name"
+      printf '# If an update replaces the profile, they are put back from here.\n'
+      printf '# Change the profile, not this file.\n'
+      printf '# version %s\n' "$CODEX_VERSION"
+      cat "$out"
+    } > "$out.text"
+    if ! cmp -s "$out.text" "$rec"; then
+      mkdir -p "$DIR/$DATA/$RECORDS" && cp -f "$out.text" "$rec.new" && mv -f "$rec.new" "$rec" \
+        || note "could not keep a copy of your entries in $name ($rec)."
+    fi
+  else
+    rm -f "$rec"
+  fi
+  rm -f "$out" "$out.report" "$out.text"
+}
+
 # Puts the new profile $DIR/<name>.new in place, with the player's entries of
-# the profile it replaces.
+# the profile it replaces, or of the data folder's copy if an unpacked zip
+# replaced it already.
 install_profile() {  # <name>
   local name=$1 new="$DIR/$1.new" coop=0
   case $name in *-coop.me3) coop=1 ;; esac
@@ -267,7 +337,16 @@ install_profile() {  # <name>
     fi
     rm -f "$new.add" "$new.report" "$new.kept"
   fi
+  rm -f "$new.kept"
+  KEPT="$new.kept" restore_due "$DIR/$name" "$name" > "$new.add" \
+    || { echo "install.sh: cannot read $DIR/$name; it is unchanged" >&2; exit 1; }
+  if [ -s "$new.add" ]; then
+    cat "$new.add" >> "$new"
+    ok "$name: put back your own entries, which the unpacked zip had replaced: $(tr '\n' ' ' < "$new.kept" | sed 's/ $//')"
+  fi
+  rm -f "$new.add" "$new.kept"
   mv -f "$new" "$DIR/$name" || { echo "install.sh: cannot write $DIR/$name" >&2; exit 1; }
+  remember "$name"
 }
 
 # --- copy the mod -----------------------------------------------------------
@@ -293,11 +372,11 @@ echo "  data folder (map, routes, markers, settings): $DIR/$DATA"
 echo
 echo "Checking your setup:"
 
-if [ $SAME = 0 ]; then
-  cp -f "$SRC/wayfarers-codex.me3" "$DIR/wayfarers-codex.me3.new" \
-    || { echo "install.sh: cannot write $DIR/wayfarers-codex.me3" >&2; exit 1; }
-  install_profile wayfarers-codex.me3
-fi
+# (Run from the install folder this is the folder's own profile, which
+# keeps its entries; install_profile still puts back what a zip took out.)
+cp -f "$SRC/wayfarers-codex.me3" "$DIR/wayfarers-codex.me3.new" \
+  || { echo "install.sh: cannot write $DIR/wayfarers-codex.me3" >&2; exit 1; }
+install_profile wayfarers-codex.me3
 
 # --- Steam and the game -------------------------------------------------------
 

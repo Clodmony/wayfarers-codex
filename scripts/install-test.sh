@@ -315,6 +315,9 @@ pass "$([[ $? == 0 && -f $T/custom/mods/codex/wayfarers_codex.dll && -d $T/custo
 #     written anew.
 cp -r "$SRC" "$T/newer"
 for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do sed -i '2i # newer release' "$T/newer/$f"; done
+sed -i 's/^CODEX_VERSION=.*/CODEX_VERSION=9.9.9/' "$T/newer/install.sh"
+# Dated as a release zip's files are when unpacked.
+touch -d '2020-01-01 12:00' "$T/newer"/*
 # The natives' paths, then the packages (id=path), of a profile.
 entries() {  # <profile>
   python3 -I -c '
@@ -421,6 +424,105 @@ printf 'profileVersion = "v1"\n\n[[packages]]\npath = """\nmod"""\n' > "$p"
 newer_run inline
 pass "$([[ $rc == 0 ]] && cmp -s "$p" "$T/newer/wayfarers-codex.me3" && [[ -f $p.before-update.3 ]] && has "$out" "could not be read safely" && echo 1)" \
   "a string over lines: kept as a copy, nothing carried ($rc)"
+
+# 13. Unpacking a newer zip over an install (the README's update without the
+#     installer) replaces the profiles. A copy of the player's entries in the
+#     data folder (kept by the DLL on every start, and by the installers)
+#     brings them back. ($T/newer is the newer release: another version.)
+# What unzip does: the release's files over the folder, with their dates.
+unzip_over() {  # <folder> <release folder>
+  cp -p "$2"/* "$1/"
+}
+copy_of() { echo "$1/wayfarers_codex/profile-mods/$2.txt"; }
+
+# 13a. A first unpack, no installer: both profiles load our DLL, and
+#      nothing is kept for the player yet.
+first=$T/first/Games/wayfarers-codex
+mkdir -p "$first"
+unzip -q "$ZIP" -d "$T/first/zip"
+cp -p "$T/first/zip/wayfarers-codex"/* "$first/"
+pass "$([[ $(entries "$first/wayfarers-codex.me3") == 'wayfarers_codex.dll' \
+  && $(entries "$first/wayfarers-codex-coop.me3") == 'SeamlessCoop/ersc.dll wayfarers_codex.dll' && ! -e $first/wayfarers_codex ]] && echo 1)" \
+  "first unpack: both profiles ready as they are, nothing else written"
+
+# 13b. An install, mods added to both profiles, seen once (a start of the
+#      game, or here the installed install.sh, keeps the copy).
+layout unzipped game me3
+run unzipped
+d=$T/unzipped/home/$DEST
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do added >> "$d/$f"; done
+env -i HOME="$T/unzipped/home" PATH="$T/unzipped/bin:/usr/bin:/bin" LANG=C.UTF-8 bash "$d/install.sh" > "$T/unzipped/out.seen" 2>&1
+ok_copy=1
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do
+  c=$(copy_of "$d" "$f")
+  [[ -f $c ]] && grep -q '^# version ' "$c" && has "$c" "C:\\\\mods\\\\second.dll" && has "$c" "# My UI mod" || ok_copy=0
+done
+pass "$ok_copy" "unzip over: the player's entries of both profiles are kept in the data folder"
+mods_text=$(cat "$d/wayfarers-codex.me3")
+
+# 13c. The newer zip unpacked over it, no installer: the profiles are the
+#      release's, the copies are untouched (the DLL puts them back on its
+#      first start: unit tests and the game run cover that part).
+copies=$(sha256sum "$(copy_of "$d" wayfarers-codex.me3)" "$(copy_of "$d" wayfarers-codex-coop.me3)")
+unzip_over "$d" "$T/newer"
+pass "$(cmp -s "$d/wayfarers-codex.me3" "$T/newer/wayfarers-codex.me3" \
+  && [[ $(sha256sum "$(copy_of "$d" wayfarers-codex.me3)" "$(copy_of "$d" wayfarers-codex-coop.me3)") == "$copies" ]] && echo 1)" \
+  "unzip over: the zip replaced the profiles, the copies in the data folder are untouched"
+
+# 13d. Then the installer, from the unpacked folder itself: the entries are
+#      back, after the newer release's text, and said so.
+env -i HOME="$T/unzipped/home" PATH="$T/unzipped/bin:/usr/bin:/bin" LANG=C.UTF-8 bash "$d/install.sh" > "$T/unzipped/out.after" 2>&1
+rc=$?
+out=$T/unzipped/out.after
+ok_text=1
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do
+  [[ $(cat "$d/$f") == "$(cat "$T/newer/$f"; added)" ]] || ok_text=0
+done
+pass "$([[ $rc == 0 ]] && has "$out" "wayfarers-codex.me3: put back your own entries, which the unpacked zip had replaced: ui-mod C:/mods/second.dll" \
+  && has "$out" "wayfarers-codex-coop.me3: put back your own entries" && echo 1)" "unzip over, then the installer there: says what it put back ($rc)"
+pass "$ok_text" "unzip over, then the installer there: both profiles are the newer release's with the player's lines"
+pass "$(grep -qx '# version 9.9.9' "$(copy_of "$d" wayfarers-codex.me3)" && ! ls "$d"/*.before-update* > /dev/null 2>&1 && echo 1)" \
+  "unzip over, then the installer there: the copies name the newer release, no .before-update"
+sums=$(cd "$d" && sha256sum *.me3)
+env -i HOME="$T/unzipped/home" PATH="$T/unzipped/bin:/usr/bin:/bin" LANG=C.UTF-8 bash "$d/install.sh" > "$T/unzipped/out.again" 2>&1
+pass "$([[ $? == 0 && $(cd "$d" && sha256sum *.me3) == "$sums" ]] && ! has "$T/unzipped/out.again" "put back" && echo 1)" \
+  "unzip over, then the installer twice: nothing added twice"
+
+# 13e. The older zip unpacked over it again (a step back), then the
+#      installer from another folder: back too.
+unzip_over "$d" "$SRC"
+run unzipped
+pass "$([[ $rc == 0 ]] && has "$out" "wayfarers-codex.me3: put back your own entries" \
+  && [[ $(cat "$d/wayfarers-codex.me3") == "$(cat "$SRC/wayfarers-codex.me3"; added)" ]] && echo 1)" \
+  "unzip over, then the installer from the zip's folder: put back ($rc)"
+
+# 13f. The same zip unpacked again over it (same release): its files are
+#      older than the copy, so the entries come back.
+unzip_over "$d" "$SRC"
+run unzipped
+pass "$([[ $rc == 0 ]] && has "$out" "wayfarers-codex.me3: put back your own entries" \
+  && [[ $(cat "$d/wayfarers-codex.me3") == "$(cat "$SRC/wayfarers-codex.me3"; added)" ]] && echo 1)" \
+  "the same zip unpacked again: put back ($rc)"
+
+# 13g. The player removes their entries on purpose (here: all of the plain
+#      profile's): they stay removed, now and after the next update.
+sleep 1
+cp "$SRC/wayfarers-codex.me3" "$d/wayfarers-codex.me3"
+run unzipped
+pass "$([[ $rc == 0 ]] && ! has "$out" "wayfarers-codex.me3: put back" && cmp -s "$d/wayfarers-codex.me3" "$SRC/wayfarers-codex.me3" \
+  && [[ ! -e $(copy_of "$d" wayfarers-codex.me3) && -f $(copy_of "$d" wayfarers-codex-coop.me3) ]] && echo 1)" \
+  "removed on purpose: not put back, its copy dropped, the co-op profile's kept ($rc)"
+unzip_over "$d" "$T/newer"
+run unzipped
+pass "$([[ $rc == 0 ]] && cmp -s "$d/wayfarers-codex.me3" "$SRC/wayfarers-codex.me3" \
+  && [[ $(cat "$d/wayfarers-codex-coop.me3") == "$(cat "$SRC/wayfarers-codex-coop.me3"; added)" ]] && echo 1)" \
+  "removed on purpose, then an unzip over and the installer: still removed; the co-op profile's mods back ($rc)"
+
+# 13h. Uninstall takes the copies with the profiles; the player's data stays.
+echo '{"keep": true}' > "$d/wayfarers_codex/markers.json"
+run unzipped --uninstall
+pass "$([[ $rc == 0 && ! -e $d/wayfarers_codex/profile-mods && -f $d/wayfarers_codex/markers.json ]] && echo 1)" \
+  "uninstall: the copies go with the profiles, markers kept ($rc)"
 
 echo "outputs: $T/<case>/out.N"
 exit $failed

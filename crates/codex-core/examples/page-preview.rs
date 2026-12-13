@@ -145,6 +145,19 @@ fn main() {
     if std::env::var("PREVIEW_PLATFORM").as_deref() == Ok("windows") {
         hub.set_platform(Platform::Windows);
     }
+    // Our me3 profiles as the DLL keeps them on a start: PREVIEW_PROFILES is
+    // a folder with the profiles and their data folder (wayfarers_codex).
+    if let Some(dir) = std::env::var_os("PREVIEW_PROFILES").map(PathBuf::from) {
+        let (report, lines) = codex_core::profile::on_start(
+            &dir,
+            &dir.join("wayfarers_codex"),
+            codex_core::profile::VERSION,
+        );
+        for line in lines {
+            println!("{line}");
+        }
+        hub.set_report("profiles", report);
+    }
     let store = Store::open(&data_dir);
     for problem in store.view().problems {
         println!("data problem: {problem}");

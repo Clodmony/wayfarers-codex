@@ -386,6 +386,71 @@ newer_install "$C/4.out"
 pass "$([[ $(rc "$C/4.out") == 0 ]] && cmp -s "$p" "$C/newer/wayfarers-codex.me3" && [[ -f $p.before-update.3 ]] && has "$C/4.out" 'could not be read safely' && echo 1)" \
   "a string over lines: kept as a copy, nothing carried ($(rc "$C/4.out"))"
 
+# 7. Unpacking a newer zip over the install folder (the README's update
+#    without the installer) replaces its profiles; me3's folder's are not
+#    in the zip. A copy of the player's entries in the data folder (kept by
+#    the DLL on every start and by the installers) brings them back.
+copy_of() { echo "$DIR/wayfarers_codex/profile-mods/$1.txt"; }
+unzip_over() {  # <release folder>: its files over the install folder, with their dates
+  cp -p "$1"/* "$DIR/"
+}
+case_setup unzipped game me3
+newer_release
+touch -d '2020-01-01 12:00' "$C/newer"/*
+# A first unpack is ready as it is.
+pass "$([[ $(entries "$SRC/wayfarers-codex.me3") == 'wayfarers_codex.dll' && $(entries "$SRC/wayfarers-codex-coop.me3") == 'SeamlessCoop/ersc.dll|wayfarers_codex.dll' ]] && echo 1)" \
+  "first unpack: both profiles of the zip ready as they are"
+run_install "$C/1.out"
+DIR="$(LOCAL)/WayfarersCodex"
+P=$(ME3_PROFILES)
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do added >> "$DIR/$f"; added >> "$P/$f"; done
+installed_run "$C/2.out"
+ok_copy=1
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do
+  c=$(copy_of "$f")
+  [[ -f $c ]] && grep -q '^# version ' "$c" && grep -qF 'C:\\mods\\second.dll' "$c" || ok_copy=0
+done
+pass "$([[ $(rc "$C/2.out") == 0 && $ok_copy == 1 && ! -e $P/wayfarers_codex ]] && echo 1)" \
+  "unzip over: the player's entries of the install folder's profiles kept in the data folder"
+copies=$(sha256sum "$(copy_of wayfarers-codex.me3)" "$(copy_of wayfarers-codex-coop.me3)")
+me3_sums=$(sha256sum "$P"/wayfarers-*.me3)
+unzip_over "$C/newer"
+pass "$(cmp -s "$DIR/wayfarers-codex.me3" "$C/newer/wayfarers-codex.me3" && [[ $(sha256sum "$(copy_of wayfarers-codex.me3)" "$(copy_of wayfarers-codex-coop.me3)") == "$copies" \
+  && $(sha256sum "$P"/wayfarers-*.me3) == "$me3_sums" ]] && echo 1)" \
+  "unzip over: the zip replaced the folder's profiles; the copies and me3's profiles untouched"
+installed_run "$C/3.out"
+ok_text=1
+for f in wayfarers-codex.me3 wayfarers-codex-coop.me3; do
+  [[ $(cat "$DIR/$f") == "$(cat "$C/newer/$f"; added)" ]] || ok_text=0
+done
+pass "$([[ $(rc "$C/3.out") == 0 && $(grep -c 'put back your own entries, which the unpacked zip had replaced: ui-mod C:/mods/second.dll' "$C/3.out") == 2 ]] && echo 1)" \
+  "unzip over, then install.exe there: says what it put back in both profiles ($(rc "$C/3.out"))"
+pass "$([[ $ok_text == 1 && $(entries "$P/wayfarers-codex.me3") == "$OURS|C:\\mods\\second.dll|ui-mod=ui-mod" ]] && no_copy "$DIR" "$P" && echo 1)" \
+  "unzip over, then install.exe there: the newer profiles with the player's lines; me3's keep theirs"
+sums=$(sha256sum "$DIR"/*.me3)
+installed_run "$C/4.out"
+pass "$([[ $(rc "$C/4.out") == 0 && $(sha256sum "$DIR"/*.me3) == "$sums" ]] && ! has "$C/4.out" 'put back' && echo 1)" \
+  "unzip over, then install.exe twice: nothing added twice"
+# Another release's copy (as one made by an older version), the zip's
+# profile changed since: the release's version tells it was an update.
+unzip_over "$SRC"
+touch "$DIR/wayfarers-codex.me3"
+sed -i 's/^# version .*/# version 0.0.1/' "$(copy_of wayfarers-codex.me3)"
+newer_install "$C/5.out"
+pass "$([[ $(rc "$C/5.out") == 0 ]] && has "$C/5.out" 'wayfarers-codex.me3: put back your own entries' \
+  && [[ $(cat "$DIR/wayfarers-codex.me3") == "$(cat "$C/newer/wayfarers-codex.me3"; added)" ]] && echo 1)" \
+  "unzip over, then install.exe from the zip's folder: a copy of another version is put back ($(rc "$C/5.out"))"
+# Removed on purpose (all of the plain profile's): stays removed.
+sleep 1
+cp "$C/newer/wayfarers-codex.me3" "$DIR/wayfarers-codex.me3"
+touch "$DIR/wayfarers-codex.me3"
+installed_run "$C/6.out"
+pass "$([[ $(rc "$C/6.out") == 0 ]] && ! has "$C/6.out" 'wayfarers-codex.me3: put back' && cmp -s "$DIR/wayfarers-codex.me3" "$C/newer/wayfarers-codex.me3" \
+  && [[ ! -e $(copy_of wayfarers-codex.me3) && -f $(copy_of wayfarers-codex-coop.me3) ]] && echo 1)" \
+  "removed on purpose: not put back, its copy dropped, the co-op profile's kept ($(rc "$C/6.out"))"
+run_install "$C/u.out" --uninstall
+pass "$([[ $(rc "$C/u.out") == 0 && ! -e $DIR/wayfarers_codex/profile-mods ]] && echo 1)" "uninstall: the copies go with the profiles"
+
 for p in "$T"/*/pfx; do WINEPREFIX=$p wineserver -k 2> /dev/null; done
 desktop_guard_check "all cases (after wineserver -k)" || { echo "FAIL  stopped by the desktop guard"; exit 3; }
 desktop_guard_end

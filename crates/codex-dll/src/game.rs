@@ -3,7 +3,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -770,6 +770,19 @@ impl FrameState {
     }
 }
 
+/// The mods the player added to our me3 profiles next to the DLL: an
+/// unpacked zip replaces the profiles, so a copy is kept in the data folder
+/// and put back when one comes back without them (`codex_core::profile`).
+/// Returns `/api/profiles`: what was put back, for the page's notice.
+fn keep_profiles(dir: &Path) -> String {
+    use codex_core::profile;
+    let (report, lines) = profile::on_start(dir, &dir.join(crate::map::DATA_DIR), profile::VERSION);
+    for line in &lines {
+        log(line);
+    }
+    report
+}
+
 fn start(hmodule: usize) {
     if let Some(dir) = module_dir(hmodule) {
         let _ = DLL_DIR.set(dir);
@@ -825,6 +838,8 @@ fn start(hmodule: usize) {
             lan.device_count()
         ));
         hub.attach_lan(lan);
+        // Before the page can ask (/api/profiles).
+        hub.set_report("profiles", keep_profiles(dir));
     }
     serve(hub.clone());
     if let Some(dir) = DLL_DIR.get() {

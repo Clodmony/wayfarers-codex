@@ -172,8 +172,12 @@ Then start that profile.
 (`unzip -o wayfarers-codex-<version>-linux.zip -d ~/.local/share/`). Your
 data folder `wayfarers_codex/` (routes, markers, logbook, explored maps,
 settings, paired devices, built maps) is kept: the zip holds none of it.
-The mod's files are replaced, the two shipped profiles too, so keep your
-own changes (co-op, other mods) in a profile with a name of your own.
+The zip replaces the two shipped profiles. If you added mods to them, the first
+start of the new version puts those mods back, and the map page asks you to
+restart the game once so they load. Keep other changes to a shipped profile
+in a copy with a name of your own. Coming from 0.5.5 or older, which kept no
+copy yet: use the installer for this update, or save the lines you added
+before unpacking.
 
 **Uninstall:** delete the folder. That removes your data with it; copy
 `wayfarers_codex/` elsewhere first to keep your routes and logbook.
@@ -218,9 +222,13 @@ Then double-click that profile.
 **Update:** close the game, extract the new zip into the same place
 (`C:\Games`) and let it replace the files. Your data folder
 `wayfarers_codex\` (routes, markers, logbook, explored maps, settings,
-paired devices, built maps) is kept: the zip holds none of it. The two
-shipped profiles are replaced too, so keep your own changes (co-op, other
-mods) in a profile with a name of your own.
+paired devices, built maps) is kept: the zip holds none of it. The zip
+replaces the two shipped profiles. If you added mods to them, the first
+start of the new version puts those mods back, and the map page asks you to
+restart the game once so they load. Keep other changes to a shipped profile
+in a copy with a name of your own. Coming from 0.5.5 or older, which kept no
+copy yet: use the installer for this update, or save the lines you added
+before unpacking.
 
 **Uninstall:** delete the folder. That removes your data with it; copy
 `wayfarers_codex\` elsewhere first to keep your routes and logbook.
@@ -236,7 +244,8 @@ Windows). You do not need it. What it adds:
 - **Seamless Co-op:** fills in the co-op profile's `ersc.dll` path when
   Seamless Co-op is in the game folder;
 - **updates:** run the new release's installer; your data stays, and the
-  mods you added to the two shipped profiles are kept;
+  mods you added to the two shipped profiles are kept, with no restart
+  needed;
 - on Linux, sets up **Steam's Play button** (`--steam`, needed for
   controllers with Steam Input, see [Play](#play));
 - on Windows, puts two profiles into me3's profile folder, so
@@ -269,6 +278,13 @@ own entries), the installer keeps the old profile beside it
 (`wayfarers-codex.me3.before-update`) and tells you what to add again. This
 works the same on Windows (`install.exe`), where the copies in the install
 folder and in me3's profile folder each keep their own additions.
+
+A copy of your added entries stays in the data folder
+(`wayfarers_codex/profile-mods/`) and is updated every time the game starts
+with the mod or the installer runs. If a new zip replaced a profile, the
+installer or the next start puts the entries back from that copy, so it
+does not matter whether you unpack first or run the installer first.
+Entries you removed yourself stay removed.
 
 ## Checking the download
 

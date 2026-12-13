@@ -17,6 +17,7 @@ pub mod logbook;
 pub mod navigate;
 pub mod order;
 pub mod paths;
+pub mod profile;
 pub mod selftest;
 pub mod server;
 pub mod store;

@@ -196,10 +196,16 @@ printf '[lan]\nenabled = false\n' > "$OUT/lan-data/config.toml"
 start_preview "$OUT/lan-data"
 run lan "$OUT/lan-data" || status=1
 stop_preview
-# As on Windows, with a data folder that cannot be written.
-mkdir -p "$OUT/ro-data"
+# As on Windows, with a data folder that cannot be written. Beside it, our
+# profiles as a newer zip unpacked over them left them, with the copy of the
+# player's mods an older release kept (stage 58): the start puts them back.
+mkdir -p "$OUT/ro-data" "$OUT/profiles/wayfarers_codex/profile-mods"
 chmod 555 "$OUT/ro-data"
-PREVIEW_PLATFORM=windows start_preview "$OUT/ro-data"
+cp "$ROOT/dist/wayfarers-codex.me3" "$ROOT/dist/wayfarers-codex-coop.me3" "$OUT/profiles/"
+touch -d '2020-01-01 12:00' "$OUT/profiles"/*.me3
+printf "# version 0.0.1\n\n[[packages]]\nid = 'ui'\npath = 'mods/ui-mod'\n" \
+  > "$OUT/profiles/wayfarers_codex/profile-mods/wayfarers-codex.me3.txt"
+PREVIEW_PROFILES=$OUT/profiles PREVIEW_PLATFORM=windows start_preview "$OUT/ro-data"
 run windows "$OUT/ro-data" || status=1
 stop_preview
 chmod 755 "$OUT/ro-data"

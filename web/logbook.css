@@ -10,9 +10,8 @@ body.lb-viewing .maptabs, body.lb-viewing .map-tools { visibility: hidden; }
 body.lb-viewing #panel-toggle { visibility: hidden; }
 main { position: relative; }
 
-.logbook { position: absolute; inset: 0; z-index: 1050; overflow: auto; overscroll-behavior: contain; background: var(--bg);
+.logbook { position: absolute; inset: 0; z-index: 1050; overflow: auto; overscroll-behavior: contain; background: var(--bg); overflow-anchor: none;
   scroll-padding-top: 56px; scrollbar-width: thin; scrollbar-color: #53646b transparent; container: logbook / inline-size; }
-.lb-scroll-hold { position: absolute; top: 0; left: 0; width: 1px; visibility: hidden; pointer-events: none; }
 .logbook-inner { max-width: 1184px; margin: 0 auto; padding: 0 28px 20px; }
 @media (min-width: 1500px) { .logbook-inner { max-width: 1320px; } }
 .logbook h3 { font: 650 19px/1.25 var(--sans); color: var(--text); margin: 0; font-weight: 600; }
@@ -36,11 +35,13 @@ main { position: relative; }
 .lb-note .pill { margin-right: auto; }
 
 .lb-card { background: var(--panel); border: 1px solid var(--line); border-radius: 13px; padding: 22px; margin-bottom: 18px; min-width: 0; }
-.lb-overview-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.6fr); gap: 18px; margin-bottom: 18px; align-items: start; }
-.lb-two-columns { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 18px; margin-bottom: 18px; align-items: start; }
-.lb-overview-grid > .lb-card, .lb-two-columns > .lb-card { margin-bottom: 0; }
-.lb-overview-grid:has(> .lb-card[hidden]), .lb-two-columns:has(> .lb-card[hidden]) { grid-template-columns: minmax(0, 1fr); }
-.lb-overview-grid:not(:has(> .lb-card:not([hidden]))), .lb-two-columns:not(:has(> .lb-card:not([hidden]))) { margin-bottom: 0; }
+/* The half-width blocks flow into the gaps (stage 59): logbook-view.js puts
+   each into the shorter column, where there are two; --lb-first is the first
+   one's share. */
+.lb-flow { --lb-columns: 2; --lb-first: 0.45; }
+.lb-flow.lb-flowing { position: relative; margin-bottom: 18px; }
+.lb-flowing > .lb-card { position: absolute; left: 0; margin: 0; width: calc((100% - 18px) * var(--lb-first)); }
+.lb-flowing > .lb-card[data-col="1"] { left: calc((100% - 18px) * var(--lb-first) + 18px); width: calc((100% - 18px) * (1 - var(--lb-first))); }
 .lb-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
 .lb-section-heading h3 { margin-top: 4px; }
 .lb-section-heading > span { flex: none; font-size: 11px; }
@@ -310,8 +311,7 @@ button.lb-boss-name { min-height: 0; flex: 0 1 auto; color: var(--text); }
    the map and its own window lay out alike. Sizes for fingers stay by the
    screen's (below). */
 @container logbook (max-width: 950px) {
-  .lb-overview-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
-  .lb-two-columns { grid-template-columns: minmax(0, 1fr); }
+  .lb-flow { --lb-first: 0.47; }
   .lb-kill-list { grid-template-columns: minmax(0, 1fr); }
   .lb-chart-grid { gap: 15px; }
   .lb-chart + .lb-chart:not(.lb-heat) { padding-left: 15px; }
@@ -330,7 +330,7 @@ button.lb-boss-name { min-height: 0; flex: 0 1 auto; color: var(--text); }
   .lb-section-nav { margin: 0 -14px; padding: 0 14px; }
   .lb-section-nav a { min-height: 44px; font-size: 11px; display: flex; align-items: center; padding: 0; }
   .lb-note { padding: 12px 0; row-gap: 5px; }
-  .lb-overview-grid, .lb-two-columns { grid-template-columns: minmax(0, 1fr); gap: 14px; margin-bottom: 14px; }
+  .lb-flow { --lb-columns: 1; }
   .lb-card { padding: 18px; margin-bottom: 14px; }
   .lb-character { padding: 0; }
   .lb-character-intro { padding: 18px; }

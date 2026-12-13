@@ -1901,6 +1901,12 @@ async function windows() {
   check("/api/data says the data folder cannot be written", !!d.folder_error, d.folder_error || "");
   check("page notice: routes and markers cannot be saved", await a.waitFor(`!document.getElementById("notice").hidden
     && document.getElementById("notice-text").textContent.includes("Your routes and markers cannot be saved")`, 5000));
+  check("page notice: the mods an unpacked zip took out of a profile were put back, restart",
+    await a.waitFor(`document.getElementById("notice-text").textContent.includes("Your other mods were put back into the profile")
+      && document.getElementById("notice-text").textContent.includes("wayfarers-codex.me3 and with it the mods you added: mods/ui-mod")
+      && document.getElementById("notice-text").textContent.includes("Restart the game to load them.")`, 5000));
+  check("the profile has the player's package back, after ours",
+    readFileSync(join(outDir, "profiles", "wayfarers-codex.me3"), "utf8").endsWith("path = 'wayfarers_codex.dll'\n\n[[packages]]\nid = 'ui'\npath = 'mods/ui-mod'\n"));
   check("the live position still shows", (await text(a, "#status")) === "Tracking");
   const saved = await a.eval(`api("POST", "/api/routes", { name: "Unsaved" }).then(() => "saved", (e) => String(e))`);
   check("saving a route fails with a message, no crash", saved !== "saved", saved);
@@ -5289,7 +5295,7 @@ function logbookFixture() {
     since_unix_ms: day1,
     totals: state.forgotAll ? { play_seconds: 0, walked_m: 0, ridden_m: 0, deaths: 0, kills: 0, bosses_defeated: 0, graces_lit: 0, items_picked: 0, quests_done: 0,
       explored_pct: { overworld: 0, underground: 0, dlc: 0 } } : {
-      play_seconds: 123456, walked_m: 84211.5, ridden_m: 40210, deaths: state.events.filter((e) => e.kind === "death").length,
+      play_seconds: state.playSeconds ?? 123456, walked_m: 84211.5, ridden_m: 40210, deaths: state.events.filter((e) => e.kind === "death").length,
       kills: state.kills.filter((k) => !k.critter).reduce((n, k) => n + k.count, 0),
       critters: state.kills.filter((k) => k.critter).reduce((n, k) => n + k.count, 0),
       bosses_defeated: 1, graces_lit: 1, items_picked: 15, quests_done: 1,
@@ -5523,6 +5529,131 @@ async function lbCard(a, st, jpeg) {
   await a.eval(`document.querySelector('#lb-detail-options input[data-visible="figure"]').click(); 0`);
   check("logbookfix: card: and shows it again", await a.waitFor(`!$("lb-figure").hidden`, 2000));
   await a.clickSel("#lb-done-layout");
+  await a.eval(`$("logbook").scrollTop = 0; 0`);
+}
+
+// The blocks flow into the gaps (stage 59). Measured from the flow's own
+// top left: each block's place, and the room to what follows.
+const LB_FLOW = `(() => { const box = $("lb-flow"), at = box.getBoundingClientRect();
+  const cards = [...box.children].filter((c) => !c.hidden).map((c) => { const r = c.getBoundingClientRect();
+    return { id: c.id, x: Math.round(r.left - at.left), y: Math.round(r.top - at.top), b: Math.round(r.bottom - at.top), w: Math.round(r.width) }; });
+  let next = box.nextElementSibling;
+  while (next && next.hidden) next = next.nextElementSibling;
+  return { two: box.classList.contains("lb-flowing"), width: Math.round(at.width), height: Math.round(at.height),
+    after: Math.round(next.getBoundingClientRect().top - at.bottom), cards }; })()`;
+// Two columns, each block right under the one above it (18 px) and in the
+// column that ended highest when its turn came; the next full-width block
+// under the longer column.
+function lbFlowOk(f) {
+  if (!f.two || f.cards.length < 2) return false;
+  const columns = [...new Set([0, ...f.cards.map((c) => c.x)])];
+  if (columns.length !== 2) return false;
+  const next = new Map(columns.map((x) => [x, 0]));
+  for (const c of f.cards) {
+    if (Math.abs(c.y - next.get(c.x)) > 2 || c.y > Math.min(...next.values()) + 2) return false;
+    next.set(c.x, c.b + 18);
+  }
+  return Math.abs(f.height - Math.max(...f.cards.map((c) => c.b))) <= 2 && Math.abs(f.after - 18) <= 2;
+}
+async function lbFlow(a, jpeg) {
+  const size = (width) => a.call("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+  const settled = async () => { await sleep(600); return a.eval(LB_FLOW); };
+  await a.eval(`$("logbook").scrollTop = 0; $("lb-equipment").open = false; 0`);
+  for (const width of [1280, 1600]) {
+    await size(width);
+    const f = await settled();
+    check(`logbookfix: blocks: at ${width} px two columns, no gap under either that the next block could fill`, lbFlowOk(f)
+      && f.cards.map((c) => c.id).join() === "lb-character,lb-totals,lb-regions,lb-bosses", JSON.stringify(f));
+    await jpeg(a, `logbook-flow-${width}.jpg`, `Desktop, ${width} px: the blocks in two columns, each under the shorter one`);
+  }
+  await size(1280);
+  const closed = await settled();
+  await a.eval(`$("lb-equipment").open = true; 0`);
+  const open = await settled();
+  check("logbookfix: blocks: a fold opened: they close up anew, none over another", lbFlowOk(open) && open.cards[0].b > closed.cards[0].b,
+    JSON.stringify({ closed, open }));
+  await a.eval(`$("lb-equipment").open = false; 0`);
+  check("logbookfix: blocks: and closed again", lbFlowOk(await settled()));
+  // The reader's place: at the regions, what is above them grows.
+  await a.eval(`$("logbook").scrollTop += $("lb-regions").getBoundingClientRect().top - $("logbook").getBoundingClientRect().top - 60; 0`);
+  await a.mouse("mouseMoved", 3, 3);
+  const before = await a.eval(`Math.round($("lb-regions").getBoundingClientRect().top)`);
+  await a.eval(`$("lb-totals").append(el("div", { id: "lb-test-grow", style: "height: 700px" })); 0`);
+  const grown = await settled();
+  check("logbookfix: blocks: a block grown: the next ones go where there is room, the one read stays put", lbFlowOk(grown)
+    && Math.abs((await a.eval(`Math.round($("lb-regions").getBoundingClientRect().top)`)) - before) <= 2,
+  `${before} / ${await a.eval(`Math.round($("lb-regions").getBoundingClientRect().top)`)} ${JSON.stringify(grown)}`);
+  await a.eval(`$("lb-test-grow").remove(); $("logbook").scrollTop = 0; 0`);
+  await settled();
+  const tick = (ids) => a.eval(`for (const id of ${JSON.stringify(ids)}) document.querySelector('#lb-section-options input[data-visible="' + id + '"]').click(); 0`);
+  await a.clickSel("#lb-customize");
+  await a.waitFor(`!$("lb-customizer").hidden`);
+  await tick(["totals"]);
+  const three = await settled();
+  check("logbookfix: blocks: one hidden: the rest fill its place", lbFlowOk(three) && three.cards.length === 3, JSON.stringify(three));
+  await tick(["regions", "bosses"]);
+  const one = await settled();
+  check("logbookfix: blocks: one left: the whole width", !one.two && one.cards.length === 1 && one.cards[0].w === one.width && Math.abs(one.after - 18) <= 2,
+    JSON.stringify(one));
+  await tick(["totals", "regions", "bosses"]);
+  await a.clickSel("#lb-done-layout");
+  await a.eval(`$("logbook").scrollTop = 0; 0`);
+  check("logbookfix: blocks: all shown again", lbFlowOk(await settled()));
+}
+
+// Live overviews patch the page (stage 59): with one a second for 10 s,
+// what the pointer rests on stays the same node with its title and tooltip.
+const LB_PUSH = `fetch("/api/logbook", { cache: "no-store" }).then((r) => r.json()).then((ov) => __lbPush.forEach((f) => f(ov)))`;
+async function lbLive(a, st) {
+  let secs = 123456;
+  const push = async () => { st.playSeconds = secs += 60; await a.eval(`${LB_PUSH}.then(() => 0)`); };
+  const hover = async (id) => {
+    await a.mouse("mouseMoved", 3, 3);
+    await a.eval(`$("${id}").scrollIntoView({ block: "center" }); 0`);
+    await sleep(600);
+    const p = await a.eval(`(() => { const r = $("${id}").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    await a.mouse("mouseMoved", p.x, p.y);
+    return a.waitFor(`!$("tip").hidden`, 3000);
+  };
+  for (const [id, block, what] of [["lb-record", "lb-settings", "a Settings hint"], ["lb-fig-right-0", "lb-character", "a hint on the character card"]]) {
+    const tip = await hover(id);
+    await a.eval(`window.__n = $("${id}"); window.__text = $("tip").textContent; window.__changes = 0;
+      window.__watch = new MutationObserver((l) => { __changes += l.length; });
+      __watch.observe($("${block}"), { subtree: true, childList: true, attributes: true, characterData: true }); 0`);
+    const seen = [];
+    for (let i = 0; i < 10; i++) {
+      await push();
+      await sleep(1000);
+      seen.push(await a.eval(`$("${id}") === __n && __n.matches(":hover") && !$("tip").hidden && $("tip").textContent === __text
+        && (__n.tagName === "INPUT" || !!(__n.getAttribute("title") || __n.dataset.tipTitle))`));
+    }
+    const changes = await a.eval(`__watch.disconnect(), __changes`);
+    check(`logbookfix: live: 10 overviews a second apart leave ${what} and its block untouched`, tip && seen.every(Boolean) && changes === 0,
+      `tip ${tip}, ${seen.map(Number).join("")}, ${changes} changes`);
+  }
+  await a.mouse("mouseMoved", 3, 3);
+  await a.eval(`$("logbook").scrollTop = 0; 0`);
+  await sleep(300);
+  await a.eval(`window.__t = $("lb-totals"); window.__v = $("lb-stat-play_seconds").querySelector("strong"); window.__text = __v.textContent;
+    window.__chart = document.querySelector("#lb-chart-level svg"); window.__kinds = [];
+    window.__watch = new MutationObserver((l) => { __kinds.push(...l.map((m) => m.type)); });
+    __watch.observe($("lb-totals"), { subtree: true, childList: true, attributes: true, characterData: true }); 0`);
+  secs += 3600;
+  await push();
+  const r = await a.eval(`(() => { __watch.disconnect(); return { same: $("lb-totals") === __t && $("lb-stat-play_seconds").querySelector("strong") === __v,
+    was: __text, is: __v.textContent, kinds: __kinds.join(), chart: !!__chart && document.querySelector("#lb-chart-level svg") === __chart }; })()`);
+  check("logbookfix: live: the play time changes the number, the totals block and the charts are not built again",
+    r.same && r.was !== r.is && r.kinds === "characterData" && r.chart, JSON.stringify(r));
+  // A new event: the row pointed at stays itself, the new one comes above it.
+  await a.eval(`window.__row = document.querySelector("#lb-events .lb-event-row"); window.__key = __row.dataset.key; 0`);
+  st.events.unshift({ t: Date.UTC(2026, 11, 6, 20, 50), kind: "death", by: "Patch Test Knight", map: "overworld", x: CX, y: CY, region: "Limgrave" });
+  await push();
+  check("logbookfix: live: a new event is added above, the rows there stay themselves", await a.waitFor(`
+    document.querySelector("#lb-events .lb-event-row strong").textContent === "Died to Patch Test Knight"
+    && __row.isConnected && __row.dataset.key === __key && document.querySelectorAll("#lb-events .lb-event-row")[1] === __row`, 5000));
+  st.events.shift();
+  delete st.playSeconds;
+  await a.eval(`${LB_PUSH}.then(() => 0)`);
   await a.eval(`$("logbook").scrollTop = 0; 0`);
 }
 
@@ -5869,6 +6000,8 @@ async function logbookFixPhase() {
   await a.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   check("logbookfix: Escape closes the item, not the logbook", await a.waitFor(`!$("lb-item-dialog").open`, 2000) && await a.eval(`!$("logbook").hidden`));
   await lbCard(a, st, jpeg);
+  await lbFlow(a, jpeg);
+  await lbLive(a, st);
   // Sections: hide one, the bar follows, kept; Show everything.
   await a.clickSel("#lb-customize");
   await a.waitFor(`!$("lb-customizer").hidden`);
@@ -6033,6 +6166,9 @@ async function logbookFixPhase() {
     return document.documentElement.scrollWidth === 390 && v.scrollWidth <= v.clientWidth + 1 && $("lb-totals").getBoundingClientRect().right <= 390
       && $("lb-character").getBoundingClientRect().bottom <= $("lb-totals").getBoundingClientRect().top; })()`),
   await b.eval(`$("logbook").scrollWidth + " / " + $("logbook").clientWidth`));
+  check("phone: the blocks in one column, in their order", await b.eval(`(() => {
+    const r = ["character", "totals", "regions", "bosses"].map((id) => $("lb-" + id).getBoundingClientRect());
+    return !$("lb-flow").classList.contains("lb-flowing") && r.every((c, i) => !i || (Math.abs(c.left - r[0].left) <= 1 && c.top >= r[i - 1].bottom)); })()`));
   check("phone: the character card above the name, smaller tiles, within the screen", await b.eval(`(() => {
     const f = $("lb-figure").getBoundingClientRect(), n = $("lb-character-title").getBoundingClientRect(), t = $("lb-fig-right-0").getBoundingClientRect();
     return f.bottom <= n.top && f.left >= 0 && f.right <= 390 && t.width === 50 && t.height === 50; })()`),
@@ -6135,31 +6271,29 @@ async function logbookPhase() {
     && codexLogbook.logbook.events[0].kind === "death" && document.querySelector("#lb-events .lb-event-row").classList.contains("lb-ev-death")`, 15000),
   await lbText(a, "#lb-stat-deaths strong"));
   // Scrolled to the bottom, a new overview (the game sends one each second)
-  // keeps the reader there: the page used to jump up to the middle.
+  // keeps the reader there: the page used to jump up to the middle. (New
+  // events are listed far above: what is seen stays where it is.)
   await a.eval(`$("logbook").scrollTop = $("logbook").scrollHeight; 0`);
   await sleep(300);
-  const sc0 = await a.eval(`(() => { const v = $("logbook"); const at = v.scrollTop;
-    hooks.logbook.forEach((f) => f(codexLogbook.logbook.overview)); return { at, now: v.scrollTop, max: v.scrollHeight - v.clientHeight }; })()`);
+  const sc0 = await a.eval(`(() => { const v = $("logbook"); const at = v.scrollTop, seen = $("lb-forget-all").getBoundingClientRect().top;
+    hooks.logbook.forEach((f) => f(codexLogbook.logbook.overview)); return { at, seen, now: $("lb-forget-all").getBoundingClientRect().top }; })()`);
   await sleep(1500);
-  const sc1 = await a.eval(`(() => { const v = $("logbook"); return { later: v.scrollTop, max: v.scrollHeight - v.clientHeight }; })()`);
-  check("logbook: at the bottom, a new overview keeps the scroll", sc0.at > 500 && Math.abs(sc0.now - sc0.at) <= 2 && Math.abs(sc1.later - sc0.at) <= 2,
-    JSON.stringify({ ...sc0, ...sc1 }));
-  // Pointing at something with a tooltip: a live overview waits (the chip
-  // stays, so its tooltip does), and comes once the pointer moves off.
+  const sc1 = await a.eval(`$("lb-forget-all").getBoundingClientRect().top`);
+  check("logbook: at the bottom, a new overview keeps the scroll", sc0.at > 500 && Math.abs(sc0.now - sc0.seen) <= 2 && Math.abs(sc1 - sc0.seen) <= 2,
+    JSON.stringify({ ...sc0, sc1 }));
+  // Pointing at something with a tooltip: a live overview leaves it be.
   const push = () => a.eval(`hooks.logbook.forEach((f) => f(codexLogbook.logbook.overview)); 0`);
   await a.eval(`$("lb-equipment").open = true; document.querySelector("#lb-gear .lb-item-chip").scrollIntoView({ block: "center" }); 0`);
   await sleep(300);
-  const chipAt = await a.eval(`(() => { const c = document.querySelector("#lb-gear .lb-item-chip"); c.dataset.mark = "1";
+  const chipAt = await a.eval(`(() => { const c = document.querySelector("#lb-gear .lb-item-chip"); window.__chip = c;
     const r = c.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
   await a.mouse("mouseMoved", chipAt.x, chipAt.y);
   await sleep(200);
   await push();
   await sleep(300);
-  check("logbook: pointing at a chip, a live overview waits (the chip and its tooltip stay)",
-    await a.eval(`document.querySelector("#lb-gear .lb-item-chip")?.dataset.mark === "1"`));
+  check("logbook: pointing at a chip, a live overview keeps the chip (the same node, under the pointer)",
+    await a.eval(`document.querySelector("#lb-gear .lb-item-chip") === __chip && __chip.matches(":hover")`));
   const plain = await a.eval(`(() => { const r = $("lb-character-title").getBoundingClientRect(); return { x: Math.round(r.left + 2), y: Math.round(r.top + r.height / 2) }; })()`);
-  await a.mouse("mouseMoved", plain.x, plain.y);
-  check("logbook: ... and comes once the pointer moves off", await a.waitFor(`document.querySelector("#lb-gear .lb-item-chip")?.dataset.mark !== "1"`, 2000));
   // A fold the reader opened stays open through live overviews.
   await a.eval(`(() => { const d = document.querySelector("#lb-charts details.lb-values"); d.open = true; d.scrollIntoView({ block: "center" }); })()`);
   await a.mouse("mouseMoved", plain.x, plain.y);

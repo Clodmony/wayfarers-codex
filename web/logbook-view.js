@@ -21,6 +21,68 @@
 (() => {
   const body = $("logbook-body");
   const view = $("logbook");
+  // The view's nodes keep their handlers as properties, so that a patch
+  // (below) can hand them to the node that stays.
+  const el = (tag, props = {}, ...children) => {
+    const on = {}, rest = {};
+    for (const [k, v] of Object.entries(props)) (k.startsWith("on") ? on : rest)[k] = v;
+    return Object.assign(window.el(tag, rest, ...children), on);
+  };
+
+  // --- patched, not built again (stage 59) ---------------------------------------------------
+
+  // A live update comes up to once a second. The page is drawn anew off
+  // screen and only what differs is taken over: the nodes stay, and with
+  // them the pointer's hover, its tooltip, the focus and the open folds.
+  // What tells one row of a list from another:
+  const keyOf = (n) => (n.nodeType === 1
+    ? n.id || n.getAttribute("data-key") || n.getAttribute("data-row") || n.getAttribute("data-kill") || n.getAttribute("src") || n.getAttribute("href")
+    : null);
+  // Set by the reader or the page itself, not by the drawing: left alone.
+  const LEFT = new Set(["open", "style", "tabindex", "data-col", "data-tip-title", "aria-describedby"]);
+  function patch(old, now) {
+    if (old.nodeType !== 1) { if (old.data !== now.data) old.data = now.data; return; }
+    if (now.hasAttribute("data-own")) return; // drawn by itself (the charts)
+    const flowing = old.classList.contains("lb-flowing");
+    for (const { name } of [...old.attributes]) if (!now.hasAttribute(name) && !LEFT.has(name)) old.removeAttribute(name);
+    for (const { name, value } of now.attributes) {
+      if (name === "open") continue;
+      // tips.js holds a hovered control's title aside.
+      const to = name === "title" && old.hasAttribute("data-tip-title") ? "data-tip-title" : name;
+      if (old.getAttribute(to) !== value) old.setAttribute(to, value);
+    }
+    if (flowing) old.classList.add("lb-flowing");
+    for (const h of ["onclick", "onchange", "ontoggle"]) old[h] = now[h];
+    put(old, ...now.childNodes);
+    if (old.nodeName === "INPUT") old.checked = now.checked;
+    if (old.nodeName === "OPTION") old.selected = now.selected;
+  }
+  // `box`'s children made to be `nodes` (nodes, and strings as their text).
+  function put(box, ...nodes) {
+    const next = [...nodes].map((n) => (typeof n === "string" ? document.createTextNode(n) : n));
+    const wanted = new Set(next.map(keyOf).filter(Boolean));
+    const keyed = new Map();
+    for (const c of [...box.childNodes]) {
+      const k = keyOf(c);
+      if (!k) continue;
+      if (wanted.has(k) && !keyed.has(k)) keyed.set(k, c); else c.remove();
+    }
+    let at = box.firstChild;
+    for (const n of next) {
+      const k = keyOf(n);
+      const old = k ? keyed.get(k) : at && !keyOf(at) ? at : null;
+      if (old && old.nodeName !== n.nodeName) { // e.g. an empty slot filled
+        if (old === at) at = old.nextSibling;
+        old.remove();
+      }
+      if (old && old.nodeName === n.nodeName) {
+        keyed.delete(k);
+        if (old === at) at = old.nextSibling; else box.insertBefore(old, at);
+        patch(old, n);
+      } else box.insertBefore(n, at);
+    }
+    while (at) { const after = at.nextSibling; at.remove(); at = after; }
+  }
 
   // --- what is shown: sections and single figures, kept in this browser ----------------------
 
@@ -50,24 +112,87 @@
   let regionsAll = false, bossesAll = false, killsAll = false;
   let killSort = "count";
 
+  const markHidden = (root) => {
+    for (const n of [root, ...root.querySelectorAll("[data-section], [data-detail]")]) {
+      const id = n.dataset.section || n.dataset.detail;
+      if (id) n.hidden = hidden.has(id);
+    }
+  };
   function applyHidden() {
-    view.querySelectorAll("[data-section]").forEach((n) => { n.hidden = hidden.has(n.dataset.section); });
-    view.querySelectorAll("[data-detail]").forEach((n) => { n.hidden = hidden.has(n.dataset.detail); });
+    markHidden(view);
     const nav = $("lb-section-nav");
-    nav.textContent = "";
-    for (const [id, label] of Object.entries(SECTIONS)) {
-      if (hidden.has(id)) continue;
-      nav.append(el("a", { href: `#lb-${id}`, textContent: label, onclick: (e) => {
+    put(nav, ...Object.entries(SECTIONS).filter(([id]) => !hidden.has(id)).map(([id, label]) =>
+      el("a", { href: `#lb-${id}`, textContent: label, onclick: (e) => {
         e.preventDefault(); // the address keeps #logbook
         const t = $(`lb-${id}`);
         if (t) t.scrollIntoView({ block: "start" });
-      } }));
-    }
+      } })));
     nav.hidden = !lbModel.ready();
     const allOff = Object.keys(SECTIONS).every((id) => hidden.has(id));
     const quiet = $("lb-all-hidden");
     if (quiet) quiet.hidden = !allOff;
+    flow(false);
   }
+
+  // --- the blocks flow into the gaps (stage 59) ----------------------------------------------
+
+  // The half-width blocks (#lb-flow) are one sequence: on a wide logbook
+  // each goes into the column that ends highest so far. They are only
+  // placed, never moved in the page, so Tab and the reading order stay.
+  // Whether there is room for two columns is the stylesheet's to say
+  // (--lb-columns); in one column the page's own layout does it all.
+  const FLOW_GAP = 18; // as .lb-card's margin
+  const twoColumns = (box) => Number(getComputedStyle(box).getPropertyValue("--lb-columns")) > 1
+    && [...box.children].filter((c) => !c.hidden).length > 1;
+  // `choose`: each block's column anew; else they stay in theirs and only
+  // close up.
+  function flow(choose) {
+    const box = $("lb-flow");
+    if (!box || !box.offsetParent) return;
+    const two = twoColumns(box);
+    box.classList.toggle("lb-flowing", two);
+    const ends = [0, 0];
+    for (const c of box.children) {
+      flowWatch.observe(c);
+      if (!two || c.hidden) { c.style.top = ""; delete c.dataset.col; continue; }
+      if (choose || !c.dataset.col) c.dataset.col = ends[1] < ends[0] ? "1" : "0";
+      const i = Number(c.dataset.col);
+      c.style.top = `${ends[i]}px`;
+      ends[i] += c.offsetHeight + FLOW_GAP;
+    }
+    box.style.height = two ? `${Math.max(...ends) - FLOW_GAP}px` : "";
+  }
+  // The reader's place: what is pointed at, in use or first in sight stays
+  // where it is on the screen through a change above it. (Here, not by the
+  // browser's scroll anchoring, which the placed blocks would mislead.)
+  function keepPlace(change) {
+    const v = view.getBoundingClientRect();
+    const inView = (n) => { if (!n || !body.contains(n)) return false; const r = n.getBoundingClientRect(); return r.height > 0 && r.top >= v.top && r.top < v.bottom; };
+    const rows = view.scrollTop ? [...body.querySelectorAll(".lb-card, .lb-event-row, .lb-kill-list li, tbody tr")].filter(inView)
+      .sort((p, q) => p.getBoundingClientRect().top - q.getBoundingClientRect().top) : [];
+    const marks = (view.scrollTop ? [[...body.querySelectorAll(":hover")].pop(), document.activeElement, ...rows] : [])
+      .filter(inView).map((n) => [n, n.getBoundingClientRect().top]);
+    change();
+    const mark = marks.find(([n]) => n.isConnected && n.getBoundingClientRect().height > 0);
+    const by = mark ? mark[0].getBoundingClientRect().top - mark[1] : 0;
+    if (Math.abs(by) >= 1) view.scrollTop += by;
+  }
+  // A block that grows (live data, a fold, a picture loaded) or a logbook
+  // of another width: the blocks close up before the next frame, so none
+  // lies over another; once the heights have settled, the columns are
+  // chosen again.
+  let settleTimer = 0;
+  const flowWatch = new ResizeObserver(() => {
+    const box = $("lb-flow");
+    if (!box) return;
+    // From one column to two or back changes the blocks' widths: not
+    // within the observer's own turn.
+    if (box.classList.contains("lb-flowing") === twoColumns(box)) keepPlace(() => flow(false));
+    else requestAnimationFrame(() => keepPlace(() => flow(true)));
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => keepPlace(() => flow(true)), 250);
+  });
+  flowWatch.observe(view);
 
   function customizer() {
     const box = $("lb-customizer");
@@ -75,11 +200,12 @@
       if (e.target.checked) hidden.delete(id); else hidden.add(id);
       keepHidden();
       applyHidden();
+      charts();
     } }), ` ${label}`);
     box.textContent = "";
     box.append(
       el("div", { class: "lb-section-heading" }, el("h3", { textContent: HIDDEN[shownAs].title }),
-        el("button", { class: "small", id: "lb-reset-layout", textContent: "Show everything", onclick: () => { hidden.clear(); keepHidden(); customizer(); applyHidden(); } })),
+        el("button", { class: "small", id: "lb-reset-layout", textContent: "Show everything", onclick: () => { hidden.clear(); keepHidden(); customizer(); applyHidden(); charts(); } })),
       el("p", { class: "muted", textContent: HIDDEN[shownAs].text }),
       el("div", { class: "lb-option-grid", id: "lb-section-options" }, ...Object.entries(SECTIONS).map(([id, l]) => opt(id, l))),
       el("details", {}, el("summary", { textContent: "Individual stats & character details" }),
@@ -118,77 +244,40 @@
       el("div", {}, el("span", { class: "eyebrow", textContent: eyebrow }), el("h3", { id, textContent: title })),
       extra || "");
   }
-  const part = (id) => el("div", { id });
+  const part = (id, ...children) => el("div", { id }, ...children);
   const emptyBox = (title, text) => el("div", { class: "lb-empty-box" }, el("h4", { textContent: title }), text ? el("p", { textContent: text }) : "");
 
   function note() {
-    const box = $("lb-note");
     const n = lbModel.note();
-    box.textContent = "";
-    box.append(el("span", { class: `pill ${n.on ? "pill-ok" : "pill-wait"}`, id: "lb-recording", textContent: n.pill }),
-      el("span", { textContent: n.since }), el("span", { id: "lb-live", class: logbook.disconnected ? "bad" : "", textContent: n.live }));
-    if (n.problem) box.append(el("span", { class: "bad", id: "lb-problem", textContent: n.problem }));
+    put($("lb-note"), el("span", { class: `pill ${n.on ? "pill-ok" : "pill-wait"}`, id: "lb-recording", textContent: n.pill }),
+      el("span", { textContent: n.since }), el("span", { id: "lb-live", class: logbook.disconnected ? "bad" : "", textContent: n.live }),
+      ...(n.problem ? [el("span", { class: "bad", id: "lb-problem", textContent: n.problem })] : []));
   }
 
-  // A live update (the overview comes up to once a second while playing,
-  // new events) builds the page again, and what the reader points at or
-  // uses would vanish under them: a tooltip, a bar's value, the heat map's
-  // readout, an open dropdown. Such an update waits until the pointer moves
-  // off it or the focus leaves.
-  let liveWait = null; // "all", "events" or null
-  function inUse() {
-    const hovered = [...view.querySelectorAll(":hover")].pop();
-    if (hovered && body.contains(hovered) && hovered.closest("[title], svg, canvas")) return true;
+  // The charts are drawn whole (SVG and the heat map's canvas): a new
+  // drawing waits while the reader points at one or has its mark focused,
+  // until the pointer moves off or the focus leaves.
+  let chartsWait = false;
+  function inUse(box) {
+    const hovered = [...box.querySelectorAll(":hover")].pop();
+    if (hovered && hovered.closest("[title], svg, canvas")) return true;
     const f = document.activeElement;
-    return !!f && body.contains(f) && f.tagName === "SELECT";
+    return !!f && box.contains(f) && !!f.closest("svg");
   }
-  function holdLive(what) {
-    if (!inUse()) return false;
-    if (liveWait !== "all") liveWait = what;
-    return true;
+  function resumeCharts() {
+    if (chartsWait && logbook.open) charts();
   }
-  function resumeLive() {
-    if (!liveWait || !logbook.open || inUse()) return;
-    const what = liveWait;
-    liveWait = null;
-    if (what === "all") all(); else events();
-  }
-  view.addEventListener("pointerover", resumeLive);
-  view.addEventListener("pointerleave", resumeLive);
-  view.addEventListener("focusout", () => setTimeout(resumeLive, 0));
-  view.addEventListener("change", () => setTimeout(resumeLive, 0));
+  view.addEventListener("pointerover", resumeCharts);
+  view.addEventListener("pointerleave", resumeCharts);
+  view.addEventListener("focusout", () => setTimeout(resumeCharts, 0));
 
   // A fold's place: the card it is in and its summary.
   const foldKey = (d) => `${(d.parentElement && d.parentElement.closest("[id]") || {}).id || ""}|${d.id || (d.querySelector("summary") || {}).textContent || ""}`;
 
-  // `live`: an update from the game, which waits while the reader uses
-  // something (above).
+  // `live`: an update from the game, which leaves the blocks in their
+  // columns until their heights have settled (above).
   function all(live) {
     if (!logbook.open) return;
-    if (live && holdLive("all")) return;
-    liveWait = null;
-    // Built again where the reader is: emptied, the page would lose its
-    // height and the scroll would jump up. A spacer the old height holds it
-    // meanwhile, outside the page's own layout. The folds the reader opened
-    // stay open, and the focus stays on the same control.
-    const keep = view.scrollTop;
-    const open = new Set([...body.querySelectorAll("details[open]")].map(foldKey));
-    const f = document.activeElement;
-    const focused = f && body.contains(f) && f.id ? f.id : null;
-    const hold = el("div", { class: "lb-scroll-hold", "aria-hidden": "true" });
-    hold.style.height = `${view.scrollHeight}px`;
-    view.append(hold);
-    try {
-      build();
-      for (const d of body.querySelectorAll("details")) if (!d.open && open.has(foldKey(d))) d.open = true;
-      if (focused && $(focused)) $(focused).focus({ preventScroll: true });
-    } finally {
-      view.scrollTop = keep;
-      hold.remove();
-    }
-  }
-  function build() {
-    body.textContent = "";
     note();
     const empty = lbModel.empty();
     $("lb-customize").disabled = !!empty;
@@ -196,36 +285,46 @@
     if (empty) {
       $("lb-customizer").hidden = true;
       $("lb-customize").setAttribute("aria-expanded", "false");
-      const box = el("div", { class: `lb-large-empty lb-empty-${empty.kind}`, id: "lb-empty" });
-      if (empty.kind === "nochar") box.append(el("span", { class: "lb-empty-mark", "aria-hidden": "true", textContent: "◇" }), el("span", { class: "eyebrow", textContent: "A STORY WAITING TO BE WRITTEN" }));
-      box.append(el("h3", { textContent: empty.title }));
-      if (empty.text) box.append(el("p", { textContent: empty.text }));
-      if (empty.note) box.append(el("p", { class: "muted", textContent: empty.note }));
-      if (empty.kind === "error") box.append(el("button", { id: "lb-retry", textContent: "Retry", onclick: () => loadOverview() }));
-      if (empty.kind !== "loading") box.append(el("button", { id: "lb-empty-map", textContent: "Return to the map", onclick: closeLogbook }));
-      body.append(box);
-      applyHidden();
-      return;
     }
-    body.append(
-      el("div", { class: "lb-overview-grid" }, character(), totals()),
-      el("div", { class: "lb-two-columns" }, regions(), card("bosses", "COMBAT", "Boss attempts", null, part("lb-bosses-body"))),
-      kills(),
-      card("charts", "ACTIVITY", "Playthrough statistics", null, part("lb-charts-body")),
-      timelineCard(),
-      card("settings", "PREFERENCES", "Recording settings", null, part("lb-settings-body")),
-      el("div", { class: "lb-empty-box", id: "lb-all-hidden", hidden: true }, el("h3", { textContent: "A quieter page" }),
-        el("p", { textContent: "All logbook sections are hidden." }), el("button", { id: "lb-restore-sections", textContent: "Choose sections", onclick: openCustomizer })));
-    events();
-    settingsCard();
-    applyHidden();
+    const nodes = empty ? [emptyPage(empty)] : page();
+    for (const n of nodes) markHidden(n);
+    keepPlace(() => {
+      put(body, ...nodes);
+      if (!empty) charts();
+      applyHidden();
+      flow(!live);
+    });
   }
+  function emptyPage(empty) {
+    const box = el("div", { class: `lb-large-empty lb-empty-${empty.kind}`, id: "lb-empty" });
+    if (empty.kind === "nochar") box.append(el("span", { class: "lb-empty-mark", "aria-hidden": "true", textContent: "◇" }), el("span", { class: "eyebrow", textContent: "A STORY WAITING TO BE WRITTEN" }));
+    box.append(el("h3", { textContent: empty.title }));
+    if (empty.text) box.append(el("p", { textContent: empty.text }));
+    if (empty.note) box.append(el("p", { class: "muted", textContent: empty.note }));
+    if (empty.kind === "error") box.append(el("button", { id: "lb-retry", textContent: "Retry", onclick: () => loadOverview() }));
+    if (empty.kind !== "loading") box.append(el("button", { id: "lb-empty-map", textContent: "Return to the map", onclick: closeLogbook }));
+    return box;
+  }
+  function page() {
+    return [
+      el("div", { class: "lb-flow", id: "lb-flow" }, character(), totals(), regions(), card("bosses", "COMBAT", "Boss attempts", null, part("lb-bosses-body", ...bosses()))),
+      kills(),
+      card("charts", "ACTIVITY", "Playthrough statistics", null, el("div", { id: "lb-charts-body", "data-own": "" })),
+      timelineCard(),
+      card("settings", "PREFERENCES", "Recording settings", null, part("lb-settings-body", ...settingsContent())),
+      el("div", { class: "lb-empty-box", id: "lb-all-hidden", hidden: true }, el("h3", { textContent: "A quieter page" }),
+        el("p", { textContent: "All logbook sections are hidden." }), el("button", { id: "lb-restore-sections", textContent: "Choose sections", onclick: openCustomizer })),
+    ];
+  }
+  // What the game's events change.
   function events() {
-    if (!logbook.open || !lbModel.ready()) return;
-    bosses();
-    charts();
-    timeline();
-    applyHidden();
+    if (!logbook.open || !lbModel.ready() || !$("lb-bosses-body")) return;
+    keepPlace(() => {
+      put($("lb-bosses-body"), ...bosses());
+      charts();
+      timeline();
+      applyHidden();
+    });
   }
 
   // --- character -------------------------------------------------------------------------------
@@ -292,13 +391,22 @@
   // where the game cannot give it, the icon sheet's (at `px`, which fits
   // the smallest tile of its kind); else a mark. One it could not give is
   // not asked again at every live redraw, only after a while (the game may
-  // not have been ready).
+  // not have been ready), and then off screen: the tile changes only when
+  // the icon has come.
   const noSingle = new Map(); // icon id -> when it failed
   function figureIcon(it, px) {
     const other = () => (iconIndex(it.ic) >= 0 && iconOf(it.ic, px, "lb-sheet-icon"))
       || el("span", { class: "lb-slot-mark", "aria-hidden": "true", textContent: "◇" });
-    if (!it.ic || Date.now() - noSingle.get(it.ic) < 30000) return other();
-    const img = el("img", { class: "lb-slot-icon", alt: "", decoding: "sync", "data-icon": String(it.ic), src: `/api/icon?id=${it.ic}` });
+    if (!it.ic) return other();
+    const src = `/api/icon?id=${it.ic}`;
+    if (noSingle.has(it.ic)) {
+      if (Date.now() - noSingle.get(it.ic) >= 30000) {
+        noSingle.set(it.ic, Date.now());
+        Object.assign(new Image(), { onload: () => noSingle.delete(it.ic), src });
+      }
+      return other();
+    }
+    const img = el("img", { class: "lb-slot-icon", alt: "", decoding: "sync", "data-icon": String(it.ic), src });
     img.addEventListener("error", () => { noSingle.set(it.ic, Date.now()); img.replaceWith(other()); });
     return img;
   }
@@ -380,7 +488,7 @@
     head.append(el("div", { class: "lb-region-heading" }, el("span", { class: "muted", textContent: "Time, deaths & kills since recording" }), el("label", {}, "Sort by ", sort)),
       el("div", { class: "lb-table-wrap" }, el("table", { id: "lb-regions-table" }, el("caption", { class: "sr-only", textContent: "Recorded totals by visited region" }),
         el("thead", {}, el("tr", {}, ...["Region / time", "Deaths", "Kills", "Bosses", "Graces", "Items"].map((h) => el("th", { scope: "col", textContent: h })))),
-        el("tbody", {}, ...shown.map((r) => el("tr", {},
+        el("tbody", {}, ...shown.map((r) => el("tr", { "data-row": r.name },
           el("th", { scope: "row", class: "lb-region-name" }, r.name, el("small", { textContent: r.time })),
           el("td", { textContent: r.deaths }), el("td", { class: "lb-kills-cell", textContent: r.kills }), el("td", { textContent: r.bosses }), el("td", { textContent: r.graces }), el("td", { textContent: r.items })))))));
     if (rows.length > 8) {
@@ -392,28 +500,23 @@
   }
   function replace(id, node) {
     const old = $(id);
-    if (old) old.replaceWith(node);
+    if (old) { markHidden(node); patch(old, node); }
     applyHidden();
   }
 
   function bosses() {
-    const box = $("lb-bosses-body");
-    if (!box) return;
-    box.textContent = "";
     const list = lbModel.bosses();
-    if (!list.length) { box.append(emptyBox("The first challenge awaits", "Encountered bosses will appear here with their recorded attempts.")); return; }
+    if (!list.length) return [emptyBox("The first challenge awaits", "Encountered bosses will appear here with their recorded attempts.")];
     const shown = bossesAll ? list : list.slice(0, 8);
-    box.append(el("ul", { class: "lb-boss-list", id: "lb-boss-list" }, ...shown.map((b) => el("li", { class: `lb-boss-${b.state}` },
+    return [el("ul", { class: "lb-boss-list", id: "lb-boss-list" }, ...shown.map((b) => el("li", { class: `lb-boss-${b.state}`, "data-row": b.id },
       el("div", { class: "lb-boss-row" },
         b.event && !LOGBOOK_WINDOW ? el("button", { class: "link lb-boss-name", textContent: b.name, onclick: () => showOnMap(b.event) })
           : el("span", { class: "lb-boss-name", textContent: b.name }),
         el("span", { class: "lb-boss-tries" }, el("strong", { textContent: b.tries }), ` ${b.triesWord}`)),
-      el("p", { class: "lb-boss-meta" }, el("span", { class: b.state === "open" ? "pending" : "success", textContent: b.status }), ` · ${b.deaths}`)))));
-    if (list.length > 8) {
-      box.append(el("button", { class: "small lb-show-more", id: "lb-bosses-more", textContent: bossesAll ? "Show fewer" : `Show more (${list.length - 8})`,
-        onclick: () => { bossesAll = !bossesAll; bosses(); } }));
-    }
-    box.append(el("p", { class: "lb-table-note", textContent: "Tries = recorded deaths in the encounter + the win. Only encountered bosses." }));
+      el("p", { class: "lb-boss-meta" }, el("span", { class: b.state === "open" ? "pending" : "success", textContent: b.status }), ` · ${b.deaths}`)))),
+    ...(list.length > 8 ? [el("button", { class: "small lb-show-more", id: "lb-bosses-more", textContent: bossesAll ? "Show fewer" : `Show more (${list.length - 8})`,
+      onclick: () => { bossesAll = !bossesAll; put($("lb-bosses-body"), ...bosses()); } })] : []),
+    el("p", { class: "lb-table-note", textContent: "Tries = recorded deaths in the encounter + the win. Only encountered bosses." })];
   }
 
   // --- kills: the normal enemies defeated (stage 35) -----------------------------------------------
@@ -472,9 +575,19 @@
   }
   const CH = 160, PAD = { l: 28, r: 10, t: 14, b: 30 };
 
+  // What the drawing is made of: the figures, what is shown and how wide.
+  const chartsData = (box) => JSON.stringify([lbModel.series(), lbModel.deathsByRegion(), lbModel.deaths().list.map((d) => [d.t, d.map, d.x, d.y, d.region, d.by]),
+    logbook.heatMap, logbook.complete, logbook.more, box.clientWidth, [...hidden], MAPS.map((m) => mapsInfo[m] && [mapsInfo[m].state, mapsInfo[m].build])]);
+  const drawn = new WeakMap(); // the charts' box -> what its drawing was made of
   function charts() {
     const box = $("lb-charts-body");
-    if (!box) return;
+    if (!box || !lbModel.ready()) return;
+    chartsWait = false;
+    if (drawn.get(box) === chartsData(box)) return;
+    if (inUse(box)) { chartsWait = true; return; }
+    const open = new Set([...box.querySelectorAll("details[open]")].map(foldKey));
+    const focused = box.contains(document.activeElement) ? document.activeElement.id : "";
+    box.style.minHeight = `${box.offsetHeight}px`; // the page keeps its height meanwhile
     box.textContent = "";
     const { level, deaths, since } = lbModel.series();
     const figs = [
@@ -490,6 +603,10 @@
     barChart(figs[1], deaths);
     regionBars(figs[2]);
     heat(heatFig);
+    box.style.minHeight = "";
+    for (const d of box.querySelectorAll("details")) if (open.has(foldKey(d))) d.open = true;
+    if (focused && $(focused)) $(focused).focus({ preventScroll: true });
+    drawn.set(box, chartsData(box));
   }
   function figure(id, detail, title, sub) {
     return el("figure", { class: "lb-chart", id: `lb-chart-${id}`, "data-detail": detail },
@@ -605,7 +722,7 @@
     const { list, per } = lbModel.deaths();
     const maps = MAPS.filter((m) => !(mapsInfo[m] && mapsInfo[m].state === "absent"));
     if (!per[logbook.heatMap] && list.length) logbook.heatMap = maps.find((m) => per[m]) || logbook.heatMap;
-    const redraw = () => { fig.replaceChildren(fig.firstChild); heat(fig); };
+    const redraw = () => { fig.replaceChildren(fig.firstChild); heat(fig); drawn.set($("lb-charts-body"), chartsData($("lb-charts-body"))); };
     const tabs = el("div", { class: "lb-heat-tabs", role: "group", "aria-label": "Which map" }, ...maps.map((m) =>
       el("button", { class: "small", id: `lb-heat-${m}`, "aria-pressed": String(m === logbook.heatMap), textContent: `${MAP_TITLE[m]} ${per[m] || 0}`,
         onclick: () => { logbook.heatMap = m; redraw(); } })));
@@ -759,27 +876,29 @@
       el("div", { class: "lb-filter-top" }, el("span", { class: "lb-small-label", textContent: "EVENT KINDS" }),
         el("button", { class: "small", id: "lb-kinds-all", textContent: "All", onclick: () => setFilter(LB_KIND_LIST) }),
         el("button", { class: "small", id: "lb-kinds-none", textContent: "None", onclick: () => setFilter([]) })),
-      part("lb-timeline-body"));
+      part("lb-timeline-body", ...timelineContent()));
   }
   function timeline() {
     const box = $("lb-timeline-body");
-    if (!box) return;
-    box.textContent = "";
+    if (box) put(box, ...timelineContent());
+  }
+  function timelineContent() {
     const tl = lbModel.timeline();
-    box.append(el("div", { class: "lb-kind-filters", role: "group", "aria-label": "Filter the timeline by kind" },
+    const out = [];
+    out.push(el("div", { class: "lb-kind-filters", role: "group", "aria-label": "Filter the timeline by kind" },
       ...tl.kinds.map((k) => el("label", { class: "lb-kind-chip", id: `lb-kind-${k.kind}` },
         el("input", { type: "checkbox", value: k.kind, checked: k.on, onchange: () => toggleFilter(k.kind) }),
         lbGlyph(k.kind), el("span", { textContent: k.label }), el("span", { class: "lb-chip-count", textContent: k.count })))));
     if (tl.empty) {
-      box.append(el("div", { class: "lb-empty-box", id: "lb-tl-empty" }, el("h4", { textContent: tl.empty.title }), tl.empty.text ? el("p", { textContent: tl.empty.text }) : "",
+      out.push(el("div", { class: "lb-empty-box", id: "lb-tl-empty" }, el("h4", { textContent: tl.empty.title }), tl.empty.text ? el("p", { textContent: tl.empty.text }) : "",
         tl.empty.reset ? el("button", { id: "lb-reset-filters", textContent: "Show all kinds", onclick: () => setFilter(LB_KIND_LIST) }) : ""));
-      return;
+      return out;
     }
-    box.append(el("p", { class: "muted", id: "lb-events-count", "aria-live": "polite", textContent: tl.shown }));
+    out.push(el("p", { class: "muted", id: "lb-events-count", "aria-live": "polite", textContent: tl.shown }));
     const list = el("div", { id: "lb-events", class: "lb-events" });
     let day = "";
     for (const r of tl.rows) {
-      if (r.day !== day) { day = r.day; list.append(el("h4", { class: "lb-event-day", textContent: r.day })); }
+      if (r.day !== day) { day = r.day; list.append(el("h4", { class: "lb-event-day", "data-row": r.day, textContent: r.day })); }
       list.append(el("div", { class: `lb-event-row lb-ev-${r.kind}`, "data-key": r.key },
         el("time", { dateTime: r.iso, textContent: r.clock }),
         el("span", { class: "lb-event-icon" }, lbGlyph(r.kind)),
@@ -787,8 +906,9 @@
         LOGBOOK_WINDOW ? "" : r.onMap ? el("button", { class: "lb-map-link", "aria-label": `Show ${r.title} on map`, onclick: () => showOnMap(r.event) }, "Show on map ↗")
           : el("span", { class: "lb-no-location", textContent: "No map location" })));
     }
-    box.append(list);
-    if (tl.more) box.append(el("button", { id: "lb-more", class: "lb-load-more", textContent: "Load older events", onclick: showMore }));
+    out.push(list);
+    if (tl.more) out.push(el("button", { id: "lb-more", class: "lb-load-more", textContent: "Load older events", onclick: showMore }));
+    return out;
   }
 
   // The event's row: in view, its map button focused (back from the map).
@@ -831,13 +951,14 @@
 
   function settingsCard() {
     const box = $("lb-settings-body");
-    if (!box) return;
-    box.textContent = "";
+    if (box) put(box, ...settingsContent());
+  }
+  function settingsContent() {
     const s = settings();
     const sw = (id, key, title, sub) => el("label", { class: "lb-setting-label" },
       el("input", { type: "checkbox", id, checked: !!s[key], onchange: (e) => setSetting(key, e.target.checked) }),
       el("span", {}, el("strong", { textContent: title }), el("small", { textContent: sub })));
-    box.append(el("div", { class: "lb-settings-grid" },
+    return [el("div", { class: "lb-settings-grid" },
       el("div", { class: "lb-settings-list" },
         sw("lb-record", "record", "Record this character's journey", "Pause new entries, movement and charts. Keeps the record you have."),
         sw("lb-trail", "trail", "Show your trail on the map", "Where you walked and rode, and on as you go."),
@@ -860,7 +981,7 @@
           el("button", { id: "lb-forget-trail", textContent: "Forget trail…", onclick: (e) => askForget("trail", e.currentTarget) }),
           el("button", { id: "lb-forget-journey", textContent: "Forget events…", onclick: (e) => askForget("journey", e.currentTarget) })),
         el("button", { class: "danger lb-danger-all", id: "lb-forget-all", textContent: "Forget this character's logbook…", onclick: (e) => askForget("all", e.currentTarget) }),
-        el("p", { textContent: "All three ask before removing anything." }))));
+        el("p", { textContent: "All three ask before removing anything." })))];
   }
   function settingsAll() {
     settingsCard();
@@ -870,11 +991,11 @@
 
   Object.assign(logbookView, {
     all, timeline, focus,
-    // New events from the game: as a live update.
-    events() { if (!holdLive("events")) events(); },
+    // New events from the game.
+    events,
     settings: settingsAll,
     note: () => { if (logbook.open) note(); },
-    resize() { if (lbModel.ready()) charts(); },
+    resize: charts,
     escape() {
       if (!$("lb-customizer").hidden) { closeCustomizer(); return true; }
       return false;

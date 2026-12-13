@@ -311,7 +311,9 @@
     if (found) arm(found);
   });
   document.addEventListener("focusout", hide);
-  map.on("movestart zoomstart", hide);
+  // The map moving (the player followed) takes only the tips over the map
+  // along: one in the logbook or the panel stays.
+  map.on("movestart zoomstart", () => { if (shown && $("mapwrap").contains(shown)) hide(); });
 
   // A finger: a long press on one of the map's controls shows its text
   // (until the next touch or a few seconds), and the press does not click.

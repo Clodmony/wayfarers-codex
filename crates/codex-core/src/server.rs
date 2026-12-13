@@ -3607,7 +3607,7 @@ fn route(
         }
         "/api/selftest" | "/api/tour" | "/api/walk" | "/api/game" | "/api/pickup"
         | "/api/guidetest" | "/api/frametest" | "/api/killtest" | "/api/gathertest"
-        | "/api/traveltest" => {
+        | "/api/traveltest" | "/api/profiles" => {
             let name = &path["/api/".len()..];
             let body = hub
                 .state

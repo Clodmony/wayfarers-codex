@@ -167,9 +167,23 @@ data.
     /// Writes one of our profiles with the player's entries of the one it
     /// replaces (see profile.rs) and says what it kept. False if it could
     /// not be written; the old one is then as it was.
-    fn put_profile(r: &mut Report, target: &Path, new: &[u8], replace: bool, coop: bool) -> bool {
-        match profile::install(target, new, replace, coop) {
+    fn put_profile(
+        r: &mut Report,
+        target: &Path,
+        new: &[u8],
+        replace: bool,
+        coop: bool,
+        data: Option<&Path>,
+    ) -> bool {
+        match profile::install(target, new, replace, coop, data) {
             Ok(done) => {
+                if !done.restored.is_empty() {
+                    r.ok(&format!(
+                        "{}: put back your own entries, which the unpacked zip had replaced: {}",
+                        target.display(),
+                        done.restored.join(" ")
+                    ));
+                }
                 if !done.kept.is_empty() {
                     r.ok(&format!(
                         "{}: kept your own entries: {}",
@@ -352,7 +366,15 @@ data.
                 return 1;
             }
         };
-        if !put_profile(&mut r, &dir.join(PROFILES[0]), &template, !same, false) {
+        let data = dir.join(DATA);
+        if !put_profile(
+            &mut r,
+            &dir.join(PROFILES[0]),
+            &template,
+            !same,
+            false,
+            Some(&data),
+        ) {
             return 1;
         }
 
@@ -451,6 +473,7 @@ data.
             steam::coop_profile(&template, ersc.as_deref()).as_bytes(),
             !same,
             true,
+            Some(&data),
         );
         match &ersc {
             Some(_) => {
@@ -544,7 +567,7 @@ data.
                 r.note(&format!("cannot create {} ({e}).", folder.display()));
                 return false;
             }
-            ok &= put_profile(r, &target, text.as_bytes(), true, coop);
+            ok &= put_profile(r, &target, text.as_bytes(), true, coop, None);
         }
         if ok {
             r.ok(&format!(
@@ -600,6 +623,9 @@ data.
             "icons",
             "symbols",
             "symbols.partial",
+            // The copies of the mods added to the profiles go with the
+            // profiles.
+            codex_core::profile::RECORD_DIR,
         ] {
             let p = dir.join(DATA).join(d);
             if p.exists()

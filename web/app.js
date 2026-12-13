@@ -162,16 +162,16 @@ if (options.get("grid") === "1") { gridBox.checked = true; grid.addTo(map); }
 
 // --- map tiles ----------------------------------------------------------------
 
-// --- notices: unsupported game version, map build failure -------------------
+// --- notices: unsupported game version, map build failure, profiles ----------
 
-// Messages by topic ("game", "data", "map", "paths"), shown together in one box over the map.
+// Messages by topic ("game", "data", "map", "paths", "profiles"), shown together in one box over the map.
 const notices = {};
 let noticeHidden = "";
 function setNotice(topic, lines) {
   if (lines) notices[topic] = lines; else delete notices[topic];
   const box = $("notice"), text = $("notice-text");
   text.textContent = "";
-  for (const t of ["game", "data", "map", "paths"]) {
+  for (const t of ["game", "data", "map", "paths", "profiles"]) {
     (notices[t] || []).forEach((line, i) => {
       const p = document.createElement("p");
       p.textContent = line; // text only, never HTML
@@ -186,6 +186,23 @@ $("notice-close").addEventListener("click", () => {
   noticeHidden = JSON.stringify(notices);
   $("notice").hidden = true;
 });
+
+// Mods put back into our me3 profiles on this start (/api/profiles): an
+// unpacked zip had replaced the profiles. me3 read the profile before the
+// mod ran, so they load from the next start.
+async function showProfiles() {
+  let p = null;
+  try {
+    p = await (await fetch("/api/profiles", { cache: "no-store" })).json();
+  } catch { /* keep null */ }
+  const restored = (p && Array.isArray(p.restored)) ? p.restored : [];
+  setNotice("profiles", restored.length ? [
+    "Your other mods were put back into the profile",
+    ...restored.map((r) => `The update had replaced ${r.profile} and with it the mods you added: ${r.entries.join(", ")}. They are back in the profile now.`),
+    "Restart the game to load them.",
+  ] : null);
+}
+hooks.open.push(showProfiles);
 
 // The game version check (/api/game), shown when the position cannot be read.
 let gameChecked = false;
