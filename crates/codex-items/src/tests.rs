@@ -2078,6 +2078,8 @@ fn a_boss_the_events_move_in_stands_at_their_point() {
             },
         ],
         jumps: Vec::new(),
+        yaws: Vec::new(),
+        objacts: Vec::new(),
     };
     assert_eq!(stands_at(11050800, &msb), Some([1.0, 2.0, 3.0]));
     // Any other enemy keeps its own place; a layout without the point too.

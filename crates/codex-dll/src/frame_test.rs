@@ -13,7 +13,13 @@
 //! - `die <block>`: lets the character die and waits to be in `<block>`
 //!   (the cutscene from the Chapel of Anticipation to the Stranded
 //!   Graveyard);
-//! - `hold <block>`: waits to be in `<block>` without doing anything.
+//! - `hold <block>`: waits to be in `<block>` without doing anything;
+//! - `fall <metres>`: with full health, lifts the character that far into
+//!   the air and lets it fall back (stage 61: the game's fall damage);
+//!   notes the fall's height (top to landing), the health lost and whether
+//!   it died, then waits for the respawn if it did and refills the health;
+//! - `maxhp <n>`: sets the character's maximum and current health (whether
+//!   a fall's damage is a share of the maximum).
 //!
 //! Every change of what the game holds about the player's place is written
 //! to `wayfarers_codex_frame_samples.jsonl`, the result of each step to
@@ -50,6 +56,8 @@ enum Step {
     Warp(BlockId, u32),
     Die(BlockId),
     Hold(BlockId),
+    Fall(f32),
+    MaxHp(i32),
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -97,7 +105,19 @@ struct Running {
     arrived: u32,
     before: Option<Position>,
     wrong_frames: u32,
+    /// `fall`: the height lifted to, the lowest height and health seen,
+    /// whether it died, frames standing still, the last height.
+    fall_top: f32,
+    fall_low: f32,
+    fall_hp: i32,
+    fall_dead: bool,
+    still: u32,
+    last_y: f32,
 }
+
+/// `fall`: frames before lifting the character, frames still after landing.
+const FALL_SETTLE_FRAMES: u32 = 60;
+const FALL_STILL_FRAMES: u32 = 90;
 
 pub struct FrameTest {
     steps: Vec<(String, Step)>,
@@ -121,6 +141,8 @@ fn parse_step(line: &str) -> Option<Step> {
         "warp" => Step::Warp(block(1)?, w.get(2)?.parse().ok()?),
         "die" => Step::Die(block(1)?),
         "hold" => Step::Hold(block(1)?),
+        "fall" => Step::Fall(w.get(1)?.parse().ok()?),
+        "maxhp" => Step::MaxHp(w.get(1)?.parse().ok()?),
         _ => return None,
     })
 }
@@ -429,6 +451,119 @@ impl FrameTest {
                 self.arrive(block, there(block), p);
             }
             Step::Hold(block) => self.arrive(block, there(block), p),
+            Step::Fall(m) => self.fall(m, known, p, player),
+            Step::MaxHp(n) => {
+                let data = &mut player.chr_ins.modules.data;
+                let was = data.max_hp;
+                data.max_hp = n;
+                data.hp = n;
+                self.end_step(
+                    true,
+                    format!("health {was} -> {n}"),
+                    StepResult::default(),
+                    p,
+                );
+            }
+        }
+    }
+
+    /// The `fall` step (see the module's notes).
+    fn fall(&mut self, m: f32, known: bool, p: &Position, player: &mut PlayerIns) {
+        let chr = &mut player.chr_ins;
+        let y = chr.modules.physics.position.1;
+        let (hp, max_hp) = (chr.modules.data.hp, chr.modules.data.max_hp);
+        if !self.run.started {
+            if !known || self.run.frames < FALL_SETTLE_FRAMES {
+                if self.run.frames >= GIVE_UP_FRAMES {
+                    let note = "the position was never known before the fall".to_string();
+                    self.end_step(false, note, StepResult::default(), p);
+                }
+                return;
+            }
+            if !self.steps[..self.current]
+                .iter()
+                .any(|s| matches!(s.1, Step::Fall(_)))
+            {
+                let ride = unsafe { eldenring::cs::SoloParamRepository::instance() }
+                    .ok()
+                    .and_then(|r| r.get::<eldenring::cs::GameSystemCommonParam>(0))
+                    .map(|r| {
+                        (
+                            r.fall_damage_rate_for_ride_pc(),
+                            r.fall_damage_rate_for_ride_npc(),
+                        )
+                    });
+                log(&format!(
+                    "frame test: GameSystemCommonParam fall damage rate on a mount (player, npc): {ride:?}"
+                ));
+            }
+            chr.modules.data.hp = max_hp;
+            chr.modules.physics.position.1 += m;
+            chr.modules.physics.chr_proxy_pos_update_requested = true;
+            self.run.started = true;
+            self.run.frames = 0;
+            self.run.fall_top = y + m;
+            self.run.fall_low = y + m;
+            self.run.fall_hp = max_hp;
+            self.run.last_y = y + m;
+            log(&format!(
+                "frame test: fall {m} m from height {y:.2}, health {max_hp}"
+            ));
+            return;
+        }
+        if !self.run.fall_dead {
+            self.run.fall_hp = self.run.fall_hp.min(hp);
+            if hp <= 0 || p.status != Status::Tracking {
+                self.run.fall_dead = hp <= 0;
+                if !self.run.fall_dead {
+                    // A load screen without a death: noted as it is.
+                    let note = format!("fall {m} m: a load screen, health {hp} of {max_hp}");
+                    self.end_step(false, note, StepResult::default(), p);
+                    return;
+                }
+                log(&format!("frame test: fall {m} m: died"));
+                self.run.frames = 0;
+                return;
+            }
+            self.run.fall_low = self.run.fall_low.min(y);
+            self.run.still = if (y - self.run.last_y).abs() < 0.02 {
+                self.run.still + 1
+            } else {
+                0
+            };
+            self.run.last_y = y;
+            if self.run.still >= FALL_STILL_FRAMES {
+                let drop = self.run.fall_top - y;
+                let lost = max_hp - self.run.fall_hp;
+                let note = format!(
+                    "fall {m} m: dropped {drop:.2} m, health {} of {max_hp} (lost {lost}, {:.1} %), survived",
+                    self.run.fall_hp,
+                    100.0 * lost as f32 / max_hp.max(1) as f32
+                );
+                chr.modules.data.hp = max_hp;
+                self.end_step(true, note, StepResult::default(), p);
+            } else if self.run.frames >= GIVE_UP_FRAMES {
+                let note = format!("fall {m} m: never stood still (height {y:.2})");
+                self.end_step(false, note, StepResult::default(), p);
+            }
+            return;
+        }
+        // Dead: wait for the respawn (tracked, alive, for a while).
+        self.run.arrived = if known && hp > 0 {
+            self.run.arrived + 1
+        } else {
+            0
+        };
+        if self.run.arrived >= ARRIVED_FRAMES {
+            let note = format!(
+                "fall {m} m: dropped at least {:.2} m (to {:.2} when it died), died",
+                self.run.fall_top - self.run.fall_low,
+                self.run.fall_low
+            );
+            self.end_step(true, note, StepResult::default(), p);
+        } else if self.run.frames >= GIVE_UP_FRAMES {
+            let note = format!("fall {m} m: died, no respawn seen");
+            self.end_step(false, note, StepResult::default(), p);
         }
     }
 

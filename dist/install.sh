@@ -35,7 +35,7 @@ set -u
 
 SUPPORTED_VERSIONS="2.7.2.0 2.7.2.1"
 # This release (the crates' version; scripts/check-versions.py checks it).
-CODEX_VERSION=0.5.5
+CODEX_VERSION=0.5.6
 ME3_TESTED=0.13.0
 # me3's release archive of ME3_TESTED (me3-linux-amd64.tar.gz), for --steam.
 ME3_TESTED_SHA256=f31579deebf75b4702059694b664bdd8917c4773ab0c266715ca8f92e1e93fc1

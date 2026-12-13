@@ -32,6 +32,8 @@ use crate::Result;
 use crate::bytes::{f32_at, i32_at, offset_at, utf16_at};
 
 pub const EVENT_TREASURE: i32 = 4;
+/// An ObjAct entry (stage 57).
+pub const EVENT_OBJACT: i32 = 7;
 pub const PART_ENEMY: i32 = 2;
 pub const PART_ASSET: i32 = 13;
 
@@ -122,6 +124,12 @@ pub struct Jump {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Msb {
     pub parts: Vec<Part>,
+    /// Each part's turn about the vertical (degrees; `parts`' order):
+    /// stage 57's doors lie across their local z.
+    pub yaws: Vec<f32>,
+    /// The ObjAct entries: an asset the player acts on (a door, a lever,
+    /// a chest), its `ObjActParam` row and its flag.
+    pub objacts: Vec<ObjAct>,
     pub treasures: Vec<Treasure>,
     /// The points with an entity id.
     pub regions: Vec<Region>,
@@ -283,12 +291,46 @@ fn read_jump(b: &[u8], o: usize) -> Result<Option<Jump>> {
     }))
 }
 
+/// An ObjAct entry of the events (type 7): what the player acts on.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ObjAct {
+    /// The entry's own entity id: the "ObjAct event flag" the scripts
+    /// wait on (`5:2`).
+    pub entity: i32,
+    /// The asset's index in `parts`.
+    pub part: i32,
+    /// The `ObjActParam` row.
+    pub param: i32,
+    /// The flag the game keeps once the action is done (0: none).
+    pub flag: i32,
+}
+
+/// An ObjAct entry; `None` for any other event.
+fn read_objact(b: &[u8], o: usize) -> Result<Option<ObjAct>> {
+    if i32_at(b, o + 0x0C)? != EVENT_OBJACT {
+        return Ok(None);
+    }
+    let d = rel(b, o, 0x20)?;
+    Ok(Some(ObjAct {
+        entity: i32_at(b, d)?,
+        part: i32_at(b, d + 4)?,
+        param: i32_at(b, d + 8)?,
+        flag: i32_at(b, d + 0x10)?,
+    }))
+}
+
 /// Reads the parts, treasure events and named points of an unpacked MSB.
 pub fn parse(b: &[u8]) -> Result<Msb> {
     let mut msb = Msb::default();
     for (name, entries) in lists(b)? {
         match name.as_str() {
             "EVENT_PARAM_ST" => {
+                // An ObjAct that cannot be read is left out (stage 57's
+                // gates only).
+                msb.objacts = entries
+                    .iter()
+                    .filter_map(|&o| read_objact(b, o).ok().flatten())
+                    .collect();
                 for o in entries {
                     if i32_at(b, o + 0x0C)? != EVENT_TREASURE {
                         continue;
@@ -314,6 +356,10 @@ pub fn parse(b: &[u8]) -> Result<Msb> {
                     .collect();
             }
             "PARTS_PARAM_ST" => {
+                msb.yaws = entries
+                    .iter()
+                    .map(|&o| f32_at(b, o + 0x30).unwrap_or(0.0))
+                    .collect();
                 msb.parts = entries
                     .into_iter()
                     .map(|o| read_part(b, o))

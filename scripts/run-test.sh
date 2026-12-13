@@ -944,7 +944,9 @@ elif [[ $WALK == 1 ]]; then
   # The cases for the DLL (label grace x y), and a route through their
   # targets so the page draws the path being walked (reached within 90 m:
   # a path ends at the walkable point nearest its target).
-  awk '{print $1, $2, $4, $5, $6}' <<< "$WALK_CASES" > "$RUN/wayfarers_codex_walk.txt"
+  # Words with `=` (stage 57: `flags=+id,-id` set before the case's
+  # warp, `expect=<min>-<max>` metres of path) go to the DLL as they are.
+  awk '{$3 = ""; print}' <<< "$WALK_CASES" > "$RUN/wayfarers_codex_walk.txt"
   # First, on the first case's path: how the path follows a character
   # that leaves it (WALK_STRAY=0: not).
   [[ ${WALK_STRAY:-1} == 1 ]] && echo stray >> "$RUN/wayfarers_codex_walk.txt"
@@ -952,7 +954,7 @@ elif [[ $WALK == 1 ]]; then
   python3 -I - "$RUN/wayfarers_codex" << PY
 import json, sys
 out = sys.argv[1]
-cases = [l.split() for l in '''$WALK_CASES'''.splitlines() if l.strip()]
+cases = [[w for w in l.split() if "=" not in w] for l in '''$WALK_CASES'''.splitlines() if l.strip()]
 wps = [{"name": c[0], "map": c[2], "x": float(c[3]), "y": float(c[4]), **({"h": float(c[5])} if len(c) > 5 else {})}
        for c in cases]
 route = {"format": "wayfarers-codex-route", "version": 1, "name": "Walk test", "radius_m": 90, "waypoints": wps}
@@ -1845,6 +1847,34 @@ api /api/pickup > "$RUN/pickup.out"
 api /api/gathertest > "$RUN/gathertest.out"
 api /api/tour > "$RUN/tour.out"
 api /api/walk > "$RUN/walk.out"
+# Walk cases with `expect=<min>-<max>` (stage 57: a gate open or closed by
+# the case's `flags=`): the path's length must lie in the range.
+if [[ $WALK == 1 ]]; then
+  python3 -I - "$RUN/walk.out" << PY > "$RUN/gates.out"
+import json, sys
+want = {}
+for l in '''$WALK_CASES'''.splitlines():
+    w = l.split()
+    for t in w:
+        if t.startswith("expect="):
+            lo, hi = t[7:].split("-")
+            want[w[0]] = (float(lo), float(hi), " ".join(x for x in w if x.startswith("flags=")) or "no flags")
+try:
+    cases = json.load(open(sys.argv[1])).get("cases", [])
+except (OSError, ValueError):
+    cases = []
+for label, (lo, hi, flags) in want.items():
+    c = next((c for c in cases if c.get("label") == label), None)
+    if not c:
+        print(f"FAIL  {label}: not walked ({flags})")
+        continue
+    m = c.get("length_m") or 0
+    ok = lo <= m <= hi and not c.get("note")
+    print(("PASS" if ok else "FAIL") + f"  {label}: path {m:.0f} m, expected {lo:.0f}-{hi:.0f} m ({flags}){'; ' + c['note'] if c.get('note') else ''}")
+if not want:
+    print("INFO  no walk case expects a length")
+PY
+fi
 api /api/map > "$RUN/map.out"
 api /api/position > "$RUN/position.out"
 api /api/data > "$RUN/data.out"
@@ -3473,6 +3503,8 @@ echo "status changes:"
 sed 's/^/  /' "$RUN/status.out"
 python3 -I "$ROOT/scripts/run-test-summary.py" "$RUN"
 if [[ $WALK == 1 ]]; then
+  echo "world state checks:"
+  sed 's/^/  /' "$RUN/gates.out" 2> /dev/null || echo "  none"
   echo "dungeon plan checks:"
   sed 's/^/  /' "$RUN/plan.out" 2> /dev/null || echo "  none"
 fi

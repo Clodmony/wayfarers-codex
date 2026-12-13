@@ -347,12 +347,64 @@ pub struct Step {
 }
 
 /// A stop no walk reaches, and why: "unreachable" (no walk between it
-/// and the others), "no_ground" (no walkable ground known near it),
-/// "no_graph" (its map's graph is not built).
+/// and the others), "closed" (the way is closed in the player's world,
+/// stage 57: `closed` says what opens it), "no_ground" (no walkable
+/// ground known near it), "no_graph" (its map's graph is not built).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Unreachable {
     pub index: usize,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<crate::ways::Blocked>,
+}
+
+/// At most this many stops of an order are looked at for a closed way.
+const MAX_CLOSED_CHECKS: usize = 30;
+
+/// Says which of the stops no walk reaches lie behind a way closed in the
+/// player's world (stage 57): each is searched on its map's graph as read
+/// (`raw`, every way open) from the start or from a stop reached on its
+/// map, and when that walk goes through a closed gate, the reason is
+/// "closed" and `closed` what opens it.
+pub fn explain_closed(
+    out: &mut Ordered,
+    raw: &mut dyn FnMut(MapName) -> Option<Arc<Graph>>,
+    from: Option<Here>,
+    stops: &[Stop],
+    state: &crate::ways::WorldState,
+) {
+    if !state.known {
+        return;
+    }
+    let bad: std::collections::HashSet<usize> = out.unreachable.iter().map(|u| u.index).collect();
+    for u in out.unreachable.iter_mut().take(MAX_CLOSED_CHECKS) {
+        if u.reason != "unreachable" {
+            continue;
+        }
+        let s = &stops[u.index];
+        let Some(g) = raw(s.map) else { continue };
+        if g.gates().is_empty() {
+            continue;
+        }
+        let start = from
+            .filter(|h| h.map == s.map)
+            .map(|h| (h.at, h.have_height))
+            .or_else(|| {
+                out.order
+                    .iter()
+                    .filter(|&&i| !bad.contains(&i) && stops[i].map == s.map)
+                    .map(|&i| (stops[i].point(), stops[i].h.is_some()))
+                    .next()
+            });
+        let Some((at, have_h)) = start else { continue };
+        let Ok(f) = g.find(at, have_h, [s.x, s.y], s.h) else {
+            continue;
+        };
+        if let Some(b) = g.blocked_on(&f.points, state) {
+            u.reason = "closed";
+            u.closed = Some(b);
+        }
+    }
 }
 
 /// The answer to an order request.
@@ -456,6 +508,7 @@ pub fn order_table(t: &Table, stops: &[Stop], keep_first: usize, budget: Duratio
     let unreachable = bad
         .iter()
         .map(|&a| Unreachable {
+            closed: None,
             index: a - k,
             // A stop with no ground near it: none known there.
             reason: match t.row_reason[a] {
@@ -1289,7 +1342,8 @@ mod tests {
             o.unreachable,
             vec![Unreachable {
                 index: 1,
-                reason: "unreachable"
+                reason: "unreachable",
+                closed: None,
             }]
         );
         assert_eq!(o.unknown_legs, 1);

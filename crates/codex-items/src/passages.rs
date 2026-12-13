@@ -239,6 +239,8 @@ mod tests {
             treasures: Vec::new(),
             regions: Vec::new(),
             jumps: Vec::new(),
+            yaws: Vec::new(),
+            objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
         let p = of_block("m60_42_36_00", &layout, &mapper);
@@ -277,6 +279,8 @@ mod tests {
             treasures: Vec::new(),
             regions: Vec::new(),
             jumps: Vec::new(),
+            yaws: Vec::new(),
+            objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
         assert!(of_block("m60_42_36_00", &layout, &mapper).is_empty());
@@ -292,6 +296,8 @@ mod tests {
             treasures: Vec::new(),
             regions: Vec::new(),
             jumps: Vec::new(),
+            yaws: Vec::new(),
+            objacts: Vec::new(),
         };
         let none = WorldMapper::new(Vec::new());
         assert!(of_block("m14_00_00_00", &layout, &none).is_empty());

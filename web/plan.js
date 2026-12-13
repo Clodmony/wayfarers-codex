@@ -957,6 +957,18 @@ function updateRanges(r, player) {
       ? fmtDistance(distance(player,w)) + " " + compass(bearing(player,w))
       : MAP_TITLE[mapOf(w)] || mapOf(w);
     if (node.textContent !== label) node.textContent = label;
+    // The next waypoint's leg through a closed way (stage 57): what opens
+    // it, under the row.
+    let gate = row.querySelector(".wp-gate");
+    const g = r.next !== null && r.next !== undefined && r.waypoints[r.next] === w && player && window.codexWalk
+      ? window.codexWalk.guide(w, player) : null;
+    if (g && g.found && (g.blocked || g.shorterClosed)) {
+      if (!gate) {
+        gate = el("div", { class: "wp-gate" });
+        row.append(gate);
+      }
+      window.codexWalk.gateLine(gate, g);
+    } else if (gate) gate.remove();
   }
 }
 
@@ -1144,6 +1156,7 @@ function updateGuide() {
   const p = plan.player;
   updateRanges(r, p);
   $("hud-range").hidden = true;
+  $("hud-gate").hidden = true;
   $("hud-kicker").textContent = !next ? "Journey"
     : next.death ? "Back to where you died" : `Next waypoint · ${wpNo(r, r.next)}/${wpCount(r)}`;
   // "Fast travel to <grace> (120 m from it)" from the guide (guide.js).
@@ -1178,6 +1191,8 @@ function updateGuide() {
   const elsewhere = p ? mapOf(next) !== p.name : !onShown(next);
   // The walking path (paths.js): its length left, or why there is none.
   const w = p && window.codexWalk ? window.codexWalk.guide(next, p) : null;
+  // A closed way on it (stage 57): what opens it, on a line of its own.
+  if (window.codexWalk) window.codexWalk.gateLine($("hud-gate"), w);
   // Through connections between the maps (a lift, a sending gate, a way
   // down): what to take and how far it is after it; the arrow points to
   // the first connection.
@@ -1214,6 +1229,7 @@ function updateGuide() {
       t = `${where}: ${fmtDistance(w.rest)} to ${label} on foot`;
       // The waypoint is outside: how far the way out is.
       if (w.out) t += ` · ${fmtDistance(w.out.rest)} to the way out`;
+      t += window.codexWalk.noteText(w.notes);
     }
     else if (w && w.found === false) t += " · no walking path from in here";
     else if (w && w.building !== undefined) t += ` · paths ${w.building}%`;
@@ -1232,6 +1248,11 @@ function updateGuide() {
     const e = w.entrance;
     walkText = ` · ${fmtDistance(w.rest)} on foot to the entrance of ${e.name || dungeonName(e.dungeon)}, the rest is inside`;
     walkTitle = window.codexWalk.entranceText(e);
+  } else if (w && w.found && !w.off && w.blocked) {
+    // The way is closed in the player's world (stage 57): the path leads
+    // to the closed door or gate, the line under says what opens it.
+    walkText = ` · ${fmtDistance(w.rest)} on foot to a closed way`;
+    walkTitle = "The way to the waypoint is closed in your world: the path leads to the closed door or gate.";
   } else if (w && w.found && !w.off) {
     walkText = ` · ${fmtDistance(w.rest)} on foot`;
     // The waypoint's own floor is not reached (no way known): the path
@@ -1240,6 +1261,10 @@ function updateGuide() {
       walkText += ` (ends ${Math.round(Math.abs(w.endsOff))} m ${w.endsOff > 0 ? "above" : "below"} it)`;
       walkTitle = "No walking path is known to the waypoint's own floor from here: the path ends on the ground over or under it.";
     }
+    // Ladders, lifts and drops that hurt on the way (stage 61).
+    walkText += window.codexWalk.noteText(w.notes);
+    const drop = (w.notes || []).find((n) => n.kind === "drop");
+    if (drop) walkTitle = (walkTitle ? walkTitle + " " : "") + window.codexWalk.noteTitle(drop) + ".";
   } else if (w && w.found === false) {
     walkText = " · no walking path";
     walkTitle = window.codexWalk.REASON_TEXT[w.reason] || "";

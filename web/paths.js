@@ -107,6 +107,41 @@ function viaMarks(v, layer) {
   }
 }
 
+// What the guide names on a path (stage 61): a drop that hurts (a
+// deadly one is never on a path), a ladder or a lift, straight up or
+// down where the line on the map would only show a point.
+const updown = (n) => (n.down_m < 0 ? "up" : "down");
+function noteTitle(n) {
+  const m = Math.round(Math.abs(n.down_m));
+  if (n.kind === "drop") {
+    return `A drop of about ${m} m: costs about ${n.hp_pct} % of your health (no safe way round known that is not much longer)`;
+  }
+  return n.kind === "lift" ? `Take the lift ${updown(n)} (about ${m} m)` : `Climb the ladder ${updown(n)} (about ${m} m)`;
+}
+function noteMark(n, layer) {
+  const drop = n.kind === "drop";
+  L.circleMarker(ll(n.at[0], n.at[1]), {
+    radius: drop ? 7 : 6, color: "#15130f", weight: 2.5, fillColor: drop ? "#d9412b" : "#f6f0e0", fillOpacity: 0.9,
+    pane: "via", className: drop ? "drop-mark" : "climb-mark",
+  }).bindTooltip(noteTitle(n)).addTo(layer);
+}
+// The bar's words for what is still ahead: the next ladder or lift ("then
+// climb the ladder up"), and the drops that hurt ("a drop that hurts
+// (about 35 % health)"); empty without any.
+function noteText(notes) {
+  if (!notes || !notes.length) return "";
+  let t = "";
+  const climb = notes.find((n) => n.kind !== "drop");
+  if (climb) t += ` · then ${climb.kind === "lift" ? "take the lift" : "climb the ladder"} ${updown(climb)}`;
+  const drops = notes.filter((n) => n.kind === "drop");
+  if (drops.length) {
+    const worst = Math.max(...drops.map((d) => d.hp_pct));
+    t += drops.length === 1 ? ` · a drop that hurts (about ${worst} % health)`
+      : ` · ${drops.length} drops that hurt (up to about ${worst} % health each)`;
+  }
+  return t;
+}
+
 // Where a path to a waypoint inside a small dungeon ends in its stead:
 // the dungeon's entrance (stage 50).
 function entranceText(e) {
@@ -242,8 +277,88 @@ function walkGuide(next, p) {
   // A waypoint inside a small dungeon no way reaches from here (stage
   // 50): the path leads to the dungeon's entrance (`entrance`: its id,
   // name and place), the rest of the way is inside.
+  // What the guide names still ahead (stage 61): the notes whose nearest
+  // point of the path lies after the player's place on it.
+  const nearestAt = (q) => {
+    let best = 0, bd = Infinity;
+    path.points.forEach((r, k) => {
+      const d = Math.hypot(r[0] - q[0], r[1] - q[1]);
+      if (d < bd) { bd = d; best = k; }
+    });
+    return best;
+  };
+  const notes = (path.notes || []).filter((d) => nearestAt(d.at) > a.i);
   return { found: true, rest: a.rest + a.d, off: a.d > 40, a, via, then, out, endsOff: path.ends_off_m || 0,
-    entrance: path.entrance || null };
+    entrance: path.entrance || null, notes, blocked: path.blocked || null, shorterClosed: path.shorter_closed || null };
+}
+
+// A closed way on the path (stage 57): the server's line for what opens
+// it, and for a key the key's name, whether the player holds it and, if
+// not, the nearest one not picked up (its area and spot). `b` is the
+// path's `blocked` or `shorter_closed`.
+function gateInfo(b) {
+  if (!b) return null;
+  const info = { says: b.says, key: null };
+  const I = window.codexItems;
+  const file = I && I.items && I.items.file;
+  if (!b.item || !file) return info;
+  const areas = new Map((file.areas || []).map((a) => [a.id, a.name]));
+  let best = null;
+  let name = null;
+  for (const e of file.entries) {
+    const it = e.items.find((i) => i.id === b.item && i.t === 1);
+    if (!it) continue;
+    if (!name && I.namesShown(e)) name = it.name;
+    if (I.isPicked(e)) continue;
+    for (const q of e.places || []) {
+      const d = q.map === b.map ? Math.hypot(q.x - b.at[0], q.y - b.at[1]) : 1e7;
+      if (!best || d < best.d) best = { e, q, d, shown: I.namesShown(e), name: it.name };
+    }
+  }
+  info.key = { held: !!b.item_held, name: name || (best && best.shown ? best.name : null) };
+  if (best && !b.item_held) {
+    info.key.area = areas.get(String(best.q.block || "").slice(0, 6)) || null;
+    info.key.show = () => {
+      const at = { x: best.q.x, y: best.q.y, h: best.q.h, map: best.q.map };
+      if (best.q.map && best.q.map !== shownMap) pickMap(best.q.map);
+      map.setView(ll(at.x, at.y), Math.max(map.getZoom(), 2));
+      I.showEntry(best.e, at);
+    };
+  }
+  return info;
+}
+
+// Fills the bar's line for a closed way (`box`, the #hud-gate element):
+// "Locked: needs Rusty Key, not held · in Stormveil Castle, here".
+function gateLine(box, g) {
+  const b = g && g.found ? (g.blocked || g.shorterClosed) : null;
+  const info = gateInfo(b);
+  box.hidden = !info;
+  if (!info) return;
+  // The bar is drawn with every position: the line (and its link) only
+  // when what it says changes.
+  const k = info.key;
+  const key = JSON.stringify([!!g.blocked, b.id, info.says, k && [k.name, k.held, k.area, !!k.show]]);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.textContent = "";
+  let t = g.blocked ? info.says : `A shorter way is closed: ${info.says}`;
+  if (info.key) {
+    const k = info.key;
+    t += k.name ? ` (${k.name}` : " (a key";
+    t += k.held ? ", held)" : ", not held yet)";
+    if (k.area) t += ` · in ${k.area},`;
+  }
+  box.append(t);
+  if (info.key && info.key.show) {
+    const here = document.createElement("button");
+    here.type = "button";
+    here.className = "link";
+    here.textContent = "here";
+    here.title = "Where the nearest one lies: its spot on the map, with Go here and Add to route";
+    here.onclick = info.key.show;
+    box.append(here);
+  }
 }
 
 // The bar's words for a path through connections: "1.05 km to the lift,
@@ -254,6 +369,7 @@ function crossText(g) {
   if (v.from.map !== v.to.map && v.kind !== "warp") t += ` to the ${MAP_TITLE[v.to.map] || v.to.map}`;
   t += `, then ${fmtDistance(g.then)} on foot`;
   if (g.via.length > 1) t += ` (${g.via.length - 1} more ${g.via.length > 2 ? "connections" : "connection"} on the way)`;
+  t += noteText([...(g.notes || []), ...(walk.view.path.parts || []).slice(1).flatMap((q) => q.notes || [])]);
   const needs = g.via.filter((x) => x.needs).map((x) => x.needs);
   if (needs.length) t += ` · needs: ${needs.join("; ")}`;
   return t;
@@ -283,6 +399,10 @@ function drawWalk() {
   }
   for (const x of g.via) viaMarks(x, partsLayer);
   if (g.entrance && p.name === shownMap) entranceMark(g.entrance, partsLayer);
+  if (p.name === shownMap) for (const n of g.notes) noteMark(n, partsLayer);
+  for (const part of (v.path.parts || []).slice(1)) {
+    if (part.map === shownMap) for (const n of part.notes || []) noteMark(n, partsLayer);
+  }
   if (p.name !== shownMap) {
     pathLine.remove();
     pathCasing.remove();
@@ -465,4 +585,4 @@ hooks.data.push(() => setTimeout(drawLegs, 300));
 
 // For plan.js and scripted page tests.
 window.codexWalk = { walk, guide: walkGuide, draw: drawWalk, drawInside, drawLegs, crossText, REASON_TEXT, ahead, cornerPassed, cornerShortOf,
-  entranceText };
+  entranceText, noteText, noteTitle, gateInfo, gateLine };

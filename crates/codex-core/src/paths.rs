@@ -25,13 +25,16 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::coords::MapName;
+use crate::ways::{Blocked, GateTable, WorldState};
 
 /// A point on a map: pixel x, pixel y, height in metres.
 pub type Point = [f32; 3];
 
 const MAGIC: &[u8; 4] = b"TAPG";
-/// Bumped when the file layout changes.
-pub const FILE_VERSION: u32 = 1;
+/// Bumped when the file layout changes. 2 (stage 57): the gates follow
+/// the edges ([`GateTable`] as JSON, its length first); files of version
+/// 1 are still read (no gates).
+pub const FILE_VERSION: u32 = 2;
 /// Positions are stored in quarter metres.
 const QUANT: f32 = 4.0;
 /// Edge of the cells of the nearest-node index, in metres.
@@ -64,6 +67,7 @@ pub const START_HEIGHT_M: f32 = 100.0;
 pub struct GraphBuilder {
     pos: Vec<Point>,
     edges: Vec<(u32, u32)>,
+    gates: GateTable,
 }
 
 impl GraphBuilder {
@@ -98,6 +102,11 @@ impl GraphBuilder {
         self.add_edge(b, a);
     }
 
+    /// The gates of the graph being built (stage 57).
+    pub fn set_gates(&mut self, gates: GateTable) {
+        self.gates = gates;
+    }
+
     pub fn finish(mut self, map: MapName) -> Graph {
         self.edges.sort_unstable();
         self.edges.dedup();
@@ -110,20 +119,29 @@ impl GraphBuilder {
             first[i + 1] += first[i];
         }
         let to = self.edges.iter().map(|&(_, b)| b).collect();
-        Graph::new(map, self.pos, first, to)
+        let mut g = Graph::new(map, self.pos, first, to);
+        g.gates = Arc::new(self.gates);
+        g
     }
 }
 
 /// One map's path graph, ready for searches.
 pub struct Graph {
     pub map: MapName,
-    pos: Vec<Point>,
+    /// Shared with the graph as the world state leaves it
+    /// ([`Graph::with_state`]).
+    pos: Arc<Vec<Point>>,
     /// Edges of node `i`: `to[first[i]..first[i + 1]]`.
     first: Vec<u32>,
     to: Vec<u32>,
     /// Piece of the graph each node is in (edges taken both ways).
     comp: Vec<u32>,
-    index: NodeIndex,
+    index: Arc<NodeIndex>,
+    /// The ways the world state opens and closes (stage 57).
+    gates: Arc<GateTable>,
+    /// Nodes left out in the world state this graph was made for (a city
+    /// in its other state): first and one past the last, in order.
+    off: Vec<[u32; 2]>,
     /// The nodes of the small dungeons (caves, catacombs: under the
     /// land, drawn on no map), as ranges: first and one past the last,
     /// in order. A start or a waypoint without a height never takes
@@ -132,6 +150,109 @@ pub struct Graph {
     /// The same dungeons by name, with their entrances (stage 50), when
     /// known ([`Graph::set_dungeons`]).
     dungeons: Vec<InsideDungeon>,
+    /// The drops that hurt, ladders and lifts (stage 61,
+    /// [`Graph::set_falls`], [`Graph::set_climbs`]).
+    falls: Falls,
+}
+
+/// The edges of a graph that are drops which hurt (stage 61): each costs
+/// a path [`crate::fall::penalty_m`] more than its length, and a path
+/// taking one names it ([`Found::notes`]).
+#[derive(Clone, Debug, Default)]
+struct Falls {
+    /// The fall of each such edge (metres).
+    depth: HashMap<(u32, u32), f32>,
+    /// The ladders and lifts: each edge (both ways), what it is.
+    climb: HashMap<(u32, u32), NoteKind>,
+    /// Bit per node: an edge out of it is such a drop or climb.
+    from: Vec<u64>,
+}
+
+impl Falls {
+    fn new(n: usize, edges: &[(u32, u32, f32)]) -> Falls {
+        let mut f = Falls {
+            depth: HashMap::with_capacity(edges.len()),
+            climb: HashMap::new(),
+            from: if edges.is_empty() {
+                Vec::new()
+            } else {
+                vec![0; n.div_ceil(64)]
+            },
+        };
+        for &(a, b, d) in edges {
+            if (a as usize) < n && (b as usize) < n {
+                f.depth.insert((a, b), d);
+                f.from[a as usize / 64] |= 1 << (a % 64);
+            }
+        }
+        f
+    }
+
+    fn marked(&self, a: u32) -> bool {
+        self.from
+            .get(a as usize / 64)
+            .is_some_and(|bits| bits & (1 << (a % 64)) != 0)
+    }
+
+    fn depth(&self, a: u32, b: u32) -> Option<f32> {
+        if !self.marked(a) {
+            return None;
+        }
+        self.depth.get(&(a, b)).copied()
+    }
+
+    fn climb(&self, a: u32, b: u32) -> Option<NoteKind> {
+        if !self.marked(a) {
+            return None;
+        }
+        self.climb.get(&(a, b)).copied()
+    }
+
+    fn add_climbs(&mut self, n: usize, edges: &[(u32, u32, NoteKind)]) {
+        if self.from.is_empty() && !edges.is_empty() {
+            self.from = vec![0; n.div_ceil(64)];
+        }
+        for &(a, b, k) in edges {
+            for (a, b) in [(a, b), (b, a)] {
+                self.climb.insert((a, b), k);
+                self.from[a as usize / 64] |= 1 << (a % 64);
+            }
+        }
+    }
+
+    /// What taking the edge costs on top of its length (metres).
+    fn cost(&self, a: u32, b: u32) -> f32 {
+        self.depth(a, b).map_or(0.0, crate::fall::penalty_m)
+    }
+}
+
+/// What a [`WayNote`] marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    /// A drop that hurts.
+    Drop,
+    /// A ladder to climb.
+    Ladder,
+    /// A lift to ride.
+    Lift,
+}
+
+/// A place on a path the guide names (stage 61): a drop that hurts, or
+/// a ladder or lift (straight up or down, not a walk). Where it starts
+/// (pixel x, y and height), how far down it goes (metres; up is
+/// negative), and for a drop about how much health it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct WayNote {
+    pub kind: NoteKind,
+    pub at: Point,
+    pub down_m: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub hp_pct: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 /// A small dungeon in a graph: its id (`m32_07`), its nodes (first and
@@ -251,6 +372,9 @@ pub struct Found {
     /// `points` of the point where it reaches the land (the first node
     /// past the mouth, or the point nearest it after smoothing).
     pub out: Option<usize>,
+    /// The drops that hurt, ladders and lifts along it, in order (stage
+    /// 61).
+    pub notes: Vec<WayNote>,
 }
 
 /// A point a one-to-many search goes to ([`Graph::distances_from`]):
@@ -324,6 +448,19 @@ fn dist3(a: &Point, b: &Point) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Distance from `p` to the segment `a`–`b` (metres, height counted).
+fn point_to_segment(p: &Point, a: &Point, b: &Point) -> f32 {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / len2)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    dist3(p, &[a[0] + t * d[0], a[1] + t * d[1], a[2] + t * d[2]])
+}
+
 fn dist2(a: &Point, b: &Point) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
@@ -335,6 +472,17 @@ pub fn length(points: &[Point]) -> f32 {
 
 impl Graph {
     fn new(map: MapName, pos: Vec<Point>, first: Vec<u32>, to: Vec<u32>) -> Graph {
+        let index = Arc::new(NodeIndex::new(&pos));
+        Graph::with_parts(map, Arc::new(pos), index, first, to)
+    }
+
+    fn with_parts(
+        map: MapName,
+        pos: Arc<Vec<Point>>,
+        index: Arc<NodeIndex>,
+        first: Vec<u32>,
+        to: Vec<u32>,
+    ) -> Graph {
         let n = pos.len();
         // Pieces: union of both directions.
         let mut parent: Vec<u32> = (0..n as u32).collect();
@@ -354,7 +502,6 @@ impl Graph {
             }
         }
         let comp = (0..n as u32).map(|a| find(&mut parent, a)).collect();
-        let index = NodeIndex::new(&pos);
         Graph {
             map,
             pos,
@@ -362,9 +509,183 @@ impl Graph {
             to,
             comp,
             index,
+            gates: Arc::new(GateTable::default()),
+            off: Vec::new(),
             inside: Vec::new(),
             dungeons: Vec::new(),
+            falls: Falls::default(),
         }
+    }
+
+    /// The edges that are drops which hurt, with their fall in metres
+    /// (stage 61; the build's `falls.json`). Edges the graph does not
+    /// hold are ignored.
+    pub fn set_falls(&mut self, edges: &[(u32, u32, f32)]) {
+        let held: Vec<(u32, u32, f32)> = edges
+            .iter()
+            .copied()
+            .filter(|&(a, b, _)| (a as usize) < self.pos.len() && self.edges(a).contains(&b))
+            .collect();
+        let climb = std::mem::take(&mut self.falls.climb);
+        self.falls = Falls::new(self.pos.len(), &held);
+        let climb: Vec<_> = climb.into_iter().map(|((a, b), k)| (a, b, k)).collect();
+        self.falls.add_climbs(self.pos.len(), &climb);
+    }
+
+    /// The edges that are ladders or lifts (stage 61; the build's
+    /// `climbs.json`), named on a path that takes them. Edges the graph
+    /// does not hold are ignored.
+    pub fn set_climbs(&mut self, edges: &[(u32, u32, NoteKind)]) {
+        let held: Vec<_> = edges
+            .iter()
+            .copied()
+            .filter(|&(a, b, _)| (a as usize) < self.pos.len() && self.edges(a).contains(&b))
+            .collect();
+        self.falls.climb.clear();
+        self.falls.add_climbs(self.pos.len(), &held);
+    }
+
+    /// The hurting drops, ladders and lifts along a path of nodes.
+    fn notes_on(&self, nodes: &[u32]) -> Vec<WayNote> {
+        nodes
+            .windows(2)
+            .filter_map(|w| {
+                let (a, b) = (self.pos[w[0] as usize], self.pos[w[1] as usize]);
+                if let Some(d) = self.falls.depth(w[0], w[1]) {
+                    return Some(WayNote {
+                        kind: NoteKind::Drop,
+                        at: a,
+                        down_m: d,
+                        hp_pct: crate::fall::hp_lost_pct(d),
+                    });
+                }
+                let kind = self.falls.climb(w[0], w[1])?;
+                Some(WayNote {
+                    kind,
+                    at: a,
+                    down_m: a[2] - b[2],
+                    hp_pct: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Nodes in the index cells within `r` metres of `(x, y)`, but those
+    /// the world state leaves out.
+    fn near(&self, x: f32, y: f32, r: f32) -> impl Iterator<Item = u32> + '_ {
+        self.index
+            .near(x, y, r)
+            .filter(move |&n| self.off.is_empty() || !self.is_off(n))
+    }
+
+    /// The ways the world state opens and closes.
+    pub fn gates(&self) -> &GateTable {
+        &self.gates
+    }
+
+    /// Whether a node is left out in the world state this graph was made
+    /// for.
+    pub fn is_off(&self, node: u32) -> bool {
+        let i = self.off.partition_point(|r| r[1] <= node);
+        self.off.get(i).is_some_and(|r| node >= r[0])
+    }
+
+    /// The graph as the player's world leaves it (stage 57): the edges
+    /// through closed gates left out (a closed one-way door's kept from
+    /// the side it opens from), and the nodes of a city's other state
+    /// with all their edges. `None` when the state closes nothing (or is
+    /// not known): the graph serves as it is.
+    pub fn with_state(&self, state: &WorldState) -> Option<Graph> {
+        if !state.known || self.gates.is_empty() {
+            return None;
+        }
+        let t = &self.gates;
+        let open: Vec<bool> = t.gates.iter().map(|g| g.open_in(state)).collect();
+        let mut off: Vec<[u32; 2]> = t
+            .nodes
+            .iter()
+            .filter(|(_, _, g)| !open[*g as usize])
+            .map(|&(a, b, _)| [a, b])
+            .collect();
+        off.sort_unstable();
+        let closed: HashMap<(u32, u32), u16> = t
+            .edges
+            .iter()
+            .filter(|(_, _, g)| !open[*g as usize])
+            .map(|&(a, b, g)| ((a, b), g))
+            .collect();
+        if off.is_empty() && closed.is_empty() {
+            return None;
+        }
+        let is_off = |n: u32| {
+            let i = off.partition_point(|r| r[1] <= n);
+            off.get(i).is_some_and(|r| n >= r[0])
+        };
+        let n = self.pos.len();
+        let mut first = Vec::with_capacity(n + 1);
+        let mut to = Vec::with_capacity(self.to.len());
+        first.push(0u32);
+        for a in 0..n as u32 {
+            if !is_off(a) {
+                for &b in self.edges(a) {
+                    if is_off(b) {
+                        continue;
+                    }
+                    if let Some(&g) = closed.get(&(a, b)) {
+                        let gate = &t.gates[g as usize];
+                        if !gate.passable_closed(
+                            state,
+                            &self.pos[a as usize],
+                            &self.pos[b as usize],
+                        ) {
+                            continue;
+                        }
+                    }
+                    to.push(b);
+                }
+            }
+            first.push(to.len() as u32);
+        }
+        let mut g = Graph::with_parts(self.map, self.pos.clone(), self.index.clone(), first, to);
+        g.gates = self.gates.clone();
+        g.off = off;
+        g.inside = self.inside.clone();
+        g.dungeons = self.dungeons.clone();
+        // Same nodes: the drops that hurt and the climbs hold (stage 61).
+        g.falls = self.falls.clone();
+        Some(g)
+    }
+
+    /// The first gate closed in `state` that the walk along `points`
+    /// passes (within a few metres of the door), for saying why a route's
+    /// way is closed. A city's other state is told when the walk crosses
+    /// its nodes.
+    pub fn blocked_on(&self, points: &[Point], state: &WorldState) -> Option<Blocked> {
+        if !state.known || self.gates.is_empty() {
+            return None;
+        }
+        const NEAR_M: f32 = 6.0;
+        let mut best: Option<(usize, &crate::ways::Gate)> = None;
+        for g in &self.gates.gates {
+            if g.kind.is_state() || g.open_in(state) {
+                continue;
+            }
+            let hit = points.windows(2).position(|w| {
+                let d = point_to_segment(&g.at, &w[0], &w[1]);
+                d <= NEAR_M
+            });
+            if let Some(i) = hit {
+                // Passed the way it lets the player through: not closed.
+                let w = &points[i..(i + 2).min(points.len())];
+                if w.len() == 2 && g.passable_closed(state, &w[0], &w[1]) {
+                    continue;
+                }
+                if best.is_none_or(|(j, _)| i < j) {
+                    best = Some((i, g));
+                }
+            }
+        }
+        best.map(|(_, g)| Blocked::of(g, self.map.as_str(), state))
     }
 
     /// Says which nodes are which small dungeon's, and where each one's
@@ -434,8 +755,7 @@ impl Graph {
     /// a cave under it).
     pub fn ground_near(&self, at: [f32; 2], h: f32, r: f32) -> Option<Point> {
         let p = [at[0], at[1], h];
-        self.index
-            .near(at[0], at[1], r)
+        self.near(at[0], at[1], r)
             .map(|n| self.pos[n as usize])
             .filter(|q| dist2(q, &p) <= r)
             .min_by(|a, b| {
@@ -453,7 +773,6 @@ impl Graph {
     /// difference (weighted), one per piece of the graph.
     fn start_candidates(&self, from: &Point, have_height: bool) -> Vec<u32> {
         let mut c: Vec<(f32, u32)> = self
-            .index
             .near(from[0], from[1], START_RADIUS_M)
             .filter(|&n| have_height || !self.is_inside(n))
             .filter_map(|n| {
@@ -501,7 +820,7 @@ impl Graph {
     fn goal_candidates(&self, to: [f32; 2], h: Option<f32>) -> Vec<(f32, u32)> {
         let p = [to[0], to[1], 0.0];
         let mut best: HashMap<u32, (f32, u32)> = HashMap::new();
-        for n in self.index.near(to[0], to[1], GOAL_RADIUS_M) {
+        for n in self.near(to[0], to[1], GOAL_RADIUS_M) {
             if dist2(&self.pos[n as usize], &p) > GOAL_RADIUS_M
                 || (h.is_none() && self.is_inside(n))
             {
@@ -540,7 +859,6 @@ impl Graph {
         }
         let p = [to[0], to[1], 0.0];
         let near: Vec<(f32, u32)> = self
-            .index
             .near(to[0], to[1], GOAL_RADIUS_M)
             .filter(|&n| !self.is_inside(n))
             .map(|n| (dist2(&self.pos[n as usize], &p), n))
@@ -570,8 +888,7 @@ impl Graph {
     /// [`HEIGHT_WEIGHT`] times: where a lift, a portal or a well stands
     /// on the graph.
     pub fn node_near(&self, at: Point, r: f32, dh: f32) -> Option<u32> {
-        self.index
-            .near(at[0], at[1], r)
+        self.near(at[0], at[1], r)
             .filter(|&n| {
                 let q = &self.pos[n as usize];
                 dist2(q, &at) <= r && (q[2] - at[2]).abs() <= dh
@@ -634,6 +951,7 @@ impl Graph {
                         points,
                         expanded: expanded_total,
                         out,
+                        notes: self.notes_on(&nodes),
                     });
                 }
                 (None, expanded) => expanded_total += expanded,
@@ -675,7 +993,7 @@ impl Graph {
             expanded += 1;
             for &m in self.edges(node) {
                 let p = self.pos[m as usize];
-                let cost = g_here + dist3(&here, &p);
+                let cost = g_here + dist3(&here, &p) + self.falls.cost(node, m);
                 if cost < best[m as usize] {
                     best[m as usize] = cost;
                     prev[m as usize] = node;
@@ -789,7 +1107,7 @@ impl Graph {
             }
             let here = self.pos[node as usize];
             for &m in self.edges(node) {
-                let cost = d + dist3(&here, &self.pos[m as usize]);
+                let cost = d + dist3(&here, &self.pos[m as usize]) + self.falls.cost(node, m);
                 if cost < scratch.get(m) {
                     scratch.set(m, cost);
                     open.push(Open {
@@ -812,7 +1130,7 @@ impl Graph {
         out.extend_from_slice(&(self.pos.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.to.len() as u32).to_le_bytes());
         let mut last = [0i64; 3];
-        for p in &self.pos {
+        for p in self.pos.iter() {
             for k in 0..3 {
                 let q = (p[k] * QUANT).round() as i64;
                 put_var(&mut out, zigzag(q - last[k]));
@@ -828,6 +1146,10 @@ impl Graph {
                 prev = b as i64;
             }
         }
+        // Version 2: the gates, as JSON after their length.
+        let gates = serde_json::to_vec(&*self.gates).unwrap_or_default();
+        out.extend_from_slice(&(gates.len() as u32).to_le_bytes());
+        out.extend_from_slice(&gates);
         let sum = fnv(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
@@ -843,7 +1165,7 @@ impl Graph {
             return Err("path graph damaged (checksum)".into());
         }
         let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        if version != FILE_VERSION {
+        if version != FILE_VERSION && version != 1 {
             return Err(format!(
                 "path graph version {version}, expected {FILE_VERSION}"
             ));
@@ -890,10 +1212,36 @@ impl Graph {
             }
             first.push(to.len() as u32);
         }
-        if to.len() != ne || r.at != body.len() {
+        if to.len() != ne {
             return Err("path graph sizes do not match".into());
         }
-        Ok(Graph::new(map, pos, first, to))
+        let gates: GateTable = if version >= 2 {
+            let len = r.u32()? as usize;
+            let json = body
+                .get(r.at..r.at + len)
+                .ok_or("path graph gates truncated")?;
+            r.at += len;
+            serde_json::from_slice(json).map_err(|e| format!("path graph gates: {e}"))?
+        } else {
+            GateTable::default()
+        };
+        if r.at != body.len() {
+            return Err("path graph sizes do not match".into());
+        }
+        if gates
+            .edges
+            .iter()
+            .any(|&(a, b, g)| a as usize >= n || b as usize >= n || g as usize >= gates.gates.len())
+            || gates
+                .nodes
+                .iter()
+                .any(|&(a, b, g)| a > b || b as usize > n || g as usize >= gates.gates.len())
+        {
+            return Err("path graph gates out of range".into());
+        }
+        let mut g = Graph::new(map, pos, first, to);
+        g.gates = Arc::new(gates);
+        Ok(g)
     }
 }
 
@@ -1143,7 +1491,7 @@ impl Graph {
             let low = SPRING_MIN_UP_M.max(SPRING_MIN_UP_PART * s.rise);
             // (node, the jump reaches it, a drop from it is safe)
             let mut found: Vec<(u32, bool, bool)> = Vec::new();
-            for n in self.index.near(s.at[0], s.at[1], reach) {
+            for n in self.near(s.at[0], s.at[1], reach) {
                 let q = &self.pos[n as usize];
                 let dh = q[2] - s.at[2];
                 if dh < low || walked.contains_key(&n) || self.is_inside(n) {
@@ -1234,8 +1582,7 @@ impl Graph {
     /// The node nearest `at` that is no small dungeon's (a cave under a
     /// cliff is not the ground a spring stands on).
     fn open_node_near(&self, at: Point, r: f32, dh: f32) -> Option<u32> {
-        self.index
-            .near(at[0], at[1], r)
+        self.near(at[0], at[1], r)
             .filter(|&n| {
                 let q = &self.pos[n as usize];
                 !self.is_inside(n) && dist2(q, &at) <= r && (q[2] - at[2]).abs() <= dh
@@ -1316,6 +1663,9 @@ pub struct Part {
     pub map: MapName,
     pub points: Vec<Point>,
     pub length_m: f32,
+    /// The drops that hurt, ladders and lifts along it, in order (stage
+    /// 61).
+    pub notes: Vec<WayNote>,
 }
 
 /// A path across the maps: walk part 0, take connection 0, walk part 1,
@@ -1775,8 +2125,13 @@ impl World {
                 }
             };
             for &m in self.graphs[n.0].edges(node) {
-                let p = self.graphs[n.0].pos[m as usize];
-                relax((n.0, m), g_here + dist3(&here, &p), None);
+                let g = &self.graphs[n.0];
+                let p = g.pos[m as usize];
+                relax(
+                    (n.0, m),
+                    g_here + dist3(&here, &p) + g.falls.cost(node, m),
+                    None,
+                );
             }
             if let Some(hops) = self.from_node.get(&n) {
                 for &k in hops {
@@ -1797,9 +2152,23 @@ impl World {
         expanded: usize,
     ) -> Route {
         let mut parts: Vec<(MapName, Vec<Point>)> = Vec::new();
+        let mut notes: Vec<Vec<WayNote>> = Vec::new();
         let mut via = Vec::new();
         for (i, &(n, hop)) in nodes.iter().enumerate() {
             let map = self.graphs[n.0].map;
+            // A hurting drop, a ladder or a lift from the node before, on
+            // the same graph.
+            if hop.is_none()
+                && let Some(&(p, _)) = i.checked_sub(1).and_then(|j| nodes.get(j))
+                && p.0 == n.0
+                && let Some(d) = self.graphs[n.0].notes_on(&[p.1, n.1]).pop()
+                && let Some(list) = notes.last_mut()
+            {
+                list.push(d);
+            }
+            if hop.is_some() || i == 0 {
+                notes.push(Vec::new());
+            }
             match hop {
                 Some(k) => {
                     let h = self.hops[k];
@@ -1843,12 +2212,14 @@ impl World {
         }
         let parts: Vec<Part> = parts
             .into_iter()
-            .map(|(map, pts)| {
+            .zip(notes)
+            .map(|((map, pts), notes)| {
                 let points = smooth(&pts);
                 Part {
                     map,
                     length_m: length(&points),
                     points,
+                    notes,
                 }
             })
             .collect();
@@ -2011,6 +2382,109 @@ mod tests {
             }
         }
         (b.finish(MapName::Overworld), id)
+    }
+
+    /// A ledge 20 m high and the ground 17 m under it, 8 m out: a drop
+    /// that hurts (about 35 %). Beside it a ramp down from the ledge to
+    /// the ground, out `out` metres and back, in steps of 4 m.
+    fn ledge(out: f32) -> (Graph, u32, u32) {
+        let mut b = GraphBuilder::default();
+        let top = b.add_node([0.0, 0.0, 20.0]);
+        let bottom = b.add_node([8.0, 0.0, 3.0]);
+        b.add_edge(top, bottom);
+        let turn = [0.0, out];
+        let legs = [([0.0, 0.0], turn), (turn, [8.0, 0.0])];
+        let len: f32 = legs
+            .iter()
+            .map(|(a, c)| (c[0] - a[0]).hypot(c[1] - a[1]))
+            .sum();
+        let mut prev = top;
+        let mut walked = 0.0;
+        for (a, c) in legs {
+            let l = (c[0] - a[0]).hypot(c[1] - a[1]);
+            let n = (l / 4.0).ceil() as usize;
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                walked += l / n as f32;
+                let h = 20.0 - 17.0 * walked / len;
+                let node = if (t - 1.0).abs() < 1e-6 && c == [8.0, 0.0] {
+                    bottom
+                } else {
+                    b.add_node([a[0] + t * (c[0] - a[0]), a[1] + t * (c[1] - a[1]), h])
+                };
+                b.add_two_way(prev, node);
+                prev = node;
+            }
+        }
+        let mut g = b.finish(MapName::Overworld);
+        g.set_falls(&[(top, bottom, 17.0)]);
+        (g, top, bottom)
+    }
+
+    #[test]
+    fn a_safe_way_round_wins_over_a_drop_that_hurts_when_not_much_longer() {
+        // 60 m round against 8 m and 35 % of health: round.
+        let (g, top, bottom) = ledge(30.0);
+        let to = g.position(bottom);
+        let f = g
+            .find(g.position(top), true, [to[0], to[1]], Some(to[2]))
+            .unwrap();
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
+        assert!(f.length_m > 50.0);
+        // 300 m round: the drop, named with its fall and its cost.
+        let (g, top, _) = ledge(150.0);
+        let f = g
+            .find(g.position(top), true, [to[0], to[1]], Some(to[2]))
+            .unwrap();
+        assert_eq!(
+            f.notes,
+            vec![WayNote {
+                kind: NoteKind::Drop,
+                at: g.position(top),
+                down_m: 17.0,
+                hp_pct: 35,
+            }]
+        );
+        assert!(f.length_m < 20.0);
+        // Without the fall noted (a build from before stage 61) the drop
+        // is a way like any other.
+        let (mut g, top, _) = ledge(30.0);
+        g.set_falls(&[]);
+        let f = g
+            .find(g.position(top), true, [to[0], to[1]], Some(to[2]))
+            .unwrap();
+        assert!(f.notes.is_empty() && f.length_m < 20.0);
+    }
+
+    #[test]
+    fn a_ladder_on_a_path_is_named_up_or_down() {
+        let mut b = GraphBuilder::default();
+        let foot = b.add_node([0.0, 0.0, 0.0]);
+        let top = b.add_node([1.0, 0.0, 30.0]);
+        let edge = b.add_node([9.0, 0.0, 30.0]);
+        b.add_two_way(foot, top);
+        b.add_two_way(top, edge);
+        let mut g = b.finish(MapName::Overworld);
+        g.set_climbs(&[(foot, top, NoteKind::Ladder)]);
+        // Kept when the falls are set after it.
+        g.set_falls(&[]);
+        let up = g
+            .find(g.position(foot), true, [9.0, 0.0], Some(30.0))
+            .unwrap();
+        assert_eq!(up.notes.len(), 1);
+        assert_eq!(up.notes[0].kind, NoteKind::Ladder);
+        assert_eq!(up.notes[0].down_m, -30.0);
+        assert_eq!(up.notes[0].hp_pct, 0);
+        let down = g
+            .find(g.position(edge), true, [0.0, 0.0], Some(0.0))
+            .unwrap();
+        assert_eq!(down.notes[0].down_m, 30.0);
+        // An edge the graph does not hold is no ladder.
+        g.set_climbs(&[(foot, edge, NoteKind::Ladder)]);
+        let up = g
+            .find(g.position(foot), true, [9.0, 0.0], Some(30.0))
+            .unwrap();
+        assert!(up.notes.is_empty());
     }
 
     /// A hill and a cave under it: a row of land nodes 8 m apart at
@@ -2856,5 +3330,273 @@ mod tests {
         assert!(s.len() >= 3 && s.len() <= 5);
         assert!(length(&s) < length(&pts));
         assert!(length(&s) > 28.0);
+    }
+
+    // --- stage 57: the world state's gates ---------------------------------
+
+    /// A field 11 by 11 nodes, 8 m apart, with a wall down x = 5 but at
+    /// its two ends: the north end (y = 0) is a door between x = 4 and 5
+    /// that opens from the east; the south end (y = 10) is open.
+    fn door_field() -> (Graph, Vec<Option<u32>>) {
+        door_field_walled(10)
+    }
+
+    /// The door field with the wall from row 1 up to `wall_to` (10: no
+    /// way round, the door is the only one).
+    fn door_field_walled(wall_to: usize) -> (Graph, Vec<Option<u32>>) {
+        let walls: Vec<(usize, usize)> = (1..wall_to).map(|y| (5, y)).collect();
+        let (g, id) = grid(11, 11, 8.0, &walls);
+        let (a, b) = (id[4].unwrap(), id[5].unwrap());
+        let mut table = GateTable::default();
+        table.gates.push(crate::ways::Gate {
+            id: 10001560,
+            kind: crate::ways::GateKind::OneWay,
+            flags: vec![10000560, 10008560],
+            item: None,
+            at: [36.0, 0.0, 0.0],
+            front: Some([1.0, 0.0]),
+            lever: None,
+            text: String::new(),
+            source: "test".into(),
+            hand: false,
+        });
+        table.edges = vec![(a, b, 0), (b, a, 0)];
+        let mut g = Graph::from_bytes(&g.to_bytes()).unwrap();
+        g.gates = Arc::new(table);
+        (Graph::from_bytes(&g.to_bytes()).unwrap(), id)
+    }
+
+    fn walk(g: &Graph, from: [f32; 2], to: [f32; 2]) -> f32 {
+        g.find([from[0], from[1], 0.0], true, to, Some(0.0))
+            .unwrap()
+            .length_m
+    }
+
+    #[test]
+    fn a_closed_one_way_door_is_walked_from_its_open_side_only() {
+        let (g, _) = door_field();
+        assert_eq!(g.gates().gates.len(), 1, "the gates are kept in the file");
+        // No world state: every way open, the graph as it is.
+        assert!(g.with_state(&WorldState::default()).is_none());
+        assert!(walk(&g, [0.0, 0.0], [80.0, 0.0]) < 85.0);
+        let fresh = g.with_state(&WorldState::fresh()).unwrap();
+        // From the west the door does not open: round by the south end.
+        assert!(walk(&fresh, [0.0, 0.0], [80.0, 0.0]) > 200.0);
+        // From the east it does: straight through.
+        assert!(walk(&fresh, [80.0, 0.0], [0.0, 0.0]) < 85.0);
+        // Opened (its flag on): both ways.
+        let open = WorldState::read([10008560], []);
+        assert!(g.with_state(&open).is_none());
+    }
+
+    #[test]
+    fn a_waypoint_behind_a_closed_door_leads_to_the_door_and_says_so() {
+        use crate::coords::MapName;
+        use crate::navigate::{Follower, Here, Target, explain_closed};
+        let (g, _) = door_field_walled(11);
+        let fresh = WorldState {
+            known: true,
+            ..WorldState::fresh()
+        };
+        let applied = g.with_state(&fresh).unwrap();
+        let find = |from: [f32; 3], to: [f32; 2]| {
+            let here = Here {
+                map: MapName::Overworld,
+                at: from,
+                have_height: true,
+            };
+            let target = Target {
+                route: "r".into(),
+                waypoint: 1,
+                name: "w".into(),
+                map: MapName::Overworld,
+                x: to[0],
+                y: to[1],
+                h: Some(0.0),
+                dungeon: None,
+            };
+            let mut info = Follower::default()
+                .find(here, target, Some(&applied), None, 1)
+                .clone();
+            explain_closed(&mut info, &g, &here, &fresh);
+            info
+        };
+        // From the west the door does not open, and there is no way
+        // round: the path leads to the door and says what opens it.
+        let info = find([0.0, 0.0, 0.0], [80.0, 0.0]);
+        assert!(info.world_state);
+        let b = info.blocked.as_ref().expect("the closed door is named");
+        assert_eq!(b.id, 10001560);
+        assert_eq!(b.says, "Opens from the other side");
+        assert!(info.found);
+        assert_eq!(*info.points.last().unwrap(), b.at);
+        assert!(info.length_m < 45.0, "{}", info.length_m);
+        // From the east it opens: no word of it.
+        let info = find([80.0, 0.0, 0.0], [0.0, 0.0]);
+        assert!(info.blocked.is_none() && info.shorter_closed.is_none());
+        assert!(info.length_m < 85.0);
+        // With a way round, much longer: the path goes round, and the
+        // shorter way's door is named.
+        let (g2, _) = door_field_walled(10);
+        let round = g2.with_state(&fresh).unwrap();
+        let here = Here {
+            map: MapName::Overworld,
+            at: [0.0, 0.0, 0.0],
+            have_height: true,
+        };
+        let target = Target {
+            route: "r".into(),
+            waypoint: 1,
+            name: "w".into(),
+            map: MapName::Overworld,
+            x: 80.0,
+            y: 0.0,
+            h: Some(0.0),
+            dungeon: None,
+        };
+        let mut info = Follower::default()
+            .find(here, target, Some(&round), None, 1)
+            .clone();
+        explain_closed(&mut info, &g2, &here, &fresh);
+        assert!(info.blocked.is_none());
+        assert_eq!(info.shorter_closed.as_ref().map(|b| b.id), Some(10001560));
+        // No world state known: nothing said, every way open.
+        let mut info = Follower::default()
+            .find(here, target_clone(), Some(&g2), None, 1)
+            .clone();
+        explain_closed(&mut info, &g2, &here, &WorldState::default());
+        assert!(!info.world_state && info.blocked.is_none() && info.shorter_closed.is_none());
+    }
+
+    fn target_clone() -> crate::navigate::Target {
+        crate::navigate::Target {
+            route: "r".into(),
+            waypoint: 1,
+            name: "w".into(),
+            map: crate::coords::MapName::Overworld,
+            x: 80.0,
+            y: 0.0,
+            h: Some(0.0),
+            dungeon: None,
+        }
+    }
+
+    #[test]
+    fn a_flag_that_changes_changes_the_path() {
+        let (g, _) = door_field();
+        let mut state = WorldState::fresh();
+        let before = walk(&g.with_state(&state).unwrap(), [0.0, 0.0], [80.0, 0.0]);
+        state.flags.insert(10000560);
+        let after = g.with_state(&state).map_or_else(
+            || walk(&g, [0.0, 0.0], [80.0, 0.0]),
+            |s| walk(&s, [0.0, 0.0], [80.0, 0.0]),
+        );
+        assert!(before > 200.0 && after < 85.0, "{before} then {after}");
+    }
+
+    #[test]
+    fn the_closed_way_is_named_on_the_path_through_it() {
+        let (g, _) = door_field();
+        let fresh = WorldState::fresh();
+        let through = g
+            .find([0.0, 0.0, 0.0], true, [80.0, 0.0], Some(0.0))
+            .unwrap();
+        let b = g.blocked_on(&through.points, &fresh).unwrap();
+        assert_eq!(b.id, 10001560);
+        assert_eq!(b.says, "Opens from the other side");
+        // Walked from the side it opens from: nothing closed.
+        let back = g
+            .find([80.0, 0.0, 0.0], true, [0.0, 0.0], Some(0.0))
+            .unwrap();
+        assert!(g.blocked_on(&back.points, &fresh).is_none());
+        // Open: nothing closed.
+        assert!(
+            g.blocked_on(&through.points, &WorldState::read([10000560], []))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_city_in_two_states_takes_the_nodes_of_the_state_it_is_in() {
+        // Two copies of one street at the same place: the royal city
+        // (nodes 0..10) and the ashen one (10..20), each joined to a
+        // road west of it (20..25) at its first node.
+        let mut b = GraphBuilder::default();
+        for _ in 0..2 {
+            for x in 0..10 {
+                b.add_node([100.0 + x as f32 * 8.0, 0.0, 0.0]);
+            }
+        }
+        for row in [0u32, 10] {
+            for x in 0..9 {
+                b.add_two_way(row + x, row + x + 1);
+            }
+        }
+        for x in 0..5 {
+            b.add_node([60.0 + x as f32 * 8.0, 0.0, 0.0]);
+        }
+        for x in 20..24 {
+            b.add_two_way(x, x + 1);
+        }
+        b.add_two_way(24, 0);
+        b.add_two_way(24, 10);
+        let gate = |kind| crate::ways::Gate {
+            id: 1,
+            kind,
+            flags: vec![118],
+            item: None,
+            at: [100.0, 0.0, 0.0],
+            front: None,
+            lever: None,
+            text: String::new(),
+            source: "test".into(),
+            hand: false,
+        };
+        b.set_gates(GateTable {
+            gates: vec![
+                gate(crate::ways::GateKind::StateOff),
+                gate(crate::ways::GateKind::StateOn),
+            ],
+            edges: Vec::new(),
+            nodes: vec![(0, 10, 0), (10, 20, 1)],
+        });
+        let g = Graph::from_bytes(&b.finish(MapName::Overworld).to_bytes()).unwrap();
+        let royal = g.with_state(&WorldState::fresh()).unwrap();
+        let ashen = g.with_state(&WorldState::read([118], [])).unwrap();
+        for (city, on, off) in [(&royal, 0..10, 10..20), (&ashen, 10..20, 0..10)] {
+            for n in off {
+                assert!(city.is_off(n) && city.edges(n).is_empty());
+            }
+            for n in on.clone() {
+                assert!(!city.is_off(n));
+            }
+            // A walk into the city ends on the nodes of its state.
+            let f = city
+                .find([60.0, 0.0, 0.0], true, [156.0, 0.0], Some(0.0))
+                .unwrap();
+            assert!(f.length_m < 110.0);
+            let end = city
+                .near(156.0, 0.0, 1.0)
+                .filter(|&n| dist2(&city.position(n), &[156.0, 0.0, 0.0]) < 1.0)
+                .collect::<Vec<_>>();
+            assert_eq!(end.len(), 1);
+            assert!(on.contains(&end[0]));
+        }
+    }
+
+    #[test]
+    fn a_graph_file_of_version_1_reads_without_gates() {
+        let (g, _) = grid(4, 4, 8.0, &[]);
+        let mut b = g.to_bytes();
+        // Make it a version-1 file: no gates after the edges.
+        b.truncate(b.len() - 8);
+        let gates = serde_json::to_vec(&GateTable::default()).unwrap();
+        b.truncate(b.len() - gates.len() - 4);
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let sum = fnv(&b);
+        b.extend_from_slice(&sum.to_le_bytes());
+        let h = Graph::from_bytes(&b).unwrap();
+        assert!(h.gates().is_empty());
+        assert_eq!(h.edge_count(), g.edge_count());
     }
 }

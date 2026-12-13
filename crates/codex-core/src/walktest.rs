@@ -109,6 +109,9 @@ pub struct Case {
     /// The height of the floor to walk to there, if it is to be that one
     /// (a door at the foot of a cliff).
     pub h: Option<f32>,
+    /// Event flags set (true) or cleared before the warp (stage 57: a
+    /// gate open or closed in the run's world).
+    pub flags: Vec<(u32, bool)>,
 }
 
 /// A point to check on a path.
@@ -932,6 +935,13 @@ impl WalkTest {
         (lost > 0).then_some(lost)
     }
 
+    /// The flags of the case being walked, set before its warp.
+    pub fn case_flags(&self) -> &[(u32, bool)] {
+        self.cases
+            .get(self.index)
+            .map_or(&[], |c| c.flags.as_slice())
+    }
+
     /// Called every frame with the latest position.
     pub fn step(&mut self, p: &Position) -> Action {
         let in_world = matches!(p.status, Status::Tracking | Status::Unmapped);
@@ -1338,6 +1348,7 @@ mod tests {
             pos: [0.0, ground(0.0), 0.0],
             to: [0.0; 2],
             h: None,
+            flags: Vec::new(),
         }]);
         for _ in 0..20_000 {
             let p = game.frame(ground);
@@ -1433,6 +1444,7 @@ mod tests {
             pos: [0.0, 10.0, 0.0],
             to: [0.0; 2],
             h: None,
+            flags: Vec::new(),
         }]);
         for _ in 0..40_000 {
             let p = game.frame(&|_| 10.0);
@@ -1561,6 +1573,7 @@ mod tests {
             pos: [0.0, 10.0, 0.0],
             to: [0.0; 2],
             h: None,
+            flags: Vec::new(),
         }])
         .with_stray();
         // The follower: a path along the line the character starts on,

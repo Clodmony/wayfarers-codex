@@ -376,7 +376,18 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
     let passages = || {
         let mods = crate::mods::files();
         let layouts = codex_items::GameFiles::open(files, &mods, oodle)?;
-        codex_items::links::read(&layouts, &mapper)
+        let mut l = codex_items::links::read(&layouts, &mapper)?;
+        // The ways the world state opens and closes (stage 57).
+        let empty = codex_items::gates::ObjActRows::new();
+        let rows = crate::game::OBJACT_ROWS.get().unwrap_or(&empty);
+        match codex_items::gates::read(&layouts, &mapper, rows) {
+            Ok(g) => {
+                log(&format!("paths: {} gates of the world state read", g.len()));
+                l.gates = g;
+            }
+            Err(e) => log(&format!("paths: no gates of the world state ({e})")),
+        }
+        Ok(l)
     };
     codex_map::pathgraph::ensure_paths(files, data_dir, oodle, &mapper, &passages, &mut |ev| {
         match ev {

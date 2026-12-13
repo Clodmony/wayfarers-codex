@@ -38,6 +38,7 @@ pub mod emevd;
 pub mod esd;
 pub mod fights;
 pub mod fmg;
+pub mod gates;
 pub mod geom;
 pub mod icons;
 pub mod inside;
@@ -1516,6 +1517,12 @@ pub trait Source {
     fn each_talk(&self, _each: &mut EachScript) -> Result<()> {
         Ok(())
     }
+    /// Any other game file by its archive path (`/asset/aeg/aeg219/aeg219_000.geombnd.dcx`),
+    /// unpacked: a mod's copy first. None when it is not there (or by
+    /// default).
+    fn read_file(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// How many blocks were found in two archives.
     fn duplicates(&self) -> usize {
         0
@@ -1604,7 +1611,11 @@ impl<'a> GameFiles<'a> {
         let keys = find_pem_keys(&exe);
         drop(exe);
         let mut archives = Vec::new();
-        for name in archive_names(game_dir) {
+        // Data1 holds the assets' models (stage 57: the doors' shapes);
+        // not in the fingerprint, which stays as it was.
+        let mut names = archive_names(game_dir);
+        names.insert(1, "Data1");
+        for name in names {
             archives.push((name, Archive::open(game_dir, name, &keys)?));
         }
         // The DLC's archive first: its copy of a block wins.
@@ -1829,6 +1840,26 @@ impl Source for GameFiles<'_> {
             each(name, self.read(at));
         }
         Ok(())
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        if let Some(f) = self.mods.find(path) {
+            return self.read(&FileAt::Mod(f.clone())).ok();
+        }
+        let h = path_hash(path);
+        let found = {
+            let archives = self.archives.borrow();
+            (0..archives.len()).rev().find_map(|i| {
+                archives[i]
+                    .1
+                    .entries
+                    .iter()
+                    .find(|e| e.hash == h)
+                    .map(|e| (i, e.clone()))
+            })
+        };
+        let (i, e) = found?;
+        self.read(&FileAt::Archive(i, e)).ok()
     }
 
     fn duplicates(&self) -> usize {

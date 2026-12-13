@@ -25,7 +25,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::coords::MapName;
-use crate::paths::{Found, Graph, InsideDungeon, Link, LinkEnd, NoPath, Point, Route, Via, World};
+use crate::paths::{
+    Found, Graph, InsideDungeon, Link, LinkEnd, NoPath, NoteKind, Point, Route, Via, WayNote, World,
+};
 use crate::server::MapState;
 use crate::store::Store;
 use crate::tracker::{Position, Status};
@@ -126,6 +128,9 @@ pub struct PathPart {
     /// Pixel x, pixel y and height of each point.
     pub points: Vec<Point>,
     pub length_m: f32,
+    /// The drops along it that hurt, its ladders and lifts (stage 61).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WayNote>,
 }
 
 /// A connection on a path: the lift, well, sending gate or coffin between
@@ -181,6 +186,7 @@ fn parts_of(r: Route) -> (Vec<PathPart>, Vec<PathVia>) {
             map: p.map,
             points: p.points,
             length_m: p.length_m,
+            notes: p.notes,
         })
         .collect();
     (parts, via)
@@ -244,6 +250,24 @@ pub struct PathInfo {
     /// [`Corner`]. None for a path searched from the player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<Corner>,
+    /// What the guide names along `points` (stage 61): the drops that
+    /// hurt (the ledge, how deep, about how much health; a deadly drop
+    /// is never on a path), the ladders and the lifts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WayNote>,
+    /// The way to the waypoint is closed in the player's world (stage
+    /// 57): the path leads to the closed door or gate and ends there, and
+    /// this says what opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<crate::ways::Blocked>,
+    /// A much shorter way than the path is closed (stage 57): what opens
+    /// it. The path itself goes round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shorter_closed: Option<crate::ways::Blocked>,
+    /// Whether the player's world state was read (stage 57): false, every
+    /// way counts as open (a page without the game, an old save).
+    #[serde(default)]
+    pub world_state: bool,
 }
 
 /// The entrance a path leads to in place of a waypoint inside a small
@@ -524,6 +548,69 @@ pub fn round_corner(
     ))
 }
 
+/// How much shorter a closed way must be than the open path to be told
+/// (`shorter_closed`): the closed one at most this part of it, and at
+/// least [`SHORTER_BY_M`] shorter.
+const SHORTER_PART: f32 = 0.6;
+const SHORTER_BY_M: f32 = 100.0;
+
+/// Says why a path's way is closed in the player's world (stage 57): when
+/// the search on the graph as the world leaves it (`info`) found no way to
+/// the waypoint's floor, the search on the graph as read (`raw`, every way
+/// open) is tried; if that way goes through a closed gate, the path leads
+/// to the gate and `blocked` says what opens it. When the path was found
+/// but a much shorter way is closed, `shorter_closed` says so.
+pub fn explain_closed(
+    info: &mut PathInfo,
+    raw: &Graph,
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
+    info.world_state = state.known;
+    if !state.known
+        || raw.gates().is_empty()
+        || info.map != info.target.map
+        || info.corner.is_some()
+    {
+        return;
+    }
+    let to = [info.target.x, info.target.y];
+    let failed = !info.found || info.ends_off_m.is_some() || info.entrance.is_some();
+    if !failed && !info.via.is_empty() {
+        return;
+    }
+    let Ok(f) = raw.find(here.at, here.have_height, to, info.target.h) else {
+        return;
+    };
+    let Some(b) = raw.blocked_on(&f.points, state) else {
+        return;
+    };
+    if failed {
+        // Up to the closed way and no farther.
+        let mut pts: Vec<Point> = Vec::new();
+        for w in f.points.windows(2) {
+            pts.push(w[0]);
+            let d = |p: &Point| (p[0] - b.at[0]).hypot(p[1] - b.at[1]);
+            if d(&w[1]) < 6.0 || d(&w[0]) < 6.0 {
+                break;
+            }
+        }
+        pts.push(b.at);
+        info.length_m = crate::paths::length(&pts);
+        info.points = pts;
+        info.found = true;
+        info.reason = None;
+        info.ends_off_m = None;
+        info.entrance = None;
+        info.out = None;
+        info.blocked = Some(b);
+    } else if f.length_m <= info.length_m * SHORTER_PART
+        && info.length_m - f.length_m >= SHORTER_BY_M
+    {
+        info.shorter_closed = Some(b);
+    }
+}
+
 /// `/api/path`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PathView {
@@ -556,6 +643,11 @@ pub struct Graphs {
     /// The overworld and the underground joined at them, made on first
     /// use; `Some(None)`: there is nothing to join.
     world: Option<Option<Arc<World>>>,
+    /// The graphs as read (every way open), by map, when the world state
+    /// makes `loaded` differ (stage 57).
+    raw: BTreeMap<MapName, Arc<Graph>>,
+    /// The player's world as the gates read it; not known: every way open.
+    state: crate::ways::WorldState,
 }
 
 impl Graphs {
@@ -579,6 +671,7 @@ impl Graphs {
             .map(Arc::new);
         self.dir = dir;
         self.loaded.clear();
+        self.raw.clear();
         self.broken.clear();
         self.world = None;
         self.generation += 1;
@@ -624,7 +717,77 @@ impl Graphs {
         world
     }
 
-    /// A map's graph, read on first use. `None`: no graph for it.
+    /// The player's world as the gates read it.
+    pub fn state(&self) -> &crate::ways::WorldState {
+        &self.state
+    }
+
+    /// Takes the player's world state (stage 57): when it opens or closes
+    /// a way of a graph read so far, the graphs are taken again as it
+    /// leaves them and the generation counts up (the paths are found
+    /// again). Returns whether anything changed.
+    pub fn set_state(&mut self, state: crate::ways::WorldState) -> bool {
+        if state == self.state {
+            return false;
+        }
+        let before: Vec<(MapName, bool)> = self.loaded.keys().map(|&m| (m, true)).collect();
+        let old = std::mem::replace(&mut self.state, state);
+        let mut changed = old.known != self.state.known;
+        for (map, _) in before {
+            let Some(raw) = self.raw.get(&map).cloned() else {
+                continue;
+            };
+            let t = raw.gates();
+            if t.is_empty() {
+                continue;
+            }
+            let flags_differ = t
+                .flags()
+                .iter()
+                .any(|f| old.flags.contains(f) != self.state.flags.contains(f));
+            let items_differ = t
+                .items()
+                .iter()
+                .any(|i| old.items.contains(i) != self.state.items.contains(i));
+            if changed || flags_differ || items_differ {
+                let g = raw
+                    .with_state(&self.state)
+                    .map_or_else(|| raw.clone(), Arc::new);
+                self.loaded.insert(map, g);
+                changed = true;
+            }
+        }
+        if changed {
+            self.world = None;
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// A map's graph as read, every way open (for saying which closed way
+    /// a route would take).
+    pub fn raw(&mut self, map: MapName, log: &dyn Fn(&str)) -> Option<Arc<Graph>> {
+        self.get(map, log)?;
+        self.raw.get(&map).cloned()
+    }
+
+    /// The event flags and key items the gates of the graphs read so far
+    /// read.
+    pub fn watched(&self) -> (Vec<u32>, Vec<u32>) {
+        let (mut flags, mut items) = (Vec::new(), Vec::new());
+        for g in self.raw.values() {
+            flags.extend(g.gates().flags());
+            items.extend(g.gates().items());
+        }
+        flags.sort_unstable();
+        flags.dedup();
+        items.sort_unstable();
+        items.dedup();
+        (flags, items)
+    }
+
+    /// A map's graph, read on first use, as the player's world leaves it.
+    /// `None`: no graph for it.
     pub fn get(&mut self, map: MapName, log: &dyn Fn(&str)) -> Option<Arc<Graph>> {
         if let Some(g) = self.loaded.get(&map) {
             return Some(g.clone());
@@ -640,6 +803,8 @@ impl Graphs {
         match read {
             Ok(mut g) => {
                 g.set_dungeons(inside_dungeons(self.dir.as_deref(), map));
+                g.set_falls(&read_falls(self.dir.as_deref(), map));
+                g.set_climbs(&read_climbs(self.dir.as_deref(), map));
                 log(&format!(
                     "paths: {} graph read: {} nodes, {} edges ({:.0} ms)",
                     map.as_str(),
@@ -647,7 +812,16 @@ impl Graphs {
                     g.edge_count(),
                     t.elapsed().as_secs_f32() * 1000.0
                 ));
+                if !g.gates().is_empty() {
+                    log(&format!(
+                        "paths: {} graph: {} ways the world state opens or closes",
+                        map.as_str(),
+                        g.gates().gates.len()
+                    ));
+                }
                 let g = Arc::new(g);
+                self.raw.insert(map, g.clone());
+                let g = g.with_state(&self.state).map_or(g, Arc::new);
                 self.loaded.insert(map, g.clone());
                 Some(g)
             }
@@ -666,6 +840,69 @@ impl Graphs {
 
 /// The connections' file beside the graphs (a list of [`Link`]).
 pub const LINKS_FILE: &str = "links.json";
+
+/// The ways down a build weighed by their fall (stage 61, beside the
+/// graphs): per map, a list of `{from, to, depth_m, at, kind, block,
+/// cut}` (`codex_map::pathgraph::FallWay`). The hurting ones cost a path
+/// more ([`Graph::set_falls`]); the deadly ones are no edges.
+pub const FALLS_FILE: &str = "falls.json";
+/// The ladders and lifts of a build's graphs (stage 61, beside them):
+/// per map, a list of `{from, to, kind, at}`
+/// (`codex_map::pathgraph::ClimbWay`), named on a path that takes them
+/// ([`Graph::set_climbs`]).
+pub const CLIMBS_FILE: &str = "climbs.json";
+
+/// The hurting drops of a map's graph, from a build's [`FALLS_FILE`], as
+/// [`Graph::set_falls`] takes them (none without the file: a build from
+/// before stage 61).
+pub fn read_falls(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32, f32)> {
+    let read = || -> Option<Vec<(u32, u32, f32)>> {
+        let bytes = std::fs::read(dir?.join(FALLS_FILE)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Some(
+            v.get(map.as_str())?
+                .as_array()?
+                .iter()
+                .filter(|f| f.get("cut").and_then(|c| c.as_bool()) == Some(false))
+                // A way listed by hand that is gone down ledge by ledge
+                // (or a fall the game lands) is no drop that hurts.
+                .filter(|f| f.get("kind").and_then(|k| k.as_str()) != Some("staged"))
+                .filter_map(|f| {
+                    Some((
+                        f.get("from")?.as_u64()? as u32,
+                        f.get("to")?.as_u64()? as u32,
+                        f.get("depth_m")?.as_f64()? as f32,
+                    ))
+                })
+                .collect(),
+        )
+    };
+    read().unwrap_or_default()
+}
+
+/// The ladders and lifts of a map's graph, from a build's
+/// [`CLIMBS_FILE`], as [`Graph::set_climbs`] takes them (none without the
+/// file).
+pub fn read_climbs(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32, NoteKind)> {
+    let read = || -> Option<Vec<(u32, u32, NoteKind)>> {
+        let bytes = std::fs::read(dir?.join(CLIMBS_FILE)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Some(
+            v.get(map.as_str())?
+                .as_array()?
+                .iter()
+                .filter_map(|f| {
+                    Some((
+                        f.get("from")?.as_u64()? as u32,
+                        f.get("to")?.as_u64()? as u32,
+                        serde_json::from_value(f.get("kind")?.clone()).ok()?,
+                    ))
+                })
+                .collect(),
+        )
+    };
+    read().unwrap_or_default()
+}
 
 /// The node ranges of a map's small dungeons, from the build's manifest
 /// (`paths.json`: each block placed by a conversion row with its nodes;
@@ -999,8 +1236,10 @@ impl Follower {
                 None,
             )
         };
-        // Where a path from inside a small dungeon reaches the land.
+        // Where a path from inside a small dungeon reaches the land, and
+        // what the guide names on it.
         let mut out = None;
+        let mut notes = Vec::new();
         let (found, reason, points, route) = if !same_map {
             match across() {
                 Some(r) => (true, None, r.parts[0].points.clone(), Some(r)),
@@ -1024,6 +1263,7 @@ impl Follower {
                         Some(r) => (true, None, r.parts[0].points.clone(), Some(r)),
                         None => {
                             out = f.out;
+                            notes = f.notes;
                             (true, None, f.points, None)
                         }
                     },
@@ -1039,6 +1279,7 @@ impl Follower {
                         {
                             Some(f) => {
                                 out = f.out;
+                                notes = f.notes;
                                 (true, None, f.points, None)
                             }
                             None => straight(NoPath::Unreachable.as_str()),
@@ -1062,6 +1303,7 @@ impl Follower {
             ) {
                 Some((f, e)) => {
                     out = f.out;
+                    notes = f.notes;
                     entrance = Some(e);
                     (true, None, f.points)
                 }
@@ -1075,6 +1317,9 @@ impl Follower {
             (None, false) => straight_m,
         };
         let (parts, via) = route.map(parts_of).unwrap_or_default();
+        if let Some(first) = parts.first() {
+            notes = first.notes.clone();
+        }
         // Where it ends against the waypoint's height (a path through
         // connections ends on the waypoint's floor by its search, one to
         // a dungeon's entrance at the entrance).
@@ -1124,6 +1369,10 @@ impl Follower {
             millis: started.elapsed().as_secs_f32() * 1000.0,
             seq: self.seq,
             corner: None,
+            notes,
+            blocked: None,
+            shorter_closed: None,
+            world_state: false,
         };
         self.last = Some((info, generation));
         &self.last.as_ref().unwrap().0
@@ -1206,6 +1455,10 @@ impl Follower {
             millis: started.elapsed().as_secs_f32() * 1000.0,
             seq: self.seq,
             corner: Some(corner),
+            notes: leg.notes,
+            blocked: None,
+            shorter_closed: None,
+            world_state: false,
         };
         self.last = Some((info, generation));
         Some(&self.last.as_ref().unwrap().0)
@@ -1531,6 +1784,47 @@ pub fn parse_points(text: &str, map: MapName) -> Option<Vec<PlanPoint<'static>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_falls_and_climbs_files_give_the_hurting_drops_and_the_ladders() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-navigate-tests")
+            .join("falls");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // None without the files (a build from before stage 61).
+        assert!(read_falls(Some(&dir), MapName::Overworld).is_empty());
+        assert!(read_climbs(Some(&dir), MapName::Overworld).is_empty());
+        std::fs::write(
+            dir.join(FALLS_FILE),
+            r#"{"overworld": [
+                {"from": 1, "to": 2, "depth_m": 16.5, "at": [0, 0, 0], "kind": "navmesh", "cut": false},
+                {"from": 3, "to": 4, "depth_m": 30.0, "at": [0, 0, 0], "kind": "hand", "cut": true},
+                {"from": 5, "to": 6, "depth_m": 25.0, "at": [0, 0, 0], "kind": "staged", "cut": false}
+            ]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(CLIMBS_FILE),
+            r#"{"overworld": [{"from": 7, "to": 8, "kind": "ladder", "at": [0, 0, 0]},
+                {"from": 9, "to": 10, "kind": "lift", "at": [0, 0, 0]}]}"#,
+        )
+        .unwrap();
+        // The deadly one is no edge, the staged one no single fall.
+        assert_eq!(
+            read_falls(Some(&dir), MapName::Overworld),
+            vec![(1, 2, 16.5)]
+        );
+        assert!(read_falls(Some(&dir), MapName::Dlc).is_empty());
+        assert_eq!(
+            read_climbs(Some(&dir), MapName::Overworld),
+            vec![(7, 8, NoteKind::Ladder), (9, 10, NoteKind::Lift)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::paths::GraphBuilder;
 
     /// Open ground: a 40 × 40 grid of nodes 8 m apart, from pixel (0, 0).

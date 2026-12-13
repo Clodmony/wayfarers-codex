@@ -41,6 +41,9 @@ pub struct Edge {
     /// The face across the edge (low 22 bits: face index; the high bits
     /// name another mesh section, never seen set), or [`NO_FACE`].
     pub opposite_face: u32,
+    /// The edge across (a user edge's twin on the face it leads to), or
+    /// [`NO_FACE`] when the file does not say.
+    pub opposite_edge: u32,
     pub flags: u8,
 }
 
@@ -50,6 +53,16 @@ impl Edge {
         (self.opposite_face != NO_FACE && self.opposite_face >> 22 == 0)
             .then_some(self.opposite_face & 0x3F_FFFF)
     }
+}
+
+/// A user edge's fall (stage 61): how far below the start it lands
+/// (metres, down positive), and whether the way back up is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UserFall {
+    pub depth: f32,
+    pub two_way: bool,
+    /// Where it starts: the middle of its own two vertices.
+    pub start: [f32; 3],
 }
 
 /// One navmesh, in its block's coordinate frame (x east, y up, z north).
@@ -85,6 +98,7 @@ impl NavMesh {
         let e_b = t.field_offset(edge_t, "b")?;
         let e_face = t.field_offset(edge_t, "oppositeFace")?;
         let e_flags = t.field_offset(edge_t, "flags")?;
+        let e_edge = t.field_offset(edge_t, "oppositeEdge").ok();
 
         let array = |field: &str| -> Result<(usize, usize)> {
             let (at, n) = t.array(obj + t.field_offset(nm, field)?)?;
@@ -116,6 +130,10 @@ impl NavMesh {
                     a: u32_le(b, at + e_a)?,
                     b: u32_le(b, at + e_b)?,
                     opposite_face: u32_le(b, at + e_face)?,
+                    opposite_edge: match e_edge {
+                        Some(o) => u32_le(b, at + o)?,
+                        None => NO_FACE,
+                    },
                     flags: *b.get(at + e_flags).ok_or("navmesh truncated")?,
                 })
             })
@@ -184,6 +202,40 @@ impl NavMesh {
         }
         let s = face.start_user_edge as usize;
         &self.edges[s..s + face.user_edges as usize]
+    }
+
+    /// The fall of user edge `e` of face `f` (stage 61): it starts at the
+    /// middle of its own two vertices and lands at the middle of its
+    /// twin's on the face across (else that face's middle); the way back
+    /// is its twin, open unless flagged [`USER_EDGE_BLOCKED`] (no twin:
+    /// one way).
+    pub fn user_edge_fall(&self, f: usize, e: &Edge) -> Option<UserFall> {
+        let o = e.opposite()? as usize;
+        if o >= self.faces.len() {
+            return None;
+        }
+        let mid = |e: &Edge| {
+            let (a, b) = (self.vertices[e.a as usize], self.vertices[e.b as usize]);
+            [
+                (a[0] + b[0]) / 2.0,
+                (a[1] + b[1]) / 2.0,
+                (a[2] + b[2]) / 2.0,
+            ]
+        };
+        let start = mid(e);
+        let twin = (e.opposite_edge != NO_FACE && e.opposite_edge >> 22 == 0)
+            .then(|| self.edges.get((e.opposite_edge & 0x3F_FFFF) as usize))
+            .flatten()
+            .filter(|t| t.opposite() == Some(f as u32));
+        let land = match twin {
+            Some(t) => mid(t)[1],
+            None => self.face_centre(o).0[1],
+        };
+        Some(UserFall {
+            depth: start[1] - land,
+            two_way: twin.is_some_and(|t| t.flags & USER_EDGE_BLOCKED == 0),
+            start,
+        })
     }
 
     /// The mean of the face's corners and its area (horizontal, m²).
@@ -257,6 +309,7 @@ pub(crate) mod tests {
                     a,
                     b,
                     opposite_face: f.across[k].unwrap_or(NO_FACE),
+                    opposite_edge: NO_FACE,
                     flags: 4,
                 });
             }
@@ -274,6 +327,7 @@ pub(crate) mod tests {
                     a: f.verts[0],
                     b: f.verts[1],
                     opposite_face: to,
+                    opposite_edge: NO_FACE,
                     flags,
                 });
             }
@@ -292,7 +346,7 @@ pub(crate) mod tests {
         for e in &edges {
             data.extend_from_slice(&e.a.to_le_bytes());
             data.extend_from_slice(&e.b.to_le_bytes());
-            data.extend_from_slice(&NO_FACE.to_le_bytes());
+            data.extend_from_slice(&e.opposite_edge.to_le_bytes());
             data.extend_from_slice(&e.opposite_face.to_le_bytes());
             data.extend_from_slice(&[e.flags, 0, 0, 0]);
         }

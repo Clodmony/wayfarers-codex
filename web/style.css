@@ -694,6 +694,13 @@ input[role=switch]:focus-visible { outline-offset: 3px; }
 .guidance { flex: 1; min-width: 96px; }
 .guidance .eyebrow { display: block; font-size: 9px; letter-spacing: .11em; margin-bottom: 2px; color: var(--accent); }
 #hud-text { display: block; color: white; font-size: 15px; font-weight: 620; line-height: 1.35; }
+/* What opens a closed way on the path (stage 57): the bar's line and the
+   route list's, under the next waypoint. */
+.wp-gate { flex-basis: 100%; color: #b0761a; font-size: 12px; line-height: 1.3; padding: 2px 0 0 30px; }
+.wp-gate button.link { font: inherit; text-decoration: underline; padding: 0; margin-left: 4px; }
+#hud-gate { display: block; color: #f3c77a; font-size: 13px; font-weight: 560; line-height: 1.35; }
+#hud-gate[hidden] { display: none; }
+#hud-gate button.link { color: #ffd99a; font: inherit; text-decoration: underline; padding: 0; margin-left: 4px; }
 #hud-range { color: #eeeef2; font-weight: 600; font-size: 15px; font-variant-numeric: tabular-nums; border-left: 1px solid #fff3; padding: 5px 0 5px 18px; margin-left: 9px; }
 #hud-ft { flex-basis: 100%; }
 #where { bottom: auto; top: 78px; }

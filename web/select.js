@@ -164,9 +164,13 @@
   function lastText(o) {
     const n = o.unreachable.length;
     if (!n) return "";
+    // Behind a way closed in the player's world (stage 57): what opens it.
+    const closed = o.unreachable.filter((u) => u.reason === "closed" && u.closed);
+    const says = [...new Set(closed.map((u) => u.closed.says))];
+    if (closed.length === n) return ` ${n} went last: the way is closed (${says.join("; ")}).`;
     const why = o.unreachable.some((u) => u.reason === "no_graph") ? "the walking paths are not built there"
       : "no walk to them is known";
-    return ` ${n} went last: ${why}.`;
+    return ` ${n} went last: ${why}${closed.length ? `; ${closed.length} behind a closed way (${says.join("; ")})` : ""}.`;
   }
 
   function showLegs() {

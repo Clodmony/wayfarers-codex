@@ -104,6 +104,8 @@ mod pickup;
 pub mod places;
 #[cfg(windows)]
 mod quests;
+#[cfg(windows)]
+mod world;
 
 /// Public for the scratch tools, like [`params`].
 #[cfg(windows)]

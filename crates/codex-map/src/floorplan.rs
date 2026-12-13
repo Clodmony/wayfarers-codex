@@ -53,8 +53,9 @@ pub const PLANS_FORMAT: u32 = 1;
 /// plans even when the file format is the same. (Stage 47, the
 /// dungeons' hand-made ways and their marks: 4. Stage 50, more of those
 /// ways: 5. Stage 50b, the shared events' lifts and ladders on every
-/// map: 6. Stage 50c, a block's quarter meshes read too: 7.)
-pub const PLANS_PLAN: u32 = 7;
+/// map: 6. Stage 50c, a block's quarter meshes read too: 7. Stage 61, no
+/// deadly falls: 8.)
+pub const PLANS_PLAN: u32 = 8;
 /// The plans' folder in the data folder.
 pub const PLANS_DIR: &str = "dungeons";
 /// Its index.
@@ -84,8 +85,9 @@ const DROP_MIN_M: f32 = 1.2;
 const DROP_MAX_M: f32 = 12.0;
 /// Longer falls (a chasm, a shaft), and falls landing farther out than a
 /// drop, are ways only where nothing else leads to the ground below
-/// ([`Ways`]); up to this deep (metres).
-const LONG_DROP_MAX_M: f32 = 400.0;
+/// ([`Ways`]); up to this deep (metres): a metre short of a deadly fall
+/// (stage 61, `codex_core::fall`; it was 400 m).
+const LONG_DROP_MAX_M: f32 = codex_core::fall::KILLS_FROM_M - 1.0;
 /// How far out from the ledge such a fall may land (metres).
 const LONG_DROP_ACROSS_M: f32 = 7.0;
 /// Marks of one kind between the same two floors closer than this are one.

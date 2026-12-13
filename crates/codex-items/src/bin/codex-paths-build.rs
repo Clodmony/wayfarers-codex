@@ -186,11 +186,19 @@ fn main() -> Result<(), String> {
     // The passages (fog gates, doors, ladders, lifts) from the map layouts.
     let passages = || {
         let files = codex_items::GameFiles::open(game_dir, &mods, &oodle)?;
-        let p = codex_items::links::read(&files, &mapper)?;
+        let mut p = codex_items::links::read(&files, &mapper)?;
+        // The world state's gates (stage 57): the `ObjActParam` rows the
+        // running game has, from `CODEX_OBJACT` (a JSON object: row id ->
+        // {failed_msg, dummy, item_type, item}); without it only the
+        // scripts' gates.
+        let rows = objact_rows();
+        p.gates = codex_items::gates::read(&files, &mapper, &rows)?;
         println!(
-            "{} passages and {} connections read",
+            "{} passages, {} connections and {} gates read ({} ObjAct rows)",
             p.passages.len(),
-            p.links.len()
+            p.links.len(),
+            p.gates.len(),
+            rows.len()
         );
         Ok(p)
     };
@@ -749,6 +757,49 @@ fn spring_report(
 
 /// `check-links`: the connections, known paths across the maps, and the
 /// doors at walls (see the top of this file).
+/// The world state the checks take (stage 57), from `CODEX_STATE`:
+/// `open` or unset, every way open (as the game without a world state);
+/// `fresh`, a new character's world (no flag on, no key held);
+/// `flags:<id>,<id>[;items:<id>,...]`, those flags on and keys held.
+fn census_state() -> Option<codex_core::ways::WorldState> {
+    use codex_core::ways::WorldState;
+    let v = std::env::var("CODEX_STATE").unwrap_or_default();
+    match v.as_str() {
+        "" | "open" => None,
+        "fresh" => Some(WorldState::fresh()),
+        _ => {
+            let mut s = WorldState::fresh();
+            for part in v.split(';') {
+                let (k, list) = part.split_once(':').unwrap_or((part, ""));
+                let ids = list.split(',').filter_map(|x| x.trim().parse::<u32>().ok());
+                match k {
+                    "flags" => s.flags.extend(ids),
+                    "items" => s.items.extend(ids),
+                    _ => {}
+                }
+            }
+            Some(s)
+        }
+    }
+}
+
+/// The name of the state the checks take, for their output.
+fn census_state_name() -> String {
+    match std::env::var("CODEX_STATE").unwrap_or_default().as_str() {
+        "" | "open" => "all open".into(),
+        "fresh" => "fresh world".into(),
+        v => v.to_string(),
+    }
+}
+
+/// A graph as the census's world state leaves it.
+fn stated(g: codex_core::paths::Graph) -> codex_core::paths::Graph {
+    match census_state() {
+        Some(s) => g.with_state(&s).unwrap_or(g),
+        None => g,
+    }
+}
+
 fn check_links(dir: &str, places: Option<&str>) -> Result<(), String> {
     use codex_core::coords::MapName;
     use codex_core::paths::{Graph, Link, World};
@@ -759,7 +810,10 @@ fn check_links(dir: &str, places: Option<&str>) -> Result<(), String> {
     let load = |map: MapName| -> Result<Arc<Graph>, String> {
         let p = codex_map::pathgraph::graph_path(dir, map);
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        Ok(Arc::new(Graph::from_bytes(&b)?))
+        let mut g = Graph::from_bytes(&b)?;
+        g.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
+        g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
+        Ok(Arc::new(stated(g)))
     };
     let t = Instant::now();
     let over = load(MapName::Overworld)?;
@@ -1235,14 +1289,27 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
         serde_json::from_str(&t).map_err(|e| format!("{f}: {e}"))
     };
     let mut graphs: BTreeMap<MapName, Arc<Graph>> = BTreeMap::new();
+    // Every way open, for saying which closed way a miss is behind.
+    let mut raws: BTreeMap<MapName, Arc<Graph>> = BTreeMap::new();
+    let state = census_state();
+    println!("world state: {}", census_state_name());
     for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
         let p = codex_map::pathgraph::graph_path(dir_p, map);
         if let Ok(b) = std::fs::read(&p) {
             let mut g = Graph::from_bytes(&b)?;
             g.set_dungeons(inside_dungeons(Some(dir_p), map));
-            graphs.insert(map, Arc::new(g));
+            g.set_falls(&codex_core::navigate::read_falls(Some(dir_p), map));
+            g.set_climbs(&codex_core::navigate::read_climbs(Some(dir_p), map));
+            let raw = Arc::new(g);
+            let g = state
+                .as_ref()
+                .and_then(|s| raw.with_state(s))
+                .map_or_else(|| raw.clone(), Arc::new);
+            raws.insert(map, raw);
+            graphs.insert(map, g);
         }
     }
+    gate_census(&raws, state.as_ref());
     let links: Vec<Link> = std::fs::read_to_string(dir_p.join(codex_core::navigate::LINKS_FILE))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -1368,6 +1435,28 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
                 " (a grace or boss missed)"
             }
         );
+        if let (Some(s), Some(raw)) = (state.as_ref(), raws.get(&map)) {
+            for m in &mut missed {
+                let at = [
+                    m["at"][0].as_f64().unwrap_or(0.0) as f32,
+                    m["at"][1].as_f64().unwrap_or(0.0) as f32,
+                    m["at"][2].as_f64().unwrap_or(0.0) as f32,
+                ];
+                if let Some(b) = raw
+                    .find(mark, true, [at[0], at[1]], Some(at[2]))
+                    .ok()
+                    .and_then(|f| raw.blocked_on(&f.points, s))
+                {
+                    m["closed"] = json!({"gate": b.id, "kind": b.kind.as_str(), "says": b.says});
+                    m["why"] = json!(format!(
+                        "{}; closed: {} (gate {})",
+                        m["why"].as_str().unwrap_or(""),
+                        b.says,
+                        b.id
+                    ));
+                }
+            }
+        }
         for m in &missed {
             println!(
                 "    {:5} {} at {:.0},{:.0} h {:.0}: {}",
@@ -1424,10 +1513,17 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
                     - r["missed"].as_array().map_or(0, Vec::len)
             })
             .sum();
-        println!(
-            "{} {what}: {reached} places reached, floor {floor}",
-            if reached >= floor { "PASS" } else { "FAIL" }
-        );
+        if state.is_some() {
+            println!(
+                "INFO {what} ({}): {reached} places reached (all open: floor {floor})",
+                census_state_name()
+            );
+        } else {
+            println!(
+                "{} {what}: {reached} places reached, floor {floor}",
+                if reached >= floor { "PASS" } else { "FAIL" }
+            );
+        }
     }
     // The ways listed by hand that join nothing (stage 50e): the build
     // lists them in paths.json per map.
@@ -1461,6 +1557,73 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
         .map_err(|e| format!("{out}: {e}"))?;
     }
     Ok(())
+}
+
+/// The gates of the graphs (stage 57): how many, of which kind, how many
+/// are closed in the census's world state, and how many say what opens
+/// them (a text written by hand, a key item named, a lever's place, a
+/// one-way door's side) and how many do not.
+fn gate_census(
+    raws: &std::collections::BTreeMap<
+        codex_core::coords::MapName,
+        std::sync::Arc<codex_core::paths::Graph>,
+    >,
+    state: Option<&codex_core::ways::WorldState>,
+) {
+    use codex_core::ways::GateKind;
+    let fresh = codex_core::ways::WorldState::fresh();
+    let state = state.unwrap_or(&fresh);
+    let (mut all, mut closed, mut told, mut untold) = (0, 0, 0, 0);
+    let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut untold_list = Vec::new();
+    for (map, g) in raws {
+        for gate in &g.gates().gates {
+            all += 1;
+            *kinds.entry(gate.kind.as_str()).or_default() += 1;
+            if gate.open_in(state) {
+                continue;
+            }
+            closed += 1;
+            let says = gate.hand
+                || match gate.kind {
+                    GateKind::OneWay => gate.front.is_some(),
+                    GateKind::Key => gate.item.is_some(),
+                    GateKind::Lever => gate.lever.is_some(),
+                    GateKind::Seal => true,
+                    GateKind::Event | GateKind::StateOn | GateKind::StateOff => {
+                        !gate.text.is_empty()
+                    }
+                };
+            if says {
+                told += 1;
+            } else {
+                untold += 1;
+                untold_list.push(format!(
+                    "{} gate {} {}: {}",
+                    map.as_str(),
+                    gate.id,
+                    gate.kind.as_str(),
+                    gate.source
+                ));
+            }
+        }
+    }
+    println!(
+        "gates: {all} ({}); closed in the {} state: {closed}, saying what opens them {told}, not {untold}",
+        kinds
+            .iter()
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if census_state().is_some() {
+            census_state_name()
+        } else {
+            "fresh world".into()
+        },
+    );
+    for u in &untold_list {
+        println!("    says nothing: {u}");
+    }
 }
 
 /// The census's floors (stage 50e's numbers, from the test slot's build
@@ -2511,6 +2674,22 @@ fn check_path(args: &[String]) -> Result<(), String> {
     let mut g =
         Graph::from_bytes(&std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)?;
     g.set_dungeons(inside_dungeons(Some(dir), map));
+    g.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
+    g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
+    let raw = g;
+    let g = census_state()
+        .and_then(|s| raw.with_state(&s))
+        .unwrap_or_else(|| {
+            Graph::from_bytes(&raw.to_bytes())
+                .map(|mut h| {
+                    h.set_dungeons(inside_dungeons(Some(dir), map));
+                    h.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
+                    h.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
+                    h
+                })
+                .unwrap_or_else(|_| unreachable!())
+        });
+    println!("world state: {}", census_state_name());
     let target = Target {
         route: "check".into(),
         waypoint: 1,
@@ -2542,10 +2721,35 @@ fn check_path(args: &[String]) -> Result<(), String> {
     // joins them (stage 50c: without them a path up a lift was missed).
     let mut graphs = codex_core::navigate::Graphs::default();
     graphs.set_dir(Some(dir.to_path_buf()));
+    if let Some(s) = census_state() {
+        graphs.set_state(s);
+    }
     let world = graphs.world(&|_| {});
-    let info = Follower::default()
+    let mut info = Follower::default()
         .find(here, target, Some(&g), world.as_deref(), 1)
         .clone();
+    if let Some(s) = census_state() {
+        codex_core::navigate::explain_closed(&mut info, &raw, &here, &s);
+    }
+    if let Some(b) = info.blocked.as_ref() {
+        println!(
+            "closed: gate {} ({}) at {:.0},{:.0},{:.0}: {}",
+            b.id,
+            b.kind.as_str(),
+            b.at[0],
+            b.at[1],
+            b.at[2],
+            b.says
+        );
+    }
+    if let Some(b) = info.shorter_closed.as_ref() {
+        println!(
+            "a shorter way closed: gate {} ({}): {}",
+            b.id,
+            b.kind.as_str(),
+            b.says
+        );
+    }
     // A path through connections ends on its last part.
     let last = info.parts.last().map_or(&info.points, |p| &p.points);
     let end = last.last().copied().unwrap_or_default();
@@ -2742,7 +2946,9 @@ fn check_order(args: &[String]) -> Result<(), String> {
                 let p = codex_map::pathgraph::graph_path(dir, m);
                 let mut g = Graph::from_bytes(&std::fs::read(p).ok()?).ok()?;
                 g.set_dungeons(inside_dungeons(Some(dir), m));
-                Some(Arc::new(g))
+                g.set_falls(&codex_core::navigate::read_falls(Some(dir), m));
+                g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), m));
+                Some(Arc::new(stated(g)))
             })
             .clone()
     };
@@ -2846,6 +3052,35 @@ fn reach_report(
         println!("{l}");
     }
     Ok(())
+}
+
+/// The `ObjActParam` rows from the file `CODEX_OBJACT` names.
+#[cfg(windows)]
+fn objact_rows() -> codex_items::gates::ObjActRows {
+    let Ok(f) = std::env::var("CODEX_OBJACT") else {
+        return Default::default();
+    };
+    let v: serde_json::Value = std::fs::read_to_string(&f)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let Some(o) = v.as_object() else {
+        return Default::default();
+    };
+    o.iter()
+        .filter_map(|(k, r)| {
+            let n = |f: &str| r.get(f).and_then(|x| x.as_i64()).unwrap_or(0);
+            Some((
+                k.parse().ok()?,
+                codex_items::gates::ObjActRow {
+                    failed_msg: n("failed_msg") as i32,
+                    dummy: n("dummy") as u16,
+                    item_type: n("item_type") as u8,
+                    item: n("item") as u32,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]

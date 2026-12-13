@@ -56,9 +56,11 @@ const DOOR_NEAR_HEIGHT_M: f32 = 3.5;
 /// far down it may lie (a fall the game lets a character walk away from).
 pub const DROP_ACROSS_M: f32 = 2.2;
 pub const DROP_HEIGHT_M: f32 = 12.0;
-/// A long drop's depth at most: falls kill from about 20 m (players'
-/// measures; damage begins at about 16 m), so 18 m leaves a margin.
-pub const LONG_DROP_HEIGHT_M: f32 = 18.0;
+/// A long drop's depth at most: a metre short of a deadly fall
+/// (`codex_core::fall`, stage 61: measured, falls kill from 20 m and hurt
+/// from 16 m). Those deeper than [`codex_core::fall::HURTS_FROM_M`] are
+/// kept as drops that hurt ([`Gaps::falls`]).
+pub const LONG_DROP_HEIGHT_M: f32 = codex_core::fall::KILLS_FROM_M - 1.0;
 /// How far out a long drop may land at most (the doorways' reach: no
 /// wider search).
 pub const LONG_DROP_ACROSS_M: f32 = DOOR_ACROSS_M;
@@ -141,6 +143,9 @@ pub struct Gaps {
     /// kept inside a dungeon.
     doorways: Vec<[f32; 3]>,
     door_cells: HashSet<(i32, i32)>,
+    /// The drops [`Gaps::join`] made that hurt (stage 61): top and bottom
+    /// node, depth, where (global metres), and whether a long drop.
+    pub falls: Vec<(u32, u32, f32, [f32; 3], bool)>,
 }
 
 fn cell(v: f32, size: f32) -> i32 {
@@ -515,6 +520,9 @@ impl Gaps {
             if rt != rb && dropped.insert((rt, rb)) {
                 links.push((top, bottom, false));
                 out.drops += 1;
+                if codex_core::fall::classify(gap.dh.abs()) != codex_core::fall::Fall::Safe {
+                    self.falls.push((top, bottom, gap.dh.abs(), gap.at, false));
+                }
             }
         }
         // Long drops: onto ground (walked both ways) that nothing else
@@ -549,6 +557,9 @@ impl Gaps {
             if rt != rb && fed.insert(rb) {
                 links.push((top, bottom, false));
                 out.long_drops += 1;
+                if codex_core::fall::classify(depth) != codex_core::fall::Fall::Safe {
+                    self.falls.push((top, bottom, depth, gap.at, true));
+                }
             }
         }
         for (a, b, two_way) in links {

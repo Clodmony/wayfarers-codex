@@ -196,6 +196,16 @@ const fn step(from: [f32; 3], to: [f32; 3], two_way: bool) -> Join {
     Join::plain(MapName::Dlc, from, to, two_way)
 }
 
+/// A way down deeper than a fall that hurts, gone down ledge by ledge or
+/// landed by the game (stage 61): `via` says how; it is kept, not cut as
+/// a deadly fall.
+const fn staged(from: [f32; 3], to: [f32; 3], via: &'static str) -> Join {
+    Join {
+        via,
+        ..Join::plain(MapName::Dlc, from, to, false)
+    }
+}
+
 /// Ways on foot the DLC's navmeshes leave open (map pixel x, y and height
 /// of both ends, each on a node of the graph): a doorway, a stair or a
 /// ladder between two floors, a stretch of road under a bridge; one way
@@ -228,14 +238,24 @@ pub const STEPS: &[Join] = &[
     step([5547.2, 4344.5, 749.2], [5552.9, 4353.9, 759.0], true),
     // Recluses' River: down the falls.
     step([5691.9, 4971.5, 256.9], [5671.2, 5037.7, 244.7], false),
-    // Recluses' River Downstream: down to the spring's basin.
-    step([5813.0, 5214.1, 215.9], [5809.5, 5218.5, 176.0], false),
+    // Recluses' River Downstream: down to the spring's basin (guides:
+    // down the gravestone ledges to the river, left of the waterfall).
+    staged(
+        [5813.0, 5214.1, 215.9],
+        [5809.5, 5218.5, 176.0],
+        "down the gravestone ledges",
+    ),
     // Cerulean Coast: up the slope to Charo's Hidden Grave.
     step([5392.6, 6583.5, 25.9], [5394.5, 6572.8, 39.7], true),
     // The Fissure: down into the Stone Coffin Fissure.
     step([5098.3, 7420.6, -125.8], [5097.2, 7421.1, -127.9], false),
-    // Stone Coffin Fissure: down the coffins.
-    step([5131.3, 7472.5, -151.6], [5136.9, 7479.9, -196.7], false),
+    // Stone Coffin Fissure: down the coffins (guides: down the rocky
+    // platforms and the coffins, ledge by ledge).
+    staged(
+        [5131.3, 7472.5, -151.6],
+        [5136.9, 7479.9, -196.7],
+        "down the coffins, ledge by ledge",
+    ),
     // Darklight Catacombs: the way in.
     step([5909.8, 5450.0, 81.8], [5910.8, 5450.2, 67.2], true),
     // Church of the Bud: out of Romina's hall to the sealing tree.
@@ -254,8 +274,14 @@ pub const STEPS: &[Join] = &[
     step([4648.6, 5123.1, 168.7], [4648.0, 5123.4, 168.7], true),
     // Belurat Gaol: the way in.
     step([4383.9, 5356.9, 261.0], [4384.0, 5357.9, 260.9], true),
-    // Fissure Depths: the drop to the Garden of Deep Purple.
-    step([5473.7, 7292.0, -221.3], [5474.7, 7292.1, -727.2], false),
+    // Fissure Depths: the drop to the Garden of Deep Purple (guides: off
+    // the statue's head past the Fissure Depths grace; the jump does not
+    // kill).
+    staged(
+        [5473.7, 7292.0, -221.3],
+        [5474.7, 7292.1, -727.2],
+        "jump off the statue's head",
+    ),
     // Midra's Manse: into the library.
     step([5446.9, 6176.5, -553.7], [5443.8, 6173.9, -550.8], true),
     // Rauh: the Grand Stairway's foot.
@@ -798,6 +824,8 @@ mod tests {
             treasures: Vec::new(),
             regions: Vec::new(),
             jumps: Vec::new(),
+            yaws: Vec::new(),
+            objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
         let p = passages_of_block("m61_48_44_00", &layout, &mapper, &calls());
@@ -820,6 +848,8 @@ mod tests {
             treasures: Vec::new(),
             regions: Vec::new(),
             jumps: Vec::new(),
+            yaws: Vec::new(),
+            objacts: Vec::new(),
         };
         assert!(passages_of_block("m60_42_36_00", &known, &mapper, &calls()).is_empty());
         assert!(passages_of_block("nonsense", &layout, &mapper, &calls()).is_empty());

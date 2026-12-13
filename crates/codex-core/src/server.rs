@@ -574,6 +574,11 @@ pub struct Hub {
     /// The path graphs, read when first needed (their own lock: reading
     /// one takes a moment).
     graphs: Mutex<Graphs>,
+    /// The player's world state the DLL read last (stage 57), for the path
+    /// thread to take (never the game's thread: the graphs are cut anew).
+    world_pending: Mutex<Option<crate::ways::WorldState>>,
+    /// The event flags and key items the gates of the graphs read so far.
+    gate_watch: Mutex<(Vec<u32>, Vec<u32>)>,
     /// The game's `WorldMapLegacyConvParam` rows, once the DLL read them.
     conversions: Mutex<Option<Vec<LegacyConv>>>,
     /// The character in the game, as the DLL last read it (its own small
@@ -1264,11 +1269,20 @@ impl Hub {
         // A waypoint inside a small dungeon no way reaches from here
         // (stage 50): the guide leads to the dungeon's entrance, where the
         // path ends.
+        // A way closed in the player's world (stage 57): the guide leads
+        // to the closed door or gate, where the path ends.
+        let mut closed = None;
         let next = next.map(|n| match self.connection_ahead(&n) {
             Some(to) => (to, Some(n), None),
             None => match self.entrance_ahead(&n) {
                 Some((to, dungeon)) => (to, None, Some(dungeon)),
-                None => (n, None, None),
+                None => match self.closed_ahead(&n) {
+                    Some((to, says)) => {
+                        closed = Some(says);
+                        (to, None, None)
+                    }
+                    None => (n, None, None),
+                },
             },
         });
         let (path, heights, corner) = next
@@ -1329,6 +1343,7 @@ impl Hub {
                 t.via_connection = true;
             }
             t.entrance = entrance;
+            t.closed = closed.clone();
             Arc::new(t)
         });
         let shown = |t: &Option<Arc<GuideTarget>>| {
@@ -1338,6 +1353,7 @@ impl Hub {
                     t.waypoint,
                     t.on_player_map,
                     t.entrance.clone(),
+                    t.closed.clone(),
                     t.fast_travel.as_ref().map(|f| (f.grace, f.name.clone())),
                 )
             })
@@ -1375,6 +1391,25 @@ impl Hub {
     /// dungeon's entrance in its stead ([`crate::navigate::Entrance`]):
     /// the waypoint with the entrance's place (same id and name, nothing
     /// after it) and the dungeon, for the in-game guide to lead there.
+    /// The closed door or gate the path to `next` ends at (stage 57),
+    /// as a waypoint for the guide to lead to, and what opens it.
+    fn closed_ahead(&self, next: &NextWaypoint) -> Option<(NextWaypoint, String)> {
+        let s = self.state.lock().ok()?;
+        let p = s.path.path.as_ref()?;
+        let w = &next.waypoint;
+        let b = p.blocked.as_ref()?;
+        (p.found && p.target.route == next.route && p.target.waypoint == w.id && p.map == w.map)
+            .then(|| {
+                let mut to = next.clone();
+                to.waypoint.x = b.at[0];
+                to.waypoint.y = b.at[1];
+                to.waypoint.h = Some(b.at[2]);
+                to.waypoint.dungeon = None;
+                to.onward.clear();
+                (to, b.says.clone())
+            })
+    }
+
     fn entrance_ahead(&self, next: &NextWaypoint) -> Option<(NextWaypoint, String)> {
         let s = self.state.lock().ok()?;
         let p = s.path.path.as_ref()?;
@@ -2168,6 +2203,64 @@ impl Hub {
         self.graphs.lock().ok().and_then(|g| g.springs())
     }
 
+    /// The event flags and key items the gates of the graphs read so far
+    /// read (stage 57), for the DLL's world-state watch. Never waits for
+    /// a graph to be read.
+    pub fn gate_watch(&self) -> (Vec<u32>, Vec<u32>) {
+        self.gate_watch
+            .lock()
+            .map(|w| w.clone())
+            .unwrap_or_default()
+    }
+
+    /// The player's world state as the DLL read it (stage 57), taken by
+    /// the path thread: when it opens or closes a way, the graphs follow
+    /// and the paths are found again.
+    pub fn set_world_state(&self, state: crate::ways::WorldState) {
+        if let Ok(mut w) = self.world_pending.lock() {
+            *w = Some(state);
+        }
+    }
+
+    /// Takes the world state the DLL read last into the graphs (the path
+    /// thread). Returns whether a way opened or closed.
+    pub fn take_world_state(&self) -> bool {
+        let pending = self.world_pending.lock().ok().and_then(|mut w| w.take());
+        let (changed, watch) = match self.graphs.lock() {
+            Ok(mut g) => {
+                let changed = pending.is_some_and(|s| g.set_state(s));
+                (changed, g.watched())
+            }
+            Err(_) => return false,
+        };
+        if let Ok(mut w) = self.gate_watch.lock()
+            && *w != watch
+        {
+            *w = watch;
+        }
+        changed
+    }
+
+    /// The player's world state the graphs follow.
+    pub fn world_state(&self) -> crate::ways::WorldState {
+        self.graphs
+            .lock()
+            .map(|g| g.state().clone())
+            .unwrap_or_default()
+    }
+
+    /// A map's graph as read (every way open) and the world state.
+    fn raw_graph(
+        &self,
+        map: MapName,
+    ) -> (Option<Arc<crate::paths::Graph>>, crate::ways::WorldState) {
+        let log = |m: &str| self.log(m);
+        self.graphs
+            .lock()
+            .map(|mut g| (g.raw(map, &log), g.state().clone()))
+            .unwrap_or_default()
+    }
+
     fn graph_generation(&self) -> u64 {
         self.graphs.lock().map(|g| g.generation).unwrap_or(0)
     }
@@ -2431,6 +2524,14 @@ fn onward_step(hub: &Hub, here: Option<&Here>) {
 }
 
 fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
+    if hub.take_world_state() {
+        let s = hub.world_state();
+        hub.log(&format!(
+            "world state: ways opened or closed ({} of the gates' flags on, {} of their keys held); paths found again",
+            s.flags.len(),
+            s.items.len()
+        ));
+    }
     let here = hub.latest().as_ref().and_then(Here::of);
     onward_step(hub, here.as_ref());
     let target = hub.with_store(|s| Target::next(s)).flatten();
@@ -2463,12 +2564,18 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
             let turned = follower
                 .turn(here, &target, reached, graph.as_deref(), generation)
                 .cloned();
-            let info = match turned {
+            let mut info = match turned {
                 Some(info) => info,
                 None => follower
                     .find(here, target, graph.as_deref(), world.as_deref(), generation)
                     .clone(),
             };
+            // A way closed in the player's world: say what opens it.
+            let (raw, state) = hub.raw_graph(here.map);
+            info.world_state = state.known;
+            if let Some(raw) = raw {
+                crate::navigate::explain_closed(&mut info, &raw, &here, &state);
+            }
             hub.set_path_counts(follower.searches, follower.kept_same);
             // The old way again: nothing changes for the page or the guide.
             if seq_was == Some(info.seq) {
@@ -2494,6 +2601,20 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
                     info.straight_m,
                     info.points.len(),
                     info.millis
+                ));
+            }
+            if let Some(b) = info.blocked.as_ref().or(info.shorter_closed.as_ref()) {
+                hub.log(&format!(
+                    "path to waypoint {}: {} way closed at gate {} ({}): {}",
+                    info.target.waypoint,
+                    if info.blocked.is_some() {
+                        "the"
+                    } else {
+                        "a shorter"
+                    },
+                    b.id,
+                    b.kind.as_str(),
+                    b.says
                 ));
             }
             hub.set_path(Some(info));
@@ -3781,7 +3902,7 @@ fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Res
             respond_json(stream, "200 OK", &out)
         }
         None => {
-            let out = crate::order::order(
+            let mut out = crate::order::order(
                 &mut graph,
                 world.as_deref(),
                 from,
@@ -3790,6 +3911,11 @@ fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Res
                 r.keep_first,
                 SOLVE_BUDGET,
             );
+            // The points behind a way closed in the player's world: what
+            // opens it (stage 57).
+            let state = hub.world_state();
+            let mut raw = |m| hub.raw_graph(m).0;
+            crate::order::explain_closed(&mut out, &mut raw, from, &r.points, &state);
             respond_json(stream, "200 OK", &out)
         }
     }
@@ -6936,6 +7062,10 @@ mod tests {
             millis: 0.1,
             seq: 1,
             corner: None,
+            notes: Vec::new(),
+            blocked: None,
+            shorter_closed: None,
+            world_state: false,
         };
         hub.set_path(Some(to_east));
         let leg = vec![
@@ -7096,6 +7226,10 @@ mod tests {
             millis: 0.1,
             seq: 1,
             corner: None,
+            notes: Vec::new(),
+            blocked: None,
+            shorter_closed: None,
+            world_state: false,
         };
         hub.set_path(Some(path(1, true)));
         hub.update_guide(&p);
@@ -7127,11 +7261,13 @@ mod tests {
                 map: MapName::Overworld,
                 points: down.points.clone(),
                 length_m: 52.0,
+                notes: Vec::new(),
             },
             crate::navigate::PathPart {
                 map: MapName::Underground,
                 points: vec![[3700.0, 7260.0, -400.0], [3771.0, 7217.0, -400.0]],
                 length_m: 83.0,
+                notes: Vec::new(),
             },
         ];
         down.via = vec![crate::navigate::PathVia {

@@ -481,6 +481,11 @@ pub struct GuideTarget {
     /// of the way is inside (stage 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrance: Option<String>,
+    /// The way to the waypoint is closed in the player's world (stage
+    /// 57): `px`, `local` and the path are the closed door or gate's,
+    /// where the guide leads, and this says what opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<String>,
 }
 
 fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -662,6 +667,7 @@ pub fn target(
         fast_travel: fast_travel(graces, w.map, px, from, settings.fast_travel_m),
         via_connection: false,
         entrance: None,
+        closed: None,
     }
 }
 
@@ -695,6 +701,8 @@ pub const TRAIL_FADE_OUT: f32 = 20.0;
 pub const NEAR_WAYPOINT: f32 = 2.0;
 /// Drawn a little above the player's feet, so the ground hides less of it.
 pub const ABOVE_FEET: f32 = 0.25;
+/// The pillar at a closed door or gate the guide leads to (stage 57).
+pub const CLOSED_RGBA: [f32; 4] = [0.95, 0.62, 0.15, 0.6];
 
 /// One shape for the game's debug renderer, in the player's frame (the
 /// DLL adds the physics offset). Colours are RGBA from 0 to 1.
@@ -864,7 +872,12 @@ pub fn shapes(target: &GuideTarget, player: [f32; 3], settings: &GuideSettings) 
             bottom: [t[0], player[1] - PILLAR_DOWN, t[2]],
             top: [t[0], player[1] + PILLAR_UP, t[2]],
             radius,
-            rgba: rgba(0.55),
+            // At a closed door or gate (stage 57): amber, whatever the
+            // guide's colour.
+            rgba: match target.closed {
+                Some(_) => CLOSED_RGBA,
+                None => rgba(0.55),
+            },
         });
     }
 
@@ -1645,6 +1658,7 @@ pub(crate) mod tests {
             fast_travel: None,
             via_connection: false,
             entrance: None,
+            closed: None,
         }
     }
 

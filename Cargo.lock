@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "codex-core"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "getrandom",
  "qrcodegen",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "codex-dll"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "codex-core",
  "codex-items",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "codex-install"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "codex-core",
  "windows-sys 0.59.0",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "codex-items"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "codex-core",
  "codex-map",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "codex-map"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "ab_glyph",
  "aes",

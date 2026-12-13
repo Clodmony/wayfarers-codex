@@ -162,8 +162,35 @@ fn load_mapper() -> Option<WorldMapper> {
     (!convs.is_empty()).then(|| WorldMapper::new(convs))
 }
 
+/// The `ObjActParam` rows the path build's gates need (stage 57), read
+/// with the conversion rows.
+pub static OBJACT_ROWS: OnceLock<codex_items::gates::ObjActRows> = OnceLock::new();
+
+fn load_objact_rows() -> Option<codex_items::gates::ObjActRows> {
+    let repo = unsafe { SoloParamRepository::instance() }.ok()?;
+    let rows: codex_items::gates::ObjActRows = repo
+        .rows::<eldenring::cs::ObjActParam>()
+        .map(|(id, r)| {
+            let item = match r.sp_qualified_id_new() {
+                n if n > 0 => n as u32,
+                _ => r.sp_qualified_id_old() as u32,
+            };
+            (
+                id as i32,
+                codex_items::gates::ObjActRow {
+                    failed_msg: r.action_failed_msg_id(),
+                    dummy: r.obj_dummy_id() as u16,
+                    item_type: r.sp_qualified_type(),
+                    item,
+                },
+            )
+        })
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
 /// A walk test case as read: label, grace, target pixel, floor height.
-type WalkCase = (String, u32, [f32; 2], Option<f32>);
+type WalkCase = (String, u32, [f32; 2], Option<f32>, Vec<(u32, bool)>);
 
 /// A walk test path: map, start, and the path (points, length) or why none.
 type WalkPath = (
@@ -223,6 +250,9 @@ struct FrameState {
     /// Travel to a grace, asked for on the page (stage 55).
     travel: crate::travel::Travel,
     travel_panics: u32,
+    /// The world state the paths follow (stage 57).
+    world: crate::world::Watch,
+    world_panics: u32,
 }
 
 impl FrameState {
@@ -235,7 +265,7 @@ impl FrameState {
         {
             let cases: Vec<walktest::Case> = cases
                 .into_iter()
-                .filter_map(|(label, grace, to, h)| {
+                .filter_map(|(label, grace, to, h, flags)| {
                     crate::warp::grace_row(grace).map(|(block, _, pos)| walktest::Case {
                         label,
                         grace,
@@ -243,6 +273,7 @@ impl FrameState {
                         pos,
                         to,
                         h,
+                        flags,
                     })
                 })
                 .collect();
@@ -262,6 +293,14 @@ impl FrameState {
                     hub.paths_status().state,
                     codex_core::server::MapState::Off | codex_core::server::MapState::Building
                 ) && waited.elapsed() < std::time::Duration::from_secs(300)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                // And for the player's world state (stage 57): read a
+                // moment after the graphs, a case's flags count from then.
+                let waited = std::time::Instant::now();
+                while !hub.world_state().known
+                    && waited.elapsed() < std::time::Duration::from_secs(20)
                 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
@@ -309,6 +348,17 @@ impl FrameState {
         }
         match action {
             tour::Action::Warp(grace) => {
+                // The case's world (stage 57): its flags before the warp,
+                // so the paths follow them by the time it lands.
+                let flags = w.case_flags();
+                if !flags.is_empty()
+                    && let Ok(man) = unsafe { eldenring::cs::CSEventFlagMan::instance_mut() }
+                {
+                    for &(id, on) in flags {
+                        man.virtual_memory_flag.set_flag(id, on);
+                    }
+                    log(&format!("walk test: flags {flags:?} set before the warp"));
+                }
                 crate::warp::request(grace, 0);
             }
             tour::Action::MoveBy(d) => {
@@ -344,6 +394,14 @@ impl FrameState {
             self.mapper = load_mapper();
             if let Some(m) = &self.mapper {
                 log(&format!("loaded {} legacy map conversions", m.conv_count()));
+                // Before the conversions: the path build starts on them.
+                if let Some(rows) = load_objact_rows() {
+                    log(&format!(
+                        "loaded {} ObjAct rows for the paths' gates",
+                        rows.len()
+                    ));
+                    let _ = OBJACT_ROWS.set(rows);
+                }
                 // For the walking-path graphs (built in the map thread).
                 self.hub.set_conversions(m.rows().to_vec());
             }
@@ -513,6 +571,16 @@ impl FrameState {
             {
                 self.logbook_panics += 1;
                 log("logbook: reading the character crashed (caught)");
+            }
+        }
+        // The flags and keys the paths' gates read (stage 57): never
+        // again after a few panics.
+        if self.world_panics < 3 {
+            let ins: &eldenring::cs::PlayerIns = player;
+            let (hub, watch, frame) = (&self.hub, &mut self.world, self.frame_count);
+            if catch_unwind(AssertUnwindSafe(|| watch.frame(hub, ins, frame))).is_err() {
+                self.world_panics += 1;
+                log("world state: reading the flags crashed (caught)");
             }
         }
         // The game's own position of the player: a block and the metres
@@ -951,16 +1019,32 @@ fn start(hmodule: usize) {
         walk_cases: DLL_DIR.get().and_then(|d| {
             let text = std::fs::read_to_string(d.join("wayfarers_codex_walk.txt")).ok()?;
             // One case a line: label grace x y (the target pixel) and,
-            // if the path is to end on the floor at that height, h.
+            // if the path is to end on the floor at that height, h; then
+            // `flags=+id,-id` (stage 57: set or cleared before the warp)
+            // and other `key=value` words the script reads.
             let cases: Vec<WalkCase> = text
                 .lines()
                 .filter_map(|l| {
-                    let w: Vec<&str> = l.split_whitespace().collect();
+                    let all: Vec<&str> = l.split_whitespace().collect();
+                    let w: Vec<&str> = all.iter().copied().filter(|t| !t.contains('=')).collect();
+                    let flags = all
+                        .iter()
+                        .filter_map(|t| t.strip_prefix("flags="))
+                        .flat_map(|f| f.split(','))
+                        .filter_map(|f| {
+                            let on = !f.starts_with('-');
+                            f.trim_start_matches(['+', '-'])
+                                .parse()
+                                .ok()
+                                .map(|id| (id, on))
+                        })
+                        .collect();
                     Some((
                         w.first()?.to_string(),
                         w.get(1)?.parse().ok()?,
                         [w.get(2)?.parse().ok()?, w.get(3)?.parse().ok()?],
                         w.get(4).and_then(|h| h.parse().ok()),
+                        flags,
                     ))
                 })
                 .collect();
@@ -1000,6 +1084,8 @@ fn start(hmodule: usize) {
             .and_then(|d| crate::logbook::DeathTest::from_flag_file(d)),
         kills: Default::default(),
         kills_panics: 0,
+        world: Default::default(),
+        world_panics: 0,
         death: Default::default(),
         death_panics: 0,
         kill_test: DLL_DIR
