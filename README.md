@@ -1,3 +1,5 @@
+![Wayfarer’s Codex](docs/images/banner.png)
+
 # Wayfarer’s Codex
 
 A live map for Elden Ring in your browser. Open it on a second monitor, a
@@ -6,6 +8,55 @@ items still to find and those you picked up, routes you plan by clicking
 waypoints, personal markers, the next waypoint with its distance, ticked
 off as you reach it, and the map darker where your character has not been
 yet.
+
+## How it works
+
+1. **Install:** unpack the release zip into a folder of your own
+   ([Linux](#install-linux), [Windows](#install-windows)).
+2. **Play:** start Elden Ring with me3 and the mod’s profile ([Play](#play)).
+3. **Open** <http://localhost:47811> on any screen of that PC; for a phone or
+   tablet, switch on [LAN access](MANUAL.md#phones-and-tablets-lan-access).
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/route.webp" alt="The world map with a three-waypoint route, the walking path to the next waypoint, items around it and the route planner beside it">
+<br><sub>A route you plan by clicking the map, with the walking path to the next waypoint.</sub>
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/item-details.webp" alt="A weapon's details over the map: attack power, attribute scaling and requirements, weight, upgrade and skill">
+<br><sub>An item's details: a weapon's attack, scaling, requirements and skill.</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/dungeon.webp" alt="The floor plan of Stormfoot Catacombs, floor 2 of 2, with the player, items and the walking path to a waypoint">
+<br><sub>Inside a catacomb: its floor plan, floor by floor, and the way on foot.</sub>
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/logbook.webp" alt="The logbook with the character card (equipment, level, attributes) and the totals: play time, deaths, bosses, graces">
+<br><sub>The logbook: your character and your playthrough in numbers.</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/logbook-split.webp" alt="Split view: the map on the left, the logbook with the character card on the right">
+<br><sub>The logbook beside the map.</sub>
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/phone.webp" alt="Two phone screens: the map with the route and next waypoint, and the Items panel as a sheet over the map">
+<br><sub>On a phone: the map, and the Items tab.</sub>
+</td>
+</tr>
+</table>
+
+The [manual](MANUAL.md) shows what else the page does. The character and
+history in the pictures are made-up test data; map art, icons and game text
+belong to the game’s owners.
+
+## Features
 
 - **Offline only, with Easy Anti-Cheat off.** Wayfarer’s Codex is loaded by
   the mod loader [me3](https://me3.help/), which starts the game without
