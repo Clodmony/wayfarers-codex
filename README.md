@@ -58,6 +58,9 @@ The [manual](MANUAL.md) shows what else the page does. The character and
 history in the pictures are made-up test data; map art, icons and game text
 belong to the game’s owners.
 
+Routes and walking paths are a helper, not a guarantee: they are worked out
+from the game’s data and can be wrong in places, so look where you go.
+
 ## Features
 
 - **Offline only, with Easy Anti-Cheat off.** Wayfarer’s Codex is loaded by
@@ -467,8 +470,9 @@ map's **Layers** box for the block grid).
 ### "Walking paths could not be built from your game files"
 
 The same as for the map above: verify the game files and start the game
-again. Until then the bar and the map show the straight line to the next
-waypoint; everything else works.
+again. Until then the map shows only where the next waypoint lies (a
+dashed line as the crow flies) and the game draws no way to it, only the
+pillar; everything else works.
 
 ### "The item list could not be built"
 

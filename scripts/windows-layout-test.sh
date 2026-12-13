@@ -23,7 +23,7 @@ ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)
 WUSER=${WUSER:-"Zoë Ångström"}
 . "$ROOT/scripts/desktop-guard.sh"
 export WINEPREFIX=$F/pfx WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;$WINE_NO_MENUS"
-desktop_guard_start
+desktop_guard_start || exit 1
 guard() { desktop_guard_check "$1" || { echo "FAIL  stopped by the desktop guard"; exit 3; }; }
 [[ -d $WINEPREFIX ]] && wineserver -k 2> /dev/null
 rm -rf "$F"

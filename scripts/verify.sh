@@ -61,7 +61,7 @@ core_tests_wine() {
   local pfx=$S/wine/core-tests/pfx
   mkdir -p "$(dirname "$pfx")"
   . scripts/desktop-guard.sh
-  desktop_guard_start
+  desktop_guard_start || return 1
   WINEPREFIX=$pfx WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;$WINE_NO_MENUS" USER=player \
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p codex-core -p codex-items -p codex-dll --target "$WIN"
   local rc=$?

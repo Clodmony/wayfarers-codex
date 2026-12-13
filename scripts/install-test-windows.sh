@@ -12,22 +12,10 @@
 # (an eldenring.exe holding only a version resource), and, where the case
 # wants it, me3 installed by its official installer (me3_installer.exe /S,
 # downloaded once into $S/dl). The real Steam, game, me3 and home folder are
-# never used. Prints one PASS/FAIL line per check; exit 1 if any failed.
+# never used. Wine's windows go to a headless display, not the desktop
+# (desktop-guard.sh). Prints one PASS/FAIL line per check; exit 1 if any failed.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-# Wine's windows (wineboot's "updating the prefix", a message box) must
-# never show on the desktop or take its focus: the whole test runs on a
-# display of its own, gamescope's headless one, where nothing is seen.
-# CODEX_TEST_SHOW=1 runs it on the desktop instead.
-if [[ -z ${CODEX_HEADLESS:-} && ${CODEX_TEST_SHOW:-0} != 1 ]]; then
-  command -v gamescope > /dev/null || { echo "install-test-windows: gamescope is not installed (or set CODEX_TEST_SHOW=1)"; exit 1; }
-  rcdir=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}; mkdir -p "$rcdir"; rc=$(mktemp "$rcdir/itw-rc.XXXXXX")
-  env -u WAYLAND_DISPLAY CODEX_HEADLESS=1 CODEX_HEADLESS_RC="$rc" \
-    gamescope --backend headless -W 640 -H 480 -- bash "$0" "$@"
-  code=$(cat "$rc" 2> /dev/null); rm -f "$rc"
-  exit "${code:-1}"
-fi
-[[ -n ${CODEX_HEADLESS_RC:-} ]] && trap 'echo $? > "$CODEX_HEADLESS_RC"' EXIT
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 T=$S/install-test-windows
@@ -50,7 +38,7 @@ SRC=$T/zip/wayfarers-codex
 # No Mono or Gecko prompts; no winemenubuilder (see desktop-guard.sh).
 . "$ROOT/scripts/desktop-guard.sh"
 export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;$WINE_NO_MENUS"
-desktop_guard_start
+desktop_guard_start || exit 1
 failed=0
 pass() {  # <condition 1/0> <text>
   if [[ $1 == 1 ]]; then echo "PASS  $2"; else echo "FAIL  $2"; failed=1; fi

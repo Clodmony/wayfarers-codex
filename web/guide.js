@@ -106,9 +106,11 @@ function renderGuide(force = false) {
     if (box !== focused) box.checked = x === shape;
     box.disabled = !s.enabled || shown === "drawn";
   }
-  // The drawn guide's own switches count when it is part of the style.
-  const drawn = s.enabled && shown !== "grace";
-  for (const id of ["guide-pillar", "guide-arrow", "guide-trail", "guide-color"]) $(id).disabled = !drawn;
+  // The drawn guide's own switches count when it is part of the style;
+  // the pillar and its colour also with the grace light alone, which
+  // leaves the pillar to mark a waypoint no walking path leads to.
+  for (const id of ["guide-arrow", "guide-trail"]) $(id).disabled = !s.enabled || shown === "grace";
+  for (const id of ["guide-pillar", "guide-color"]) $(id).disabled = !s.enabled;
   $("guide-graces").textContent = v.graces.known
     ? `${v.graces.discovered} of ${v.graces.known} Sites of Grace discovered (read from the game).`
     : "Sites of Grace: known once the game is loaded.";

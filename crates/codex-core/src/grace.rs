@@ -279,15 +279,16 @@ impl Way {
 }
 
 /// The way to the waypoint from `player`: the walking path from the point
-/// nearest the player, or straight: its points, and whether they carry
-/// the path's own heights. `None` when the waypoint is not on the
-/// player's map.
+/// nearest the player: its points, and whether they carry the path's own
+/// heights. `None` when the waypoint is not on the player's map, or there
+/// is no walking way to it from here ([`GuideTarget::path_ahead`]):
+/// nothing is laid straight.
 pub fn way_points(target: &GuideTarget, player: [f32; 3]) -> Option<(Vec<[f32; 3]>, bool)> {
     way_from(target, player).map(|(points, heights, _)| (points, heights))
 }
 
 /// [`way_points`], and the index in `path_local` of the first path point
-/// on the way (`path_local.len()` without a path).
+/// on the way.
 pub(crate) fn way_from(
     target: &GuideTarget,
     player: [f32; 3],
@@ -295,17 +296,20 @@ pub(crate) fn way_from(
     let goal = target.local.filter(|_| target.on_player_map)?;
     let mut points = vec![player];
     let flat_path: Vec<[f32; 2]> = target.path_local.iter().map(|p| [p[0], p[2]]).collect();
-    let from = target.path_start(&flat_path, [player[0], player[2]]);
-    let heights = target.path_heights && !target.path_local.is_empty();
-    for p in &target.path_local[from.min(target.path_local.len())..] {
+    let from = target.path_ahead(&flat_path, [player[0], player[2]], [goal[0], goal[2]])?;
+    let heights = target.path_heights;
+    for p in &target.path_local[from..] {
         points.push(if heights { *p } else { [p[0], player[1], p[2]] });
     }
     let goal_height = match target.path_local.last() {
         Some(last) if heights => last[1],
         _ => player[1],
     };
-    points.push([goal[0], goal_height, goal[2]]);
-    Some((points, heights, from.min(target.path_local.len())))
+    let there = flat_path.last() == Some(&[goal[0], goal[2]]) && from < flat_path.len();
+    if !target.path_ends_short && !there {
+        points.push([goal[0], goal_height, goal[2]]);
+    }
+    Some((points, heights, from))
 }
 
 fn way_to(target: &GuideTarget, player: [f32; 3]) -> Option<(Way, bool)> {

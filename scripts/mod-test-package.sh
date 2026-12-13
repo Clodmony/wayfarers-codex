@@ -22,7 +22,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$S/target}
 cargo build -q --release --target x86_64-pc-windows-gnu -p codex-items --bin codex-extract
 rm -rf "$OUT"
 mkdir -p "$OUT/vanilla" "$OUT/package" "$S/wine/mod-test"
-desktop_guard_start
+desktop_guard_start || exit 1
 # The game folder is only read.
 WINEPREFIX=$S/wine/mod-test/pfx WINEDEBUG=-all WINEDLLOVERRIDES="$WINE_NO_MENUS;mscoree,mshtml=" \
   wine "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/codex-extract.exe" "$GAME" "$OUT/vanilla" \
@@ -31,6 +31,7 @@ WINEPREFIX=$S/wine/mod-test/pfx WINEDEBUG=-all WINEDLLOVERRIDES="$WINE_NO_MENUS;
   || { cat "$OUT/extract.out"; exit 1; }
 WINEPREFIX=$S/wine/mod-test/pfx wineserver -w 2> /dev/null || true
 desktop_guard_check "codex-extract"
+desktop_guard_end
 # The icon ids the listed items use (a slot's built icon set, if any): the
 # new picture goes to the place of one none of them uses.
 USED=$OUT/used-icons.json

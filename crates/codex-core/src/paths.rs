@@ -46,6 +46,10 @@ pub const START_RADIUS_M: f32 = 40.0;
 /// How far from the waypoint the path may end (metres, horizontal); the
 /// rest is a straight line.
 pub const GOAL_RADIUS_M: f32 = 80.0;
+/// Ground this near the waypoint counts as reaching it (metres, one cell
+/// of the graph). A path ending farther off ends short of it: the last
+/// hop is no way to walk, and nothing draws it as one.
+pub const END_HOP_M: f32 = 8.0;
 /// How much farther than the nearest ground the path's piece of the
 /// graph may end from the waypoint (metres).
 const GOAL_DETOUR_M: f32 = 10.0;
@@ -375,6 +379,10 @@ pub struct Found {
     /// The drops that hurt, ladders and lifts along it, in order (stage
     /// 61).
     pub notes: Vec<WayNote>,
+    /// The walking path ends more than [`END_HOP_M`] short of the goal:
+    /// the last point is the goal itself, straight across ground no
+    /// walking path covers.
+    pub ends_short: bool,
 }
 
 /// A point a one-to-many search goes to ([`Graph::distances_from`]):
@@ -927,14 +935,10 @@ impl Graph {
                     let mut pts: Vec<Point> = Vec::with_capacity(nodes.len() + 2);
                     pts.push(from);
                     pts.extend(nodes.iter().map(|&n| self.pos[n as usize]));
-                    let end = self.pos[g as usize];
-                    if dist2(&end, &[to[0], to[1], 0.0]) > 1.0 {
-                        pts.push([to[0], to[1], end[2]]);
-                    }
                     if !have_height {
                         pts[0][2] = pts.get(1).map_or(0.0, |p| p[2]);
                     }
-                    let points = smooth(&pts);
+                    let (points, ends_short) = to_goal(pts, to);
                     // Where it leaves the dungeon it starts in, if it does.
                     let out = nodes
                         .first()
@@ -952,6 +956,7 @@ impl Graph {
                         expanded: expanded_total,
                         out,
                         notes: self.notes_on(&nodes),
+                        ends_short,
                     });
                 }
                 (None, expanded) => expanded_total += expanded,
@@ -1666,6 +1671,10 @@ pub struct Part {
     /// The drops that hurt, ladders and lifts along it, in order (stage
     /// 61).
     pub notes: Vec<WayNote>,
+    /// The walking path ends more than [`END_HOP_M`] short of the goal:
+    /// the last point is the goal itself, straight across ground no
+    /// walking path covers.
+    pub ends_short: bool,
 }
 
 /// A path across the maps: walk part 0, take connection 0, walk part 1,
@@ -2204,22 +2213,22 @@ impl World {
                 None => parts.last_mut().unwrap().1.push(self.pos(n)),
             }
         }
-        if let Some((_, pts)) = parts.last_mut() {
-            let end = *pts.last().unwrap();
-            if dist2(&end, &[to[0], to[1], 0.0]) > 1.0 {
-                pts.push([to[0], to[1], end[2]]);
-            }
-        }
+        let last = parts.len().saturating_sub(1);
         let parts: Vec<Part> = parts
             .into_iter()
             .zip(notes)
-            .map(|((map, pts), notes)| {
-                let points = smooth(&pts);
+            .enumerate()
+            .map(|(i, ((map, pts), notes))| {
+                let (points, ends_short) = match i == last {
+                    true => to_goal(pts, to),
+                    false => (smooth(&pts), false),
+                };
                 Part {
                     map,
                     length_m: length(&points),
                     points,
                     notes,
+                    ends_short,
                 }
             })
             .collect();
@@ -2253,6 +2262,27 @@ impl PartialOrd for WorldOpen {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// The path along `walked` to the goal `to`, smoothed, and whether the
+/// walking path ends short of it ([`END_HOP_M`]). A goal that far off is
+/// kept out of the smoothing, which would pull the walked points off
+/// their ground toward it.
+fn to_goal(mut walked: Vec<Point>, to: [f32; 2]) -> (Vec<Point>, bool) {
+    let Some(end) = walked.last().copied() else {
+        return (walked, false);
+    };
+    let off = dist2(&end, &[to[0], to[1], 0.0]);
+    let goal = [to[0], to[1], end[2]];
+    if off > END_HOP_M {
+        let mut points = smooth(&walked);
+        points.push(goal);
+        return (points, true);
+    }
+    if off > 1.0 {
+        walked.push(goal);
+    }
+    (smooth(&walked), false)
 }
 
 /// Takes the corners off the node-to-node zigzag: twice a light moving
@@ -2593,6 +2623,15 @@ mod tests {
             .unwrap();
         assert_eq!(*f.points.last().unwrap(), [82.0, 0.0, 0.0]);
         assert!((f.length_m - 82.0).abs() < 0.5);
+        // Far off: the walking path ends on the ground, the last point of
+        // it not pulled toward the waypoint.
+        assert!(f.ends_short);
+        assert_eq!(f.points[f.points.len() - 2], [32.0, 0.0, 0.0]);
+        // A few metres off the ground counts as reached.
+        let near = g
+            .find([0.0, 0.0, 0.0], true, [32.0 + 6.0, 0.0], None)
+            .unwrap();
+        assert!(!near.ends_short);
     }
 
     #[test]

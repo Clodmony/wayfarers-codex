@@ -4,8 +4,10 @@
 // waypoint (`path` events, /api/path), found again when the player leaves
 // it (15 m off, or 7 m off and not coming back) or the waypoint changes. This script draws the part still ahead of the
 // player and tells plan.js how far that is; with no walking path (not
-// reachable on foot, no ground known there) the straight line stays and
-// the bar says so. "Path" in the header switches it off.
+// reachable on foot, no ground known there) there is only the line as the
+// crow flies and the bar says so. A path that ends short of its waypoint
+// (`ends_short`) is drawn as far as it goes, the rest as the crow flies.
+// "Path" in the header switches it off.
 //
 // A path may lead through connections between the maps (a well's lift, a
 // sending gate, a coffin, a way down): it then comes in parts, one per
@@ -18,8 +20,8 @@
 // map its part, with their length.
 //
 // Uses `map`, `ll`, `hooks`, `$`, `shownMap`, `setNotice` from app.js and
-// `activeRoute`, `mapOf`, `fmtDistance`, `routeLine`, `routeCasing`, `updateGuide` from
-// plan.js.
+// `activeRoute`, `mapOf`, `fmtDistance`, `routeLine`, `routeCasing`, `updateGuide`,
+// `CROW`, `CROW_TITLE`, `NO_PATH` from plan.js.
 "use strict";
 
 const walk = {
@@ -105,6 +107,21 @@ function viaMarks(v, layer) {
     });
     m.addTo(layer);
   }
+}
+
+// The line as the crow flies from `a` to `b` (map pixels): no way to walk.
+function crowLine(a, b, layer) {
+  L.polyline([ll(a[0], a[1]), ll(b[0], b[1])], { ...CROW, pane: "walk" }).bindTooltip(CROW_TITLE, { sticky: true }).addTo(layer);
+}
+
+// The points of a path or leg that are a way to walk: of one that ends
+// short of its waypoint (`ends_short`) all but the last, the waypoint.
+const walked = (path) => (path.ends_short ? path.points.slice(0, -1) : path.points);
+// How far the straight hop from there to the waypoint is.
+function hopLength(path) {
+  if (!path.ends_short) return 0;
+  const [a, b] = path.points.slice(-2);
+  return Math.hypot(b[0] - a[0], b[1] - a[1]);
 }
 
 // What the guide names on a path (stage 61): a drop that hurts (a
@@ -260,8 +277,18 @@ function walkGuide(next, p) {
   // On another map: only with a path through a connection.
   if (mapOf(next) !== p.name && !(path.found && via.length)) return null;
   if (!path.found) return { found: false, reason: path.reason };
-  const a = ahead(path.points, p, path.corner);
-  const then = (path.parts || []).slice(1).reduce((sum, q) => sum + q.length_m, 0);
+  const points = walked(path);
+  const a = ahead(points, p, path.corner);
+  const then = (path.parts || []).slice(1).reduce((sum, q) => sum + q.length_m - hopLength(q), 0);
+  const thenShort = (path.parts || []).slice(1).reduce((sum, q) => sum + hopLength(q), 0);
+  // The path ends short of the waypoint: from where to where no way is
+  // known, and whether the player is already past the walking path's end.
+  let short = null;
+  if (path.ends_short) {
+    const [from, to] = path.points.slice(-2);
+    const past = a.i >= points.length - 2 && (p.x - from[0]) * (to[0] - from[0]) + (p.y - from[1]) * (to[1] - from[1]) >= 0;
+    short = { from, to, past };
+  }
   // Strayed off it (the server finds a new one shortly): no length.
   // From inside a small dungeon to a waypoint outside: how far the way
   // out is (`out`: the path's first point on the land).
@@ -288,7 +315,7 @@ function walkGuide(next, p) {
     return best;
   };
   const notes = (path.notes || []).filter((d) => nearestAt(d.at) > a.i);
-  return { found: true, rest: a.rest + a.d, off: a.d > 40, a, via, then, out, endsOff: path.ends_off_m || 0,
+  return { found: true, rest: a.rest + a.d, off: a.d > 40, a, via, then, thenShort, short, out, endsOff: path.ends_off_m || 0,
     entrance: path.entrance || null, notes, blocked: path.blocked || null, shorterClosed: path.shorter_closed || null };
 }
 
@@ -368,6 +395,7 @@ function crossText(g) {
   let t = `${g.off ? "" : `${fmtDistance(g.rest)} to ${viaName(v)}, `}${viaDo(v)}`;
   if (v.from.map !== v.to.map && v.kind !== "warp") t += ` to the ${MAP_TITLE[v.to.map] || v.to.map}`;
   t += `, then ${fmtDistance(g.then)} on foot`;
+  if (g.thenShort) t += ` (the last ${fmtDistance(g.thenShort)}: ${NO_PATH})`;
   if (g.via.length > 1) t += ` (${g.via.length - 1} more ${g.via.length > 2 ? "connections" : "connection"} on the way)`;
   t += noteText([...(g.notes || []), ...(walk.view.path.parts || []).slice(1).flatMap((q) => q.notes || [])]);
   const needs = g.via.filter((x) => x.needs).map((x) => x.needs);
@@ -393,9 +421,10 @@ function drawWalk() {
   // The parts after the first connection, whole, and the connections.
   for (const part of (v.path.parts || []).slice(1)) {
     if (part.map !== shownMap) continue;
-    const line = part.points.map((q) => ll(q[0], q[1]));
+    const line = walked(part).map((q) => ll(q[0], q[1]));
     L.polyline(line, { color: "#15130f", weight: 7, opacity: 0.6, interactive: false, pane: "walk" }).addTo(partsLayer);
     L.polyline(line, { color: "#ff8147", weight: 4, opacity: 0.95, interactive: false, pane: "walk", dashArray: "10 6" }).addTo(partsLayer);
+    if (part.ends_short) crowLine(...part.points.slice(-2), partsLayer);
   }
   for (const x of g.via) viaMarks(x, partsLayer);
   if (g.entrance && p.name === shownMap) entranceMark(g.entrance, partsLayer);
@@ -408,7 +437,15 @@ function drawWalk() {
     pathCasing.remove();
     return;
   }
-  const pts = v.path.points;
+  // What no walking path covers, from its end (or from the player, past
+  // it) to the waypoint: as the crow flies.
+  if (g.short) crowLine(g.short.past ? [p.x, p.y] : g.short.from, g.short.to, partsLayer);
+  if (g.short && g.short.past) {
+    pathLine.remove();
+    pathCasing.remove();
+    return;
+  }
+  const pts = walked(v.path);
   const ahead = [[p.x, p.y, p.h], g.a.q, ...pts.slice(g.a.i + 1)];
   // On a dungeon's plan (dungeon.js): the path on the floor shown, and
   // faint where it goes on another floor.
@@ -435,14 +472,14 @@ function drawInside(g, p, label = "the waypoint") {
   const box = $("inside-map");
   // The dungeon's plan shows the path itself.
   const planShown = window.codexDungeon && window.codexDungeon.shown();
-  if (!p || !p.inside || !g || !g.found || g.off || planShown) {
+  if (!p || !p.inside || !g || !g.found || g.off || planShown || (g.short && g.short.past)) {
     box.hidden = true;
     return;
   }
   // From the player along the path, as far as the drawing reaches.
   const pts = [[p.x, p.y], g.a.q.slice(0, 2)];
   let len = 0, whole = true;
-  for (const q of walk.view.path.points.slice(g.a.i + 1)) {
+  for (const q of walked(walk.view.path).slice(g.a.i + 1)) {
     const last = pts[pts.length - 1];
     const d = Math.hypot(q[0] - last[0], q[1] - last[1]);
     if (len + d > INSIDE_AHEAD_M) { whole = false; break; }
@@ -458,7 +495,7 @@ function drawInside(g, p, label = "the waypoint") {
   const d = pts.map((q, i) => `${i ? "L" : "M"}${at(q).map((v) => v.toFixed(1)).join(" ")}`).join(" ");
   const end = at(pts[pts.length - 1]), you = at(pts[0]);
   // The way ends at a connection (a lift) or at the waypoint, if it is that near.
-  const endMark = !whole ? ""
+  const endMark = !whole || g.short ? ""
     : g.via.length ? `<rect class="im-via" x="${(end[0] - 4).toFixed(1)}" y="${(end[1] - 4).toFixed(1)}" width="8" height="8" rx="1.5"/>`
       : `<circle class="im-goal" cx="${end[0].toFixed(1)}" cy="${end[1].toFixed(1)}" r="5"/>`;
   // The way out: a square on the path where it reaches the land, if
@@ -469,7 +506,8 @@ function drawInside(g, p, label = "the waypoint") {
     + `<circle class="im-you" cx="${you[0].toFixed(1)}" cy="${you[1].toFixed(1)}" r="4.5"/>`;
   $("inside-map-title").textContent = `In ${typeof dungeonName === "function" ? dungeonName(p.inside) : "a dungeon"}`;
   // "95 m to the way out · 208 m to 2/6 Kukri": which waypoint, always.
-  const to = whole
+  const to = g.short ? `${fmtDistance(g.rest)} on foot toward ${label}, then ${NO_PATH}`
+    : whole
     ? `${fmtDistance(g.rest)} to ${g.via.length ? (VIA_NAME[g.via[0].kind] || "the way on") : label}`
     : `${fmtDistance(g.rest)} to ${label} (the next ${fmtDistance(len)} drawn)`;
   $("inside-map-note").textContent = (g.out ? `${fmtDistance(g.out.rest)} to the way out · ` : "") + to;
@@ -482,7 +520,7 @@ function showPathsState() {
   setNotice("paths", st.state === "failed" ? [
     "Walking paths could not be built from your game files",
     st.error || "unknown error",
-    "The map, routes and the straight line to the next waypoint still work.",
+    "The map and routes still work; the next waypoint is shown as the crow flies.",
   ] : null);
 }
 
@@ -523,16 +561,21 @@ function showLegs() {
     if (leg.found) all += leg.length_m;
     if (leg.then) { vias += 1; viaMarks(leg.then, legsLayer); }
     if (leg.map !== shownMap) continue;
-    const pts = leg.points.map((q) => ll(q[0], q[1]));
-    L.polyline(pts, {
-      color: leg.found ? "#ff9964" : "#f6f0e0", weight: leg.found ? 3 : 2, opacity: 0.9,
-      dashArray: leg.found ? null : "2 6", interactive: false, pane: "walk",
+    if (!leg.found) {
+      crowLine(leg.points[0], leg.points[leg.points.length - 1], legsLayer);
+      straight += leg.length_m;
+      continue;
+    }
+    L.polyline(walked(leg).map((q) => ll(q[0], q[1])), {
+      color: "#ff9964", weight: 3, opacity: 0.9, interactive: false, pane: "walk",
     }).addTo(legsLayer);
-    if (leg.found) total += leg.length_m; else straight += leg.length_m;
+    if (leg.ends_short) crowLine(...leg.points.slice(-2), legsLayer);
+    total += leg.length_m - hopLength(leg);
+    straight += hopLength(leg);
   }
   out.hidden = !legs.length;
   out.textContent = `On foot on this map: ${fmtDistance(total)}`
-    + (straight ? ` + ${fmtDistance(straight)} with no walking path (straight)` : "")
+    + (straight ? ` + ${fmtDistance(straight)} as the crow flies, ${NO_PATH}` : "")
     + (vias ? ` · the whole route: ${fmtDistance(all)} on foot through ${vias} ${vias > 1 ? "connections" : "connection"} between the maps` : "");
 }
 

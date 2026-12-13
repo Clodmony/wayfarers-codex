@@ -459,9 +459,13 @@ const routeCasing = L.polyline([], { color: "#15130f", weight: 6, opacity: 0.55,
 const routeLine = L.polyline([], {
   color: "#ff854c", weight: 4, opacity: 1, dashArray: "10 7", interactive: false,
 });
-const guideLine = L.polyline([], {
-  color: "#ffac75", weight: 2, opacity: 0.9, dashArray: "2 6", interactive: false,
-});
+// Without a walking path the page shows only where the waypoint lies: a
+// faint dashed line as the crow flies, never styled like a path, with a
+// tooltip that says so (paths.js draws it too).
+const CROW = { color: "#f6f0e0", weight: 1.5, opacity: 0.5, dashArray: "3 9", className: "crow-line" };
+const CROW_TITLE = "As the crow flies: the straight line to the waypoint, not a way to walk.";
+const NO_PATH = "no walking path: find your own way";
+const guideLine = L.polyline([], CROW).bindTooltip(CROW_TITLE, { sticky: true });
 
 function waypointIcon(r, w, i) {
   const d = doneOf(r, w);
@@ -1223,15 +1227,18 @@ function updateGuide() {
   if (p.inside) {
     const where = `In ${dungeonName(p.inside)}`;
     let t = `${where} · ${name}`;
-    if (w && w.found && !w.off && w.entrance) {
-      t = `${where}: ${fmtDistance(w.rest)} on foot to the entrance of ${w.entrance.name || dungeonName(w.entrance.dungeon)}, the rest is inside`;
+    // The walking path ends short of the waypoint: from there on, none.
+    const then = w && w.short ? `, then ${NO_PATH}` : "";
+    if (w && w.short && w.short.past) t += ` · ${NO_PATH}`;
+    else if (w && w.found && !w.off && w.entrance) {
+      t = `${where}: ${fmtDistance(w.rest)} on foot to the entrance of ${w.entrance.name || dungeonName(w.entrance.dungeon)}, the rest is inside${then}`;
     } else if (w && w.found && !w.off) {
       t = `${where}: ${fmtDistance(w.rest)} to ${label} on foot`;
       // The waypoint is outside: how far the way out is.
       if (w.out) t += ` · ${fmtDistance(w.out.rest)} to the way out`;
-      t += window.codexWalk.noteText(w.notes);
+      t += window.codexWalk.noteText(w.notes) + then;
     }
-    else if (w && w.found === false) t += " · no walking path from in here";
+    else if (w && w.found === false) t += ` · ${NO_PATH}`;
     else if (w && w.building !== undefined) t += ` · paths ${w.building}%`;
     $("hud-text").textContent = t;
     $("hud").title = w && w.found === false ? (window.codexWalk.REASON_TEXT[w.reason] || "") : "";
@@ -1242,11 +1249,16 @@ function updateGuide() {
   }
   let walkText = "";
   let walkTitle = "";
-  if (w && w.found && !w.off && w.entrance) {
+  // The walking path ends short of the waypoint (`short`): it is said
+  // after the way on foot, and alone once the player is past its end.
+  const then = w && w.short ? `, then ${NO_PATH}` : "";
+  if (w && w.short && w.short.past) {
+    walkText = ` · ${NO_PATH}`;
+  } else if (w && w.found && !w.off && w.entrance) {
     // Inside a small dungeon no way reaches from out here (stage 50): the
     // path leads to its entrance, the rest is inside.
     const e = w.entrance;
-    walkText = ` · ${fmtDistance(w.rest)} on foot to the entrance of ${e.name || dungeonName(e.dungeon)}, the rest is inside`;
+    walkText = ` · ${fmtDistance(w.rest)} on foot to the entrance of ${e.name || dungeonName(e.dungeon)}, the rest is inside${then}`;
     walkTitle = window.codexWalk.entranceText(e);
   } else if (w && w.found && !w.off && w.blocked) {
     // The way is closed in the player's world (stage 57): the path leads
@@ -1265,8 +1277,9 @@ function updateGuide() {
     walkText += window.codexWalk.noteText(w.notes);
     const drop = (w.notes || []).find((n) => n.kind === "drop");
     if (drop) walkTitle = (walkTitle ? walkTitle + " " : "") + window.codexWalk.noteTitle(drop) + ".";
+    walkText += then;
   } else if (w && w.found === false) {
-    walkText = " · no walking path";
+    walkText = ` · ${NO_PATH}`;
     walkTitle = window.codexWalk.REASON_TEXT[w.reason] || "";
   } else if (w && w.building !== undefined) walkText = ` · paths ${w.building}%`;
   $("hud-text").textContent = name + walkText + (p.live ? "" : " (from last known position)");
@@ -1274,7 +1287,8 @@ function updateGuide() {
   $("hud-range").textContent = fmtDistance(dist) + " " + compass(deg);
   $("hud").title = walkTitle;
   arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
-  // The straight line, unless the walking path is drawn instead.
+  // The line as the crow flies, unless the walking path is drawn instead
+  // (paths.js draws what a path that ends short leaves over).
   const walking = w && w.found;
   guideLine.setLatLngs(p.name === shownMap && !walking ? [ll(p.x, p.y), ll(next.x, next.y)] : []);
   if (window.codexWalk) window.codexWalk.draw();

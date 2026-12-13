@@ -29,10 +29,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 cargo build -q --release --target x86_64-pc-windows-gnu -p codex-items --bin codex-icons-build
 mkdir -p "$S/wine/icons-offline"
-desktop_guard_start
+desktop_guard_start || exit 1
 rc=0
 WINEPREFIX=$S/wine/icons-offline/pfx WINEDEBUG=-all WINEDLLOVERRIDES="$WINE_NO_MENUS;mscoree,mshtml=" \
   wine "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/codex-icons-build.exe" "$GAME" "$DATA" "$@" || rc=$?
 WINEPREFIX=$S/wine/icons-offline/pfx wineserver -w 2> /dev/null || true
 desktop_guard_check "codex-icons-build" || exit 3
+desktop_guard_end
 exit $rc

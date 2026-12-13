@@ -258,7 +258,9 @@
 #                                  # line "walk <label> <style> <x> <y>
 #                                  # [step] [max]" walks the guide's way to
 #                                  # that map pixel with a screenshot at
-#                                  # every stop (guide_walk_<label>_NN.png),
+#                                  # every stop (guide_walk_<label>_NN.png;
+#                                  # a label "nopath..." expects no walking
+#                                  # path: the pillar alone),
 #                                  # "time <hour> [hold]" sets the game's
 #                                  # clock (and keeps it there), "look
 #                                  # <label> ..." shows the grace light with
@@ -662,7 +664,7 @@ if [[ ${CODEX_SOUND:-0} != 1 ]] && command -v pactl > /dev/null; then
   fi
   pactl list short sinks 2> /dev/null | grep -q $'\tcodex_test_mute\t' && export PULSE_SINK=codex_test_mute
 fi
-desktop_guard_start
+desktop_guard_start || die "no headless display for Wine"
 guard() { desktop_guard_check "$1" || die "stopped by the desktop guard (see above)"; }
 # A Steam folder of the run's own: links to the real Steam's files, the
 # game, Proton and the runtime (all read only) but its own
@@ -1202,6 +1204,11 @@ if [[ ${CODEX_BESIDE_OWNER:-0} == 1 ]]; then
   export VKD3D_FRAME_RATE=30 DXVK_FRAME_RATE=30
 fi
 launch_game() {  # <me3 log file>: starts the game in gamescope (hidden unless SHOW_GAMES), sets GS
+  # A shown game needs the desktop's display back (desktop-guard.sh took
+  # it from the script); inside, the game has gamescope's own.
+  local shown=()
+  [[ $GS_BACKEND == wayland && -n ${CODEX_DESKTOP_WAYLAND:-} ]] \
+    && shown=(env "WAYLAND_DISPLAY=$CODEX_DESKTOP_WAYLAND" "DISPLAY=$CODEX_DESKTOP_DISPLAY")
   if [[ $WIN_ME3 == 1 ]]; then
     # The Windows me3.exe in the test prefix, the profile by its name in
     # me3's profile folder, as a Windows player would. Without the
@@ -1210,11 +1217,11 @@ launch_game() {  # <me3 log file>: starts the game in gamescope (hidden unless S
     # Explorer itself is not there to click.
     local open=("$(winpath "$ME3_WIN")" launch --auto-detect -p wayfarers-codex)
     [[ $WIN_MANUAL == 1 ]] && open=("$(winpath "$ME3_WIN")" launch -p "$WIN_DIR\wayfarers-codex.me3")
-    "${GENTLE[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
+    "${GENTLE[@]}" "${shown[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
       bash -c "$(declare -f proton_run); $(declare -p OWN_STEAM proton_dir slr_dir); proton_run \"\$@\"" _ \
       "${open[@]}" > "$1" 2>&1 &
   else
-    "${GENTLE[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
+    "${GENTLE[@]}" "${shown[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
       "$ME3/bin/me3" "${ME3_ARGS[@]}" \
       launch -p "$LAUNCH_PROFILE" --auto-detect "${SAVE_ARGS[@]}" > "$1" 2>&1 &
   fi
@@ -2234,11 +2241,17 @@ for name, ss in stops.items():
     standing = [st["standing"] for st in ss]
     drawn = [st["drawn"] for st in ss]
     rays = [st["rays"] for st in ss]
-    print(f"INFO  {name}: {len(ss)} stops over {ss[-1]['walked_m']:.0f} m ({'walking path' if ss[0]['path'] else 'straight line'}), "
+    print(f"INFO  {name}: {len(ss)} stops over {ss[-1]['walked_m']:.0f} m ({'walking path' if ss[0]['path'] else 'no walking path'}), "
           f"clock {ss[0]['clock']} to {ss[-1]['clock']}, level {ss[0].get('level', 0):.2f} to {ss[-1].get('level', 0):.2f}; "
           f"lights standing per stop {standing}, effects held {held}, "
           f"ray effects in the game {rays} (before the test: {before}), shapes drawn {drawn}")
-    check(len(ss) >= 2 and max(held) <= CAP, f"{name}: {len(ss)} stops, at most {max(held)} effects held at once (cap {CAP})")
+    if name.startswith("walk_nopath"):
+        # A waypoint no walking path leads to: nothing to walk, no grace
+        # light, and of the drawn guide the pillar alone.
+        check(not any(st["path"] for st in ss) and max(standing) == 0 and set(drawn) == {1},
+              f"{name}: no walking path, {max(standing)} lights standing, shapes drawn {drawn} (the pillar)")
+    else:
+        check(len(ss) >= 2 and max(held) <= CAP, f"{name}: {len(ss)} stops, at most {max(held)} effects held at once (cap {CAP})")
     if before is not None and None not in rays:
         # (An instance we ended is dropped by the game before we give
         # our reference back: between the lights standing and all held.)

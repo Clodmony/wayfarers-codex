@@ -1032,11 +1032,9 @@ impl Guide {
             return;
         };
         // The drawn guide: part of the style, or standing in where the
-        // game has no grace light.
-        if !frame.settings.style.shows(self.grace_works()).0 {
-            return;
-        }
-        let shapes = guide::shapes(&target, position.local, &frame.settings);
+        // game has no grace light; its pillar alone where no walking path
+        // leads and the grace light cannot.
+        let shapes = guide::drawn(&target, position.local, &frame.settings, self.grace_works());
         if shapes.is_empty() {
             return;
         }

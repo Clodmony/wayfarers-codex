@@ -173,7 +173,9 @@ bar and the map's buttons step aside, and come back when it closes.
   waypoint, its distance and direction (or its map, when it is on another
   one), and waypoints tick off when you get within the reach distance on
   their map. Export a route as a file to share it; Import… loads one.
-- **Walking path:** on your map, the page draws the path on foot to the
+- **Walking path:** a helper, not a guarantee: paths and routes are worked
+  out from the game's data and can be wrong in places, so look where you
+  go. On your map, the page draws the path on foot to the
   next waypoint (found on the game's own navigation meshes, the ground
   the game's enemies walk on) and the bar gives its length ("612 m on
   foot"). It follows you and is found again when the next waypoint
@@ -213,8 +215,14 @@ bar and the map's buttons step aside, and come back when it closes.
   Jagged Peak, the Abyssal Woods, the Recluses' River below the Castle
   Watering Hole): a route out of them says "no walking path". Where no walking path is known (most
   legacy dungeons of the Lands Between beyond their first rooms, a jump, a waypoint on another island or
-  high up a cliff, or the paths still being built) the straight line
-  stays and the bar says "no walking path". **Path** in the header switches it off. In the Route
+  high up a cliff, or the paths still being built) the bar says "no
+  walking path: find your own way", with the straight distance and the
+  direction, and the map shows only a faint dashed line **as the crow
+  flies**: where the waypoint lies, not a way to get there. A path that
+  ends short of the waypoint is drawn as far as it goes and the rest as
+  the crow flies, and the bar says so. In the game no way is drawn
+  where there is no walking path (see "In-game guide"). **Path** in the
+  header switches the walking path off. In the Route
   tab, "Walking paths between waypoints" (on unless you switch it off)
   draws the paths between the
   route's waypoints, on each map its part, with their length on foot.
@@ -649,42 +657,49 @@ off and chooses its style; a change shows in the game at once.
 
 **Drawn guide:** a pillar of light at the waypoint (visible
 from afar), arrows on the ground a few metres ahead, and a trail of short
-dashes toward it, laid on the ground. Where a walking path to the waypoint
-is known (see "Walking path" above), the arrows and the trail follow it;
-otherwise they go straight toward the waypoint, over walls and rocks. It
+dashes toward it, laid on the ground. The arrows and the trail follow the
+walking path to the waypoint (see "Walking path" above). Where there is
+none, no way is drawn: no arrows, no trail, only the pillar, which marks
+the place (nothing at all with the pillar switched off). A path that ends
+short of the waypoint is followed as far as it goes, no farther. It
 is drawn with the game's own debug renderer and looks like simple lines
 and shapes rather than game art. The Guide tab picks its parts and its
 colour.
 
 **Grace light (the default; experimental):** a golden line on the ground
 instead, in the game's own light. On a game version where the mod cannot
-find the game's light, the drawn guide is shown instead. Along the walking path (the straight line where
-none is known) stands a point of gold every 3 m, the glow the game shows
+find the game's light, the drawn guide is shown instead. Along the
+walking path stands a point of gold every 3 m, the glow the game shows
 for an item to pick up; their light runs together into one golden band
 on the ground. The line follows the path through every bend and over
 slopes and stairs, from where you stand for the next 60 m, to the
 waypoint and on from waypoint to waypoint of the route: past the
 waypoint it follows the walking path of the route's next leg (and the
-ones after it), as the page draws them, once you are within 250 m of
-the waypoint; a leg without a walking path, or one whose waypoints lie
-more than 3 km apart, runs straight as before. Close around you the lights dip under the ground, so
-you walk in a small gap of the line and not in its glare; behind you
-they stay for about 25 m. Lights ahead come up out of the ground over
-two seconds and those left behind sink the same way, so nothing appears
-or disappears with a pop, on foot or on horseback. A waypoint counts as
-reached within the route's radius (30 m by default), before you stand on
-it: the line then stays as it was laid, on to the waypoint's place and
-round it along the leg to the next one, and its lights stand on, until
-you have passed that place (within a few metres of it, beyond it, or
-clearly on the way on); the map's walking path does the same. When the
-next waypoint changes in another way (skipped, or chosen with Go here),
-lights behind you stay for their 25 m as usual and those that are no
-longer on the way sink where they stand, over the same two seconds. It marks the way, not
-the waypoint: there is no pillar in this style. The lights are the
-game's effect, started by Wayfarer’s Codex in your game only (nothing is
-sent to other players), and all of them are removed in menus and loading
-screens, when you warp or die, and when the route or the style changes
-(another route, not the next waypoint of the same one).
+ones after it), as the page draws them, once you are within 250 m of the
+waypoint; at a leg without a walking path, or one whose waypoints lie
+more than 3 km apart, the line ends. Without a walking path to the next
+waypoint there is no grace light at all, only the pillar at the
+waypoint, and the bar over the map says "no walking path: find your own
+way". Close around you the lights dip under the ground, so you walk in a
+small gap of the line and not in its glare; behind you they stay for
+about 25 m. Lights ahead come up out of the ground over two seconds and
+those left behind sink the same way, so nothing appears or disappears
+with a pop, on foot or on horseback. A waypoint counts as reached within
+the route's radius (30 m by default), before you stand on it: the line
+then stays as it was laid, on to the waypoint's place and round it along
+the leg to the next one, and its lights stand on, until you have passed
+that place (within a few metres of it, beyond it, or clearly on the way
+on); the map's walking path does the same. When the next waypoint
+changes in another way (skipped, or chosen with Go here), lights behind
+you stay for their 25 m as usual and those that are no longer on the way
+sink where they stand, over the same two seconds. It marks the way, not
+the waypoint: there is no pillar in this style, except where no walking
+path leads to the waypoint. Then the pillar stands there (the drawn
+guide's pillar switch turns it off). The lights are the game's effect,
+started by Wayfarer’s Codex in your game only (nothing is sent to other
+players), and all of them are removed in menus and loading screens, when
+you warp or die, and when the route or the style changes (another route,
+not the next waypoint of the same one).
 
 What the grace light is drawn as, you choose on the Guide tab:
 

@@ -23,7 +23,7 @@
 // following the player's map, and a route across maps; `nodlc` runs with
 // the DLC's map absent; `paths` runs with the preview's made-up path graph
 // (a wall to walk around, an island no path reaches) and checks the walking
-// path to the next waypoint, the Path toggle, the straight line when there
+// path to the next waypoint, the Path toggle, the line as the crow flies when there
 // is no path, and the paths between waypoints. `items` runs with the made-up item list
 // page-test.sh writes (flags 101-106 near the walk, 201-203 in a cave,
 // 301 in the DLC) and picks items up through the picked file: filters,
@@ -2864,7 +2864,31 @@ async function paths() {
   check("Path on again, remembered", (await a.eval(`localStorage.getItem("wayfarers-codex.paths")`)) === "1"
     && (await a.eval("map.hasLayer(pathLine)")));
 
-  // A waypoint no path reaches: the straight line, and the bar says so.
+  // A walking path that ends short of its waypoint (40 m past the field's
+  // east edge): drawn as far as it goes, the rest as the crow flies.
+  const r1b = await post("/api/routes", { name: "Past the edge", waypoints: [{ name: "Off the edge", x: 4040, y: 7217 }] });
+  await post("/api/active", { route: r1b.id });
+  await a.waitFor(`(() => { const v = codexWalk.walk.view;
+    return v.path && v.path.target.route === ${JSON.stringify(r1b.id)} && v.path.found; })()`, 10000);
+  await a.waitFor(`document.getElementById("hud-text").textContent.includes("Off the edge")`, 5000);
+  const vs = await a.eval("codexWalk.walk.view.path");
+  const hudShort = await barLine(a);
+  check("a path that ends short: the bar says where no walking path goes on", vs.ends_short
+    && /^Next waypoint · 1\/1 \| Off the edge · \d+ m on foot, then no walking path: find your own way \| \d+ m (E|NE|SE)$/.test(hudShort),
+    `${vs.ends_short} | ${hudShort}`);
+  const crow = () => a.eval(`partsLayer.getLayers().filter((l) => l.options.className === "crow-line").map((l) => ({
+    dash: l.options.dashArray, weight: l.options.weight, tip: l.getTooltip().getContent(),
+    from: l.getLatLngs()[0], to: l.getLatLngs()[1], solid: pathLine.getLatLngs().slice(-1)[0] }))`);
+  const c = await crow();
+  check("a path that ends short: the path stops there, a faint dashed line as the crow flies goes on", c.length === 1
+    && c[0].dash === "3 9" && c[0].weight < 2 && c[0].tip.includes("not a way to walk")
+    && c[0].from.lat === c[0].solid.lat && c[0].from.lng === c[0].solid.lng && c[0].to.lng > c[0].solid.lng
+    && (await a.eval("guideLine.getLatLngs().length")) === 0, JSON.stringify(c));
+  await a.eval(`followBox.checked = false; map.setView(ll(3900, 7217), 0, { animate: false }); 0`);
+  await sleep(400);
+  await shot(a, "page-paths-short.png");
+
+  // A waypoint no path reaches: the line as the crow flies, and the bar says so.
   const r2 = await post("/api/routes", { name: "To the island", waypoints: [{ name: "Island", ...ISLAND }] });
   await post("/api/active", { route: r2.id });
   const other = await a.waitFor(`(() => { const v = codexWalk.walk.view;
@@ -2872,10 +2896,17 @@ async function paths() {
   await a.waitFor(`document.getElementById("hud-text").textContent.includes("Island")`, 5000);
   const v2 = await a.eval("codexWalk.walk.view.path");
   const hud2 = await text(a, "#hud-text");
-  check("unreachable: the straight line, and the bar says so", other && !v2.found && v2.reason === "unreachable"
-    && hud2.includes("no walking path") && (await a.eval(`document.getElementById("hud").title`)).includes("no walking path known")
+  check("unreachable: the line as the crow flies, and the bar says so", other && !v2.found && v2.reason === "unreachable"
+    && /Island · no walking path: find your own way \| \d+ m (E|NE|SE)/.test(await barLine(a)) && (await a.eval(`document.getElementById("hud").title`)).includes("no walking path known")
     && (await a.eval("guideLine.getLatLngs().length")) === 2 && !(await a.eval("map.hasLayer(pathLine)")),
     `${v2.reason} | ${hud2}`);
+  const gl = await a.eval(`({ dash: guideLine.options.dashArray, weight: guideLine.options.weight, color: guideLine.options.color,
+    tip: guideLine.getTooltip().getContent(), path: pathLine.options.color })`);
+  check("unreachable: that line is faint and dashed, not styled like a path", gl.dash === "3 9" && gl.weight < 2
+    && gl.color !== gl.path && gl.tip.startsWith("As the crow flies"), JSON.stringify(gl));
+  await a.eval(`map.setView(ll(3900, 7190), 0, { animate: false }); 0`);
+  await sleep(400);
+  await shot(a, "page-paths-nopath.png");
 
   // Route planning: the paths between consecutive waypoints.
   const r3 = await post("/api/routes", { name: "Planned", waypoints: [{ x: CX, y: CY }, { ...EAST }, { ...ISLAND }] });
@@ -2888,7 +2919,7 @@ async function paths() {
   const ls = await a.eval("codexWalk.walk.legs");
   check("paths between waypoints: one found, one straight", legs && ls[0].found && !ls[1].found
     && ls[1].reason === "unreachable" && ls[0].length_m > ls[0].points.length, JSON.stringify(ls.map((l) => [l.found, l.reason, Math.round(l.length_m)])));
-  check("the Route tab gives the length on foot", /^On foot on this map: \d+ m \+ \d+ m with no walking path \(straight\)$/
+  check("the Route tab gives the length on foot", /^On foot on this map: \d+ m \+ \d+ m as the crow flies, no walking path: find your own way$/
     .test(await text(a, "#route-walk")), await text(a, "#route-walk"));
   await a.eval(`map.setView(ll(3800, 7250), -1, { animate: false }); 0`);
   await sleep(500);
@@ -3243,8 +3274,9 @@ async function guide() {
   v = await g();
   check("style grace light: saved", v.settings.style === "grace" && config().includes('style = "grace"'),
     config().replace(/\n/g, " | "));
-  check("style grace light: the drawn guide's switches are greyed", await a.eval(`$("guide-style-grace").checked
-    && $("guide-pillar").disabled && $("guide-arrow").disabled && $("guide-trail").disabled && $("guide-color").disabled`));
+  check("style grace light: arrows and trail are greyed, the pillar and its colour are not (they mark a waypoint no path leads to)",
+    await a.eval(`$("guide-style-grace").checked && !$("guide-pillar").disabled && $("guide-arrow").disabled
+      && $("guide-trail").disabled && !$("guide-color").disabled`));
   // The grace light's brightness: three choices, saved and shown again.
   check("brightness: the three choices can be made with the grace light", await a.eval(`!$("guide-bright-day").disabled
     && !$("guide-bright-clear").disabled && !$("guide-bright-subtle").disabled && $("guide-bright-day").checked`));

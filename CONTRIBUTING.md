@@ -56,6 +56,9 @@ in the repository: `CODEX_SCRATCH`, by default
   twice and compares them, and runs the installer tests
   (`scripts/install-test.sh` against made-up Steam folders,
   `scripts/install-test-windows.sh` with `install.exe` under Wine).
+  Scripts that run Wine or Proton hide its windows in a headless gamescope
+  of their own and fail if a Wine process reaches the desktop's display
+  (`scripts/desktop-guard.sh`; `CODEX_TEST_SHOW=1` shows them).
 - **Page tests:** `scripts/page-test.sh` drives the page in a headless
   browser against `page-preview`, a made-up player walking near the Church
   of Elleh. It needs the maps built once from your game by a game run;

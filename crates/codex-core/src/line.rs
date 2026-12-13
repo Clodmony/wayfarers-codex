@@ -97,8 +97,9 @@ impl Look {
 }
 
 /// The way the line runs along, in the player's frame: from the player
-/// along the walking path (or straight) to the next waypoint, and on from
-/// waypoint to waypoint of the route, as one smooth curve.
+/// along the walking path to the next waypoint, and on from waypoint to
+/// waypoint of the route as far as walking paths are known, as one smooth
+/// curve.
 #[derive(Clone, Debug)]
 pub struct Line {
     pub curve: Curve,
@@ -147,7 +148,8 @@ fn cut(points: &[[f32; 3]], length: f32) -> Vec<[f32; 3]> {
 }
 
 /// The line for a player at `player` (frame position): `None` when the
-/// guide is off or the waypoint is not on the player's map. (Whether the
+/// guide is off, the waypoint is not on the player's map or there is no
+/// walking way to it. (Whether the
 /// style has the grace light at all is the caller's question.)
 pub fn line(
     target: &GuideTarget,
@@ -171,24 +173,28 @@ pub fn line(
         }
         _ => (target.waypoint, to_waypoint),
     };
-    // On past the waypoint, from one to the next: along the leg's
-    // walking path where there is one (with its heights when the way to
-    // the waypoint has its own), else straight, at the height the way
-    // arrived at (waypoints have none of their own).
+    // On past the waypoint, from one to the next: along each leg's
+    // walking path (with its heights when the way to the waypoint has its
+    // own), and at the waypoint's own point at the height the way arrived
+    // at (waypoints have none of their own). Where there is no walking
+    // path the line ends.
     let mut height = points.last().map_or(player[1], |p| p[1]);
-    for (i, (_, p)) in target.onward.iter().enumerate() {
-        if let Some(leg) = target.onward_legs.get(i) {
-            let own = on_ground && leg.heights;
-            for q in &leg.points {
-                points.push(if own { *q } else { [q[0], height, q[2]] });
-            }
-            if own {
-                height = leg.points.last().map_or(height, |q| q[1]);
-            }
-            if !leg.whole {
-                // Cut off beyond what the line shows: it ends there.
-                break;
-            }
+    let onward = match target.path_ends_short {
+        true => &[][..],
+        false => &target.onward[..],
+    };
+    for ((_, p), leg) in onward.iter().zip(&target.onward_legs) {
+        let own = on_ground && leg.heights;
+        for q in &leg.points {
+            points.push(if own { *q } else { [q[0], height, q[2]] });
+        }
+        if own {
+            height = leg.points.last().map_or(height, |q| q[1]);
+        }
+        if !leg.whole {
+            // Cut off beyond what the line shows, or short of its
+            // waypoint: it ends there.
+            break;
         }
         points.push([p[0], height, p[2]]);
     }
@@ -730,13 +736,15 @@ mod tests {
         // the leg lies at that height too.
         let (s, _) = l.curve.nearest([20.0, 0.0, 35.0]);
         assert!(l.curve.at(s)[1].abs() < 1e-3);
-        // Then straight on to the third waypoint.
-        assert!(l.curve.nearest([40.0, 0.0, 100.0]).1 < 0.5);
+        // No walking path on to the third waypoint: the line ends at the
+        // second, not straight on.
+        assert!(l.curve.nearest([40.0, 0.0, 20.0]).1 < 0.5);
+        assert!(l.curve.nearest([40.0, 0.0, 100.0]).1 > 60.0);
         assert!((l.to_waypoint - 20.0).abs() < 1e-3);
 
         // With a walking path to the waypoint that has its own heights,
-        // the leg keeps its own, and the straight leg after it goes on
-        // at the height the leg ended at.
+        // the leg keeps its own, and its waypoint lies at the height the
+        // leg ended at.
         let mut g = on_map_target([0.0, 0.0, 20.0], vec![[0.0, 0.5, 10.0], [0.0, 0.0, 20.0]]);
         g.path_heights = true;
         g.onward = t.onward.clone();
@@ -745,7 +753,7 @@ mod tests {
         assert!(l.on_ground);
         let (s, _) = l.curve.nearest([20.0, 2.0, 35.0]);
         assert!((l.curve.at(s)[1] - 2.0).abs() < 0.3, "{:?}", l.curve.at(s));
-        let (s, _) = l.curve.nearest([40.0, 3.0, 100.0]);
+        let (s, _) = l.curve.nearest([40.0, 3.0, 20.0]);
         assert!((l.curve.at(s)[1] - 3.0).abs() < 0.1);
 
         // A leg cut short (it is longer than the line shows): the line
@@ -767,6 +775,27 @@ mod tests {
         // north again.
         let mut t = on_map_target([0.0, 0.0, 20.0], Vec::new());
         t.onward = vec![(2, [30.0, 9.0, 20.0]), (3, [30.0, 9.0, 200.0])];
+        let leg = |points: &[[f32; 3]]| crate::guide::OnwardLeg {
+            points: points.to_vec(),
+            heights: false,
+            whole: true,
+        };
+        t.onward_legs = vec![
+            leg(&[[0.0, 0.0, 20.0], [15.0, 0.0, 20.0], [30.0, 0.0, 20.0]]),
+            leg(&[[30.0, 0.0, 20.0], [30.0, 0.0, 110.0], [30.0, 0.0, 200.0]]),
+        ];
+        // A way that ends short of its waypoint goes no farther, whatever
+        // legs are known.
+        let mut short = t.clone();
+        short.path_local = vec![[0.0, 0.0, 8.0]];
+        short.path_ends_short = true;
+        let l = line(&short, [0.0; 3], &on(), &Look::CLEAR).unwrap();
+        assert!((l.curve.len() - 8.0).abs() < 1e-3, "{}", l.curve.len());
+        // Without the legs' walking paths the line ends at the waypoint.
+        let mut alone = t.clone();
+        alone.onward_legs.clear();
+        let l = line(&alone, [0.0; 3], &on(), &Look::CLEAR).unwrap();
+        assert!((l.curve.len() - 20.0).abs() < 1e-3, "{}", l.curve.len());
         let l = line(&t, [0.0; 3], &on(), &Look::CLEAR).unwrap();
         assert!((l.to_waypoint - 20.0).abs() < 1e-3);
         assert!(l.curve.len() > 65.0, "{}", l.curve.len());

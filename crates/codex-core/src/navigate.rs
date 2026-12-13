@@ -131,6 +131,9 @@ pub struct PathPart {
     /// The drops along it that hurt, its ladders and lifts (stage 61).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WayNote>,
+    /// The last point is no walking way ([`PathInfo::ends_short`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_short: bool,
 }
 
 /// A connection on a path: the lift, well, sending gate or coffin between
@@ -187,6 +190,7 @@ fn parts_of(r: Route) -> (Vec<PathPart>, Vec<PathVia>) {
             points: p.points,
             length_m: p.length_m,
             notes: p.notes,
+            ends_short: p.ends_short,
         })
         .collect();
     (parts, via)
@@ -227,6 +231,12 @@ pub struct PathInfo {
     /// waypoint's floor, or the waypoint has no height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_off_m: Option<f32>,
+    /// The walking path ends short of the waypoint
+    /// ([`crate::paths::END_HOP_M`]): the last of `points` is the waypoint,
+    /// straight across ground no walking path covers. The page draws that
+    /// hop as the crow flies and the game not at all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_short: bool,
     /// The waypoint lies inside a small dungeon and no way to it is known
     /// from where the player is (outside that dungeon): the path leads to
     /// the dungeon's entrance instead, and the rest of the way is inside
@@ -494,6 +504,7 @@ pub fn round_corner(
     let t = &old.target;
     let near = flat2([t.x, t.y], here) <= reached.radius_m + CORNER_SLACK_M;
     if !old.found
+        || old.ends_short
         || !old.via.is_empty()
         || t.waypoint != reached.waypoint
         || old.points.is_empty()
@@ -601,6 +612,7 @@ pub fn explain_closed(
         info.found = true;
         info.reason = None;
         info.ends_off_m = None;
+        info.ends_short = false;
         info.entrance = None;
         info.out = None;
         info.blocked = Some(b);
@@ -1240,6 +1252,7 @@ impl Follower {
         // what the guide names on it.
         let mut out = None;
         let mut notes = Vec::new();
+        let mut ends_short = false;
         let (found, reason, points, route) = if !same_map {
             match across() {
                 Some(r) => (true, None, r.parts[0].points.clone(), Some(r)),
@@ -1264,6 +1277,7 @@ impl Follower {
                         None => {
                             out = f.out;
                             notes = f.notes;
+                            ends_short = f.ends_short;
                             (true, None, f.points, None)
                         }
                     },
@@ -1280,6 +1294,7 @@ impl Follower {
                             Some(f) => {
                                 out = f.out;
                                 notes = f.notes;
+                                ends_short = f.ends_short;
                                 (true, None, f.points, None)
                             }
                             None => straight(NoPath::Unreachable.as_str()),
@@ -1304,6 +1319,7 @@ impl Follower {
                 Some((f, e)) => {
                     out = f.out;
                     notes = f.notes;
+                    ends_short = f.ends_short;
                     entrance = Some(e);
                     (true, None, f.points)
                 }
@@ -1319,6 +1335,7 @@ impl Follower {
         let (parts, via) = route.map(parts_of).unwrap_or_default();
         if let Some(first) = parts.first() {
             notes = first.notes.clone();
+            ends_short = first.ends_short;
         }
         // Where it ends against the waypoint's height (a path through
         // connections ends on the waypoint's floor by its search, one to
@@ -1362,6 +1379,7 @@ impl Follower {
             parts,
             via,
             ends_off_m,
+            ends_short,
             entrance,
             out,
             length_m,
@@ -1450,6 +1468,7 @@ impl Follower {
             parts: Vec::new(),
             via: Vec::new(),
             ends_off_m,
+            ends_short: leg.ends_short,
             entrance: None,
             out,
             millis: started.elapsed().as_secs_f32() * 1000.0,
@@ -1488,6 +1507,9 @@ pub struct Leg {
     /// leg's start ([`to_entrance`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrance: Option<String>,
+    /// The last point is no walking way ([`PathInfo::ends_short`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ends_short: bool,
 }
 
 /// The player is this near the next waypoint (metres, flat) before the
@@ -1585,7 +1607,8 @@ impl Onward {
 }
 
 /// Searches the legs after `next`'s waypoint on `graph` (its map's):
-/// see [`Onward`]. Stops at a leg without a path, at one too long to
+/// see [`Onward`]. Stops at a leg without a path or one that ends short
+/// of its waypoint, at one too long to
 /// search, and once [`ONWARD_SHOWN_M`] of way are known.
 pub fn onward_legs(graph: &Graph, next: &crate::store::NextWaypoint, generation: u64) -> Onward {
     let started = Instant::now();
@@ -1604,6 +1627,12 @@ pub fn onward_legs(graph: &Graph, next: &crate::store::NextWaypoint, generation:
             break;
         };
         let mut points = found.points;
+        // A leg that ends short of its waypoint ends there: what is laid
+        // along it goes no farther.
+        if found.ends_short {
+            points.pop();
+            out.cut = true;
+        }
         if known + found.length_m > ONWARD_SHOWN_M {
             // Keep what is of use: up to the limit along the leg (the
             // smoothed path may have few points: the end is put where
@@ -1683,6 +1712,7 @@ pub fn plan(
                     then: via.next(),
                     end_h: p.points.last().map(|q| q[2]),
                     entrance: None,
+                    ends_short: p.ends_short,
                 });
             }
             true
@@ -1700,6 +1730,7 @@ pub fn plan(
             then: None,
             end_h: None,
             entrance: None,
+            ends_short: false,
         };
         let Some(g) = graph(a.map) else {
             out.push(Leg {
@@ -1717,6 +1748,7 @@ pub fn plan(
                 length_m: f.length_m,
                 end_h: f.points.last().map(|p| p[2]),
                 entrance: Some(e.dungeon),
+                ends_short: f.ends_short,
                 ..straight.clone()
             })
         };
@@ -1734,6 +1766,7 @@ pub fn plan(
                 points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
                 length_m: f.length_m,
                 end_h: f.points.last().map(|p| p[2]),
+                ends_short: f.ends_short,
                 ..straight.clone()
             })),
             Err(e) => {
@@ -2418,6 +2451,52 @@ mod tests {
         // A leg across the map is not searched.
         let far = next(vec![w(2, 0.0, ONWARD_FAR_M + 10.0)]);
         assert!(onward_legs(&g, &far, 7).legs.is_empty());
+    }
+
+    #[test]
+    fn a_way_that_ends_short_of_its_waypoint_says_so() {
+        use crate::store::{NextWaypoint, Waypoint};
+        let g = Arc::new(field());
+        // The field ends at x = 312: the waypoint lies 48 m past it.
+        let mut f = Follower::default();
+        let info = f
+            .find(here(200.0, 0.0), target(360.0, 0.0), Some(&g), None, 1)
+            .clone();
+        assert!(info.found && info.ends_short);
+        let n = info.points.len();
+        assert_eq!(
+            [info.points[n - 2][0], info.points[n - 1][0]],
+            [312.0, 360.0]
+        );
+        let legs = plan(
+            &mut |_| Some(g.clone()),
+            None,
+            &[at(200.0, 0.0), at(360.0, 0.0), at(200.0, 0.0)],
+        );
+        assert!(legs[0].ends_short && !legs[1].ends_short);
+        // What is laid past a waypoint ends where the walking path does.
+        let w = |id: u32, x: f32| Waypoint {
+            id,
+            name: String::new(),
+            x,
+            y: 0.0,
+            map: MapName::Overworld,
+            h: None,
+            dungeon: None,
+            grace: None,
+            note: String::new(),
+            death: false,
+        };
+        let next = NextWaypoint {
+            route: "r".into(),
+            index: 0,
+            total: 3,
+            waypoint: w(1, 300.0),
+            onward: vec![w(2, 360.0), w(3, 200.0)],
+        };
+        let o = onward_legs(&g, &next, 1);
+        assert_eq!((o.legs.len(), o.cut), (1, true));
+        assert_eq!(o.legs[0].last().map(|p| p[0]), Some(312.0));
     }
 
     #[test]

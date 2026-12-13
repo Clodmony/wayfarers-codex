@@ -1285,12 +1285,14 @@ impl Hub {
                 },
             },
         });
-        let (path, heights, corner) = next
+        let (path, heights, corner, ends_short) = next
             .as_ref()
             .and_then(|(n, behind, entrance)| {
                 self.walking_path(n, behind.is_none() && entrance.is_none(), position)
             })
-            .map_or((None, Vec::new(), None), |(p, h, c)| (Some(p), h, c));
+            .map_or((None, Vec::new(), None, false), |w| {
+                (Some(w.points), w.heights, w.corner, w.ends_short)
+            });
         // The legs after the waypoint along their walking paths, when the
         // path thread has them (not behind a connection: the guide leads
         // to the connection, and nothing goes on from there). Those found
@@ -1301,6 +1303,14 @@ impl Hub {
             (behind.is_none() && entrance.is_none())
                 .then(|| o.for_next(n))
                 .flatten()
+        });
+        // The search has answered for this waypoint: no way to walk.
+        let no_path = next.as_ref().is_some_and(|(n, ..)| {
+            self.state.lock().is_ok_and(|s| {
+                s.path.path.as_ref().is_some_and(|p| {
+                    !p.found && p.target.route == n.route && p.target.waypoint == n.waypoint.id
+                })
+            })
         });
         let Ok(mut g) = self.guide.lock() else { return };
         let target = next.map(|(n, behind, entrance)| {
@@ -1313,6 +1323,8 @@ impl Hub {
                 path,
                 &heights,
             );
+            t.path_ends_short = ends_short;
+            t.no_path = no_path;
             if let Some(o) = &onward {
                 guide::lay_onward(&mut t, position, Some(&g.mapper), &o.legs, o.cut);
             }
@@ -1352,6 +1364,9 @@ impl Hub {
                     t.route.clone(),
                     t.waypoint,
                     t.on_player_map,
+                    t.path.is_some(),
+                    t.path_ends_short,
+                    t.no_path,
                     t.entrance.clone(),
                     t.closed.clone(),
                     t.fast_travel.as_ref().map(|f| (f.grace, f.name.clone())),
@@ -1427,29 +1442,30 @@ impl Hub {
             })
     }
 
-    /// The walking path the path thread found to this waypoint, on its
-    /// map, for the in-game guide to follow; `None` while there is none (a
-    /// straight line). With each point's height (0 when unknown).
     /// The walking path to `next`'s waypoint as the path thread has it:
     /// its points, their heights and where it turns at a waypoint just
     /// reached ([`crate::navigate::Corner`]). Right after a waypoint was
     /// reached early, until the path thread has the way on (a fraction
     /// of a second), the same way made here from the path to it and the
     /// leg after it (`round`: the waypoint is not behind a connection):
-    /// the line round the corner does not flick to a straight line.
+    /// the line round the corner does not flick away. `None` while there
+    /// is no walking path: the guide then draws no way. Only walked ground
+    /// is given: of a path that ends short of the waypoint not the
+    /// straight hop to it, and the flag says so.
     fn walking_path(
         &self,
         next: &NextWaypoint,
         round: bool,
         position: &Position,
-    ) -> Option<(Vec<MapPoint>, Vec<f32>, Option<crate::navigate::Corner>)> {
+    ) -> Option<WalkingPath> {
         let reached = round
             .then(|| self.with_store(|s| s.just_reached()).flatten())
             .flatten();
         let s = self.state.lock().ok()?;
         let p = s.path.path.as_ref()?;
         let w = &next.waypoint;
-        let shown = |map: MapName, points: &[crate::paths::Point], corner| {
+        let shown = |map: MapName, points: &[crate::paths::Point], corner, ends_short| {
+            let points = &points[..points.len() - usize::from(ends_short).min(points.len())];
             let pts = points
                 .iter()
                 .map(|q| MapPoint {
@@ -1459,17 +1475,29 @@ impl Hub {
                     live: true,
                 })
                 .collect();
-            (pts, points.iter().map(|q| q[2]).collect(), corner)
+            WalkingPath {
+                points: pts,
+                heights: points.iter().map(|q| q[2]).collect(),
+                corner,
+                ends_short,
+            }
         };
         if p.found && p.target.route == next.route && p.target.waypoint == w.id && p.map == w.map {
-            return Some(shown(p.map, &p.points, p.corner));
+            return Some(shown(p.map, &p.points, p.corner, p.ends_short));
         }
         let here = position.walking().filter(|m| m.name == w.map && m.live)?;
-        let leg = s.path.onward.as_ref()?.leg_to(next)?;
+        let onward = s.path.onward.as_ref()?;
+        let leg = onward.leg_to(next)?;
+        // Its first leg cut short (too long, or no way to its end).
+        let short = onward.cut && onward.legs.len() == 1;
         let (points, corner, _) =
             crate::navigate::round_corner(p, [here.x, here.y], reached?, leg, None)?;
         (p.target.route == next.route && p.map == w.map)
-            .then(|| shown(p.map, &points, Some(corner)))
+            .then(|| shown(p.map, &points, Some(corner), false))
+            .map(|w| WalkingPath {
+                ends_short: short,
+                ..w
+            })
     }
 
     fn guide_view(&self) -> Option<GuideView> {
@@ -2450,6 +2478,17 @@ fn observe_grace(
 
 /// How often the path thread looks at the position.
 const PATH_TICK: Duration = Duration::from_millis(200);
+
+/// A walking path as the in-game guide follows it.
+struct WalkingPath {
+    points: Vec<MapPoint>,
+    /// Each point's height (0 when unknown).
+    heights: Vec<f32>,
+    /// Where it turns at a waypoint just reached.
+    corner: Option<crate::navigate::Corner>,
+    /// It ends short of the waypoint.
+    ends_short: bool,
+}
 
 /// Starts the thread that keeps the walking path to the active route's
 /// next waypoint up to date (`navigate`), beside the game: it reads the
@@ -7055,6 +7094,7 @@ mod tests {
             parts: Vec::new(),
             via: Vec::new(),
             ends_off_m: None,
+            ends_short: false,
             entrance: None,
             out: None,
             length_m: 100.0,
@@ -7219,6 +7259,7 @@ mod tests {
             parts: Vec::new(),
             via: Vec::new(),
             ends_off_m: None,
+            ends_short: false,
             entrance: None,
             out: None,
             length_m: 160.0,
@@ -7262,12 +7303,14 @@ mod tests {
                 points: down.points.clone(),
                 length_m: 52.0,
                 notes: Vec::new(),
+                ends_short: false,
             },
             crate::navigate::PathPart {
                 map: MapName::Underground,
                 points: vec![[3700.0, 7260.0, -400.0], [3771.0, 7217.0, -400.0]],
                 length_m: 83.0,
                 notes: Vec::new(),
+                ends_short: false,
             },
         ];
         down.via = vec![crate::navigate::PathVia {

@@ -430,9 +430,17 @@ pub struct GuideTarget {
     /// The small dungeon the waypoint lies in, when it was put on
     /// something in one.
     pub dungeon: Option<String>,
-    /// A walking path to it, on its map (stage 10); `None` for a straight
-    /// line.
+    /// A walking path to it, on its map (stage 10); `None` without one:
+    /// then no way is drawn, only the pillar at the waypoint.
     pub path: Option<Vec<MapPoint>>,
+    /// The walking path ends short of the waypoint: the way drawn ends
+    /// where it does, and nothing leads on from there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_ends_short: bool,
+    /// The path search has answered and knows no walking path to it
+    /// (not set while it has not answered yet).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_path: bool,
     /// The path's points in the player's frame (empty without a path).
     /// Their height is the path's when `path_heights`, else the player's.
     pub path_local: Vec<[f32; 3]>,
@@ -450,8 +458,8 @@ pub struct GuideTarget {
     /// The walking paths of the legs after this waypoint (stage 23a):
     /// the first from this waypoint to `onward[0]`, the next from there
     /// to `onward[1]`... as far as they were found and are of use (see
-    /// [`crate::navigate::onward_legs`]); a leg without one is laid
-    /// straight. Empty until the player is near the waypoint.
+    /// [`crate::navigate::onward_legs`]); what is laid along the way ends
+    /// where they do. Empty until the player is near the waypoint.
     #[serde(skip)]
     pub onward_legs: Vec<OnwardLeg>,
     /// The path goes round a waypoint just reached (stage 31): the index
@@ -657,6 +665,8 @@ pub fn target(
         inside: inside.then(|| position.block.chars().take(6).collect()),
         dungeon: w.dungeon.clone(),
         path,
+        path_ends_short: false,
+        no_path: false,
         path_local,
         path_heights,
         onward,
@@ -686,7 +696,7 @@ pub const CHEVRON_AHEAD: [f32; 2] = [2.6, 3.8];
 pub const CHEVRON_LENGTH: f32 = 0.9;
 pub const CHEVRON_HALF_WIDTH: f32 = 0.6;
 /// Trail: segments of this length, this far apart, from `TRAIL_START` to
-/// `TRAIL_END` metres ahead (along the path, or straight).
+/// `TRAIL_END` metres ahead along the walking path.
 pub const TRAIL_SEGMENT: f32 = 2.0;
 /// Half the width of a trail dash (drawn as a flat strip).
 pub const TRAIL_HALF_WIDTH: f32 = 0.12;
@@ -756,17 +766,41 @@ impl Walk {
     }
 }
 
-/// The way from the player to the waypoint at `goal`: along the path from
-/// the point nearest the player, or straight.
-fn walk_to(target: &GuideTarget, here: [f32; 2], goal: [f32; 2]) -> Walk {
-    let mut points = vec![here];
+/// The walking way from the player toward the waypoint at `goal`: along
+/// the path from the point nearest the player; `None` without one
+/// ([`GuideTarget::path_ahead`]). Never straight across ground no walking
+/// path covers.
+fn walk_to(target: &GuideTarget, here: [f32; 2], goal: [f32; 2]) -> Option<Walk> {
     let path: Vec<[f32; 2]> = target.path_local.iter().map(|p| [p[0], p[2]]).collect();
-    points.extend_from_slice(&path[target.path_start(&path, here)..]);
-    points.push(goal);
-    Walk { points }
+    let from = target.path_ahead(&path, here, goal)?;
+    let mut points = vec![here];
+    points.extend_from_slice(&path[from..]);
+    if !target.path_ends_short && points.last() != Some(&goal) {
+        points.push(goal);
+    }
+    Some(Walk { points })
 }
 
 impl GuideTarget {
+    /// The first point of the path (`path`: `path_local` as x, z) on the
+    /// way from `here` to the waypoint at `goal` ([`GuideTarget::path_start`]);
+    /// `None` when there is no walking way to draw: without a path, or at
+    /// or beyond the end of one that stops short of the waypoint.
+    pub(crate) fn path_ahead(
+        &self,
+        path: &[[f32; 2]],
+        here: [f32; 2],
+        goal: [f32; 2],
+    ) -> Option<usize> {
+        let end = *path.last()?;
+        let from = self.path_start(path, here);
+        let past = self.path_ends_short
+            && from + 1 >= path.len()
+            && (here[0] - end[0]) * (goal[0] - end[0]) + (here[1] - end[1]) * (goal[1] - end[1])
+                >= 0.0;
+        (!past).then_some(from)
+    }
+
     /// The first point of the path (`path`: `path_local` as x, z) that
     /// still lies ahead of a player at `here` ([`path_from`]); round a
     /// waypoint just reached, one up to its point until the player has
@@ -881,10 +915,14 @@ pub fn shapes(target: &GuideTarget, player: [f32; 3], settings: &GuideSettings) 
         });
     }
 
-    let walk = walk_to(target, here, goal);
+    // Without a walking way the pillar alone marks the place: no arrows,
+    // no trail.
+    let Some(walk) = walk_to(target, here, goal) else {
+        return out;
+    };
     let length = walk.len();
 
-    if settings.arrow && to_goal > NEAR_WAYPOINT {
+    if settings.arrow && to_goal > NEAR_WAYPOINT && length > NEAR_WAYPOINT {
         for ahead in CHEVRON_AHEAD {
             let Some((p, d)) = walk.at(ahead.min(length - NEAR_WAYPOINT).max(0.0)) else {
                 continue;
@@ -922,6 +960,25 @@ pub fn shapes(target: &GuideTarget, player: [f32; 3], settings: &GuideSettings) 
             }
             s += TRAIL_STEP;
         }
+    }
+    out
+}
+
+/// What the drawn guide shows in this frame under the settings' style:
+/// all of [`shapes`] where the drawn guide is part of it (or stands in,
+/// without the grace light: `grace_available` false). With the grace light
+/// alone, only where that light cannot lead to the waypoint (no walking
+/// path, or one that ends short of it): then the pillar marks the place.
+pub fn drawn(
+    target: &GuideTarget,
+    player: [f32; 3],
+    settings: &GuideSettings,
+    grace_available: bool,
+) -> Vec<Shape> {
+    let mut out = shapes(target, player, settings);
+    if !settings.style.shows(grace_available).0 {
+        let lost = target.no_path || target.path_ends_short;
+        out.retain(|s| lost && matches!(s, Shape::Capsule { .. }));
     }
     out
 }
@@ -1630,7 +1687,12 @@ pub(crate) mod tests {
         assert!(t.on_player_map && t.local.is_none());
     }
 
-    pub(crate) fn on_map_target(local: [f32; 3], path_local: Vec<[f32; 3]>) -> GuideTarget {
+    /// A target on the player's map; an empty `path_local` stands for a
+    /// walking path straight to it (for none at all, clear it).
+    pub(crate) fn on_map_target(local: [f32; 3], mut path_local: Vec<[f32; 3]>) -> GuideTarget {
+        if path_local.is_empty() {
+            path_local.push(local);
+        }
         GuideTarget {
             route: "r".into(),
             waypoint: 1,
@@ -1648,6 +1710,8 @@ pub(crate) mod tests {
             inside: None,
             dungeon: None,
             path: None,
+            path_ends_short: false,
+            no_path: false,
             path_local,
             path_heights: false,
             onward: Vec::new(),
@@ -1723,6 +1787,90 @@ pub(crate) mod tests {
             "{alphas:?}"
         );
         assert_eq!(alphas[4], 1.0);
+    }
+
+    #[test]
+    fn without_a_walking_path_only_the_pillar_marks_the_waypoint() {
+        let all = GuideSettings::default();
+        let player = [10.0, 50.0, 20.0];
+        let mut t = on_map_target([210.0, 50.0, 20.0], vec![]);
+        t.path_local.clear();
+        let drawn = shapes(&t, player, &all);
+        assert_eq!(count(&drawn), (1, 0, 0));
+        let Shape::Capsule { bottom, .. } = drawn[0] else {
+            panic!("{drawn:?}");
+        };
+        assert_eq!((bottom[0], bottom[2]), (210.0, 20.0));
+        // No grace light, in any shape.
+        assert!(crate::grace::way_points(&t, player).is_none());
+        let look = crate::grace::Look::CLEAR;
+        assert!(crate::grace::lights(&t, player, &all, &look).is_empty());
+        assert!(crate::line::line(&t, player, &all, &crate::line::Look::CLEAR).is_none());
+        // With the pillar off: nothing at all.
+        let off = GuideSettings {
+            pillar: false,
+            ..all
+        };
+        assert!(shapes(&t, player, &off).is_empty());
+    }
+
+    #[test]
+    fn with_the_grace_light_alone_the_pillar_stands_where_no_path_leads() {
+        let grace = GuideSettings::default();
+        assert_eq!(grace.style, GuideStyle::Grace);
+        let player = [10.0, 50.0, 20.0];
+        // A walking path: the light leads, nothing is drawn.
+        let mut t = on_map_target([210.0, 50.0, 20.0], vec![]);
+        assert!(drawn(&t, player, &grace, true).is_empty());
+        // Not answered yet: nothing either (no flash of the pillar).
+        t.path_local.clear();
+        assert!(drawn(&t, player, &grace, true).is_empty());
+        // No walking path: the pillar, at the waypoint, and only it.
+        t.no_path = true;
+        assert_eq!(count(&drawn(&t, player, &grace, true)), (1, 0, 0));
+        // One that ends short: the same, past its end.
+        let mut s = on_map_target([100.0, 50.0, 20.0], vec![[30.0, 50.0, 20.0]]);
+        s.path_ends_short = true;
+        assert_eq!(count(&drawn(&s, player, &grace, true)), (1, 0, 0));
+        // The pillar switched off: nothing.
+        let off = GuideSettings {
+            pillar: false,
+            ..grace.clone()
+        };
+        assert!(drawn(&t, player, &off, true).is_empty());
+        // The drawn guide, or no grace light in the game: all of it.
+        let w = on_map_target([210.0, 50.0, 20.0], vec![]);
+        assert_eq!(drawn(&w, player, &grace, false), shapes(&w, player, &grace));
+    }
+
+    #[test]
+    fn a_path_that_ends_short_leads_no_farther_than_it_goes() {
+        let all = GuideSettings::default();
+        let player = [0.0, 0.0, 0.0];
+        // The walking path ends 30 m east, the waypoint is 100 m east.
+        let mut t = on_map_target([100.0, 0.0, 0.0], vec![[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]]);
+        t.path_ends_short = true;
+        let drawn = shapes(&t, player, &all);
+        let (pillars, chevrons, lines) = count(&drawn);
+        assert_eq!((pillars, chevrons), (1, 2));
+        assert!(lines > 0);
+        for s in &drawn {
+            match *s {
+                Shape::Line { to, .. } => assert!(to[0] <= 30.0, "{to:?}"),
+                Shape::Triangle { a, .. } => assert!(a[0] <= 30.0, "{a:?}"),
+                Shape::Capsule { bottom, .. } => assert_eq!(bottom[0], 100.0),
+            }
+        }
+        let (way, _) = crate::grace::way_points(&t, player).unwrap();
+        assert_eq!(way.last(), Some(&[30.0, 0.0, 0.0]));
+        let l = crate::line::line(&t, player, &all, &crate::line::Look::CLEAR).unwrap();
+        assert!((l.curve.len() - 30.0).abs() < 1e-3, "{}", l.curve.len());
+        // At the path's end and beyond it: no arrows back, nothing on.
+        for x in [30.0, 45.0] {
+            let here = [x, 0.0, 0.0];
+            assert_eq!(count(&shapes(&t, here, &all)), (1, 0, 0), "{x}");
+            assert!(crate::grace::way_points(&t, here).is_none(), "{x}");
+        }
     }
 
     #[test]

@@ -286,7 +286,7 @@ struct WalkStop {
     stop: u32,
     walked_m: f32,
     to_go_m: Option<f32>,
-    /// A walking path is followed (else the straight line).
+    /// A walking path is followed (else there is no way: the pillar only).
     path: bool,
     standing: usize,
     fading: usize,
@@ -1318,8 +1318,8 @@ impl GuideTest {
         }
         w.frames += 1;
         if !w.started {
-            // The guide's target for this route, and its walking path (the
-            // straight line if none comes).
+            // The guide's target for this route, and its walking path (there
+            // may be none).
             let ready = target
                 .as_deref()
                 .is_some_and(|t| t.path.is_some() || w.frames > WALK_WAIT_FRAMES / 2);
@@ -1333,14 +1333,21 @@ impl GuideTest {
             w.started = true;
             w.frames = 0;
             let t = target.as_deref()?;
+            // Without a walking path there is no way to walk: the camera
+            // faces the waypoint, for the screenshot of what stands there.
             let face = codex_core::grace::along(t, position.local, 0.5)
-                .map(|(_, yaw, _)| yaw + w.spec.turn);
+                .map(|(_, yaw, _)| yaw)
+                .or_else(|| {
+                    let to = t.local?;
+                    Some((to[0] - position.local[0]).atan2(to[2] - position.local[2]))
+                })
+                .map(|yaw| yaw + w.spec.turn);
             log(&format!(
                 "guide test: {name}: walking {} ({:?} m to go)",
                 if t.path.is_some() {
                     "the path"
                 } else {
-                    "the straight line"
+                    "no walking path: nothing to walk"
                 },
                 t.distance_m
             ));
