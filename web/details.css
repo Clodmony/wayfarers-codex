@@ -1,0 +1,114 @@
+/* Wayfarer’s Codex page: the details in the popups of items, bosses and
+   places (stage 19): the picture large at the top, the facts as small
+   boxes in a grid, long texts folded. Built by details.js, items.js and
+   places.js; the colours are the page's (style.css). */
+
+.detail-body { min-width: 0; }
+/* Taller than the map: the popup scrolls inside itself (fitPopup). */
+.leaflet-popup-content.leaflet-popup-scrolled { overflow-x: hidden; scrollbar-width: thin; border: none; padding-right: 8px; }
+/* Phones: a details popup is a sheet at the bottom of the screen
+   (fitPopup puts it in this pane, outside the map), from under the map's
+   corner controls, which stay usable, to the bottom; a clear close at its
+   top right. */
+.sheet-host { position: fixed; inset: 0; z-index: 1300; pointer-events: none; background: none; overflow: visible; outline: none; }
+.sheet-host .leaflet-popup { position: fixed; left: 0 !important; right: 0; bottom: 0 !important; top: auto;
+  transform: none !important; margin: 0; pointer-events: auto; text-align: left; }
+.sheet-host .leaflet-popup-tip-container { display: none; }
+.sheet-host .leaflet-popup-content-wrapper { border-radius: 14px 14px 0 0; border-bottom: none; padding: 44px 0 0;
+  max-height: calc(100dvh - var(--sheet-top, 50dvh)); box-shadow: 0 -8px 28px #0007; }
+.sheet-host .leaflet-popup-content-wrapper::before { content: ""; position: absolute; top: 10px; left: 50%; width: 40px; height: 4px;
+  margin-left: -20px; border-radius: 2px; background: #657079; }
+.sheet-host .leaflet-popup-content { width: auto !important; max-width: none; min-width: 0; margin: 0 16px calc(16px + env(safe-area-inset-bottom)); }
+.sheet-host a.leaflet-popup-close-button { top: 4px; right: 6px; width: 40px; height: 40px; line-height: 36px; font-size: 28px;
+  border: 1px solid var(--line); border-radius: 50%; background: var(--surface); color: var(--text); text-align: center; }
+.sheet-host a.leaflet-popup-close-button:hover, .sheet-host a.leaflet-popup-close-button:focus { color: var(--accent); }
+.detail-head { text-align: center; margin-bottom: 6px; }
+.detail-pic {
+  display: flex; justify-content: center; align-items: center; min-height: 100px; padding: 2px;
+  margin: 0 0 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: radial-gradient(circle at 50% 45%, #2b3a41 0%, var(--bg) 78%);
+}
+.detail-pic .popup-icon { background-color: transparent; outline: none; }
+.place-big-symbol { max-width: 110px; max-height: 96px; object-fit: contain; filter: drop-shadow(0 2px 4px #000a); }
+.detail-head .item-title { margin: 0 16px 2px; }
+.detail-head .item-title a { color: var(--accent); text-decoration-color: #e5bb8d66; text-underline-offset: 3px; }
+.detail-head .detail-sub { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
+.detail-head .item-cat, .detail-head .item-type { display: inline; }
+.detail-head .item-type::before { content: " · "; }
+.detail-back { display: block; flex: none; color: var(--teal); margin: -6px 0 8px; min-height: 24px; }
+.detail-body .item-source { text-align: center; margin: 2px 0 8px; font-size: 12px; }
+.detail-body .item-source button.link, .place-in button.link, button.dungeon-place { color: var(--teal); flex: none; display: inline; }
+.detail-body .item-one .item-info { text-align: center; margin: 0 0 8px; }
+.boss-pic-note { text-align: center; margin: -4px 0 6px !important; }
+
+/* The facts: boxes two abreast; `wide` ones take the row. */
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+.facts-line { grid-column: 1 / -1; margin: 0 !important; text-align: center; color: var(--text); font-size: 12px; }
+.stat-box {
+  min-width: 0; margin: 0; padding: 6px 8px; list-style: none;
+  background: #10171b90; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; line-height: 1.45;
+}
+.stat-box.wide, .facts .wide, .stat-stack.wide { grid-column: 1 / -1; }
+.stat-title { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-pairs { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; margin: 0; }
+.stat-box.cols .stat-pairs { grid-template-columns: 1fr auto 1fr auto; gap: 0 10px; }
+.stat-pairs dt { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stat-pairs dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
+.stat-pairs dd.weak { color: var(--bad); }
+.stat-pairs dd.strong { color: var(--teal); }
+.stat-value { color: var(--accent); font-weight: 600; font-size: 15px; font-variant-numeric: tabular-nums; line-height: 1.3; }
+.stat-box.text .stat-value { font-size: 12px; }
+.stat-stack { display: grid; gap: 6px; align-content: start; }
+.stat-box p { margin: 0 !important; }
+.skill-name { color: var(--accent); font-weight: 600; font-size: 13px; }
+.facts-note { color: var(--muted); font-style: italic; }
+.boss-hp .stat-value { font-size: 18px; }
+.boss-summary { display: flex; flex-direction: column; justify-content: center; gap: 2px; }
+.boss-summary li::before { content: "● "; font-size: 8px; vertical-align: 2px; color: var(--muted); }
+.boss-summary li.weak::before { color: var(--bad); }
+.boss-summary li.strong::before, .boss-summary li.immune::before { color: var(--teal); }
+.boss-more { padding: 0; }
+.boss-more .facts { margin-top: 6px; }
+/* A fight of several health bars: one block per phase or member. */
+.fight-heading { margin-top: 8px; }
+.fight-member { margin: 6px 0 0; padding: 6px 0 0; border-top: 1px solid var(--line, #ffffff1f); }
+.fight-member:first-of-type { border-top: 0; padding-top: 0; }
+.fight-member .facts { margin: 4px 0 0; }
+.fight-who { margin: 0 !important; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.fight-name { color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+.fight-when { margin-left: auto; white-space: nowrap; }
+.fight-same, .fight-note { margin: 4px 0 0 !important; }
+
+/* Long texts: a few lines, then "more". */
+.fold-text { white-space: pre-line; margin: 6px 0 0 !important; line-height: 1.5; }
+.fold-text.folded { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
+.item-popup-body .item-caption.fold-text { max-height: none; overflow: visible; }
+.item-popup-body .item-caption.fold-text.folded { overflow: hidden; }
+button.fold-more { display: inline-block; flex: none; color: var(--teal); min-height: 22px; }
+
+/* Lists in a popup: a dungeon's items, a boss's rewards, a place's bosses
+   and graces. Each row is a button that opens its details. */
+.place-heading { font-size: 10px; margin: 10px 0 2px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 650; }
+.place-rows { margin: 0; }
+.place-rows.all { max-height: 200px; overflow: auto; scrollbar-width: thin; }
+.item-names.with-icons li > button.entry-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 2px 4px; border-radius: 4px;
+  color: inherit; line-height: 1.35; font-size: 13px;
+}
+.item-names.with-icons li { margin: 1px 0; }
+.item-names:not(.dungeon-list):not(.place-rows).with-icons li { margin: 8px 0; }
+button.entry-row:hover { background: #e5bb8d1c; text-decoration: none; }
+.entry-row-name { min-width: 0; overflow-wrap: anywhere; }
+.entry-row::after { content: "›"; margin-left: auto; color: var(--muted); padding-left: 6px; }
+.dungeon-count { text-align: center; }
+.boss-wiki { text-align: center; margin: 8px 0 0 !important; }
+
+/* Phones: the popup is as wide as the screen allows; the grid stays two
+   abreast, the picture a little smaller. */
+@media (max-width: 480px) {
+  .detail-pic { min-height: 66px; margin-bottom: 6px; }
+  .detail-pic .popup-icon { transform: scale(0.66); margin: -16px; }
+  .place-big-symbol { max-height: 60px; }
+  .stat-box { padding: 5px 6px; }
+  .stat-box.cols .stat-pairs { gap: 0 6px; }
+}

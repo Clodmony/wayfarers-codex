@@ -1,0 +1,4 @@
+profileVersion = "v1"
+
+[["packages"]]
+path = 'mod'

@@ -1,0 +1,25 @@
+[package]
+name = "codex-dll"
+description = "Wayfarer's Codex: the DLL loaded into Elden Ring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "wayfarers_codex"
+
+[dependencies]
+codex-core = { path = "../codex-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+codex-items = { path = "../codex-items" }
+codex-map = { path = "../codex-map" }
+eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "8f76807d4bb5df9e71cedf35592a12cb11c7888c" }
+fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "8f76807d4bb5df9e71cedf35592a12cb11c7888c" }
+pelite = "0.10"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

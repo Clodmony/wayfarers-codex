@@ -1,0 +1,2353 @@
+//! Builds the walking-path graphs (`codex_core::paths`) from the game's
+//! navmeshes ([`crate::navmesh`]), on first start, after the maps.
+//!
+//! Per map (the overworld, the underground, the Realm of Shadow):
+//!
+//! - **Blocks.** The grid blocks (`m60_XX_ZZ_00`, `m61_…`) lie at
+//!   `XX·256, ZZ·256`; the legacy dungeons and the underground (`m10` to
+//!   `m28`, `m34`, `m39`) are placed with the game's
+//!   `WorldMapLegacyConvParam` rows, the same conversion the live position
+//!   uses (`codex_core::coords::WorldMapper`), so a path and the player's
+//!   dot agree. Caves, catacombs and other small dungeons have no map and
+//!   no graph. The `_10` grid variants (blocks the game swaps in after
+//!   events) are left out: the tracker places no position in them either.
+//! - **Nodes.** Each face goes into a cell of [`CELL_M`] metres by its
+//!   centre; faces of one cell joined by their edges become one node, at
+//!   the face nearest the group's middle (so on the ground).
+//! - **Edges.** Where faces of two nodes touch; along user edges (in their
+//!   allowed direction only); and across seams: two border edges of
+//!   different meshes that lie on each other (block borders, the pieces of
+//!   a legacy dungeon, a legacy dungeon and the land around it).
+//! - **Passages.** Where the map layouts (MSB, read by `codex_items`)
+//!   place a fog gate, a seal, a door, a ladder or a lift the game's events
+//!   act on (an asset with an entity id), the graph's pieces around it are
+//!   joined ([`Passage`], [`MapGraphBuilder::add_passages`]): the navmesh
+//!   leaves those places open or cut, as the gate may be closed.
+//!
+//! - **Connections.** The ways between the maps that no navmesh holds
+//!   (the wells' lifts down to the underground, sending gates, coffins)
+//!   are not edges of a graph: they are read with the passages
+//!   ([`Layouts`]) and written beside the graphs (`links.json`); the path
+//!   search joins the graphs at them (`codex_core::paths::World`).
+//!
+//! The graphs go into `paths/<map>.bin` in the data folder with a
+//! manifest (`paths/paths.json`) naming the game files and conversion
+//! rows they were built from, so they are rebuilt only after a game
+//! update.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+use codex_core::coords::{
+    BlockId, DUNGEON_AREAS, Layer, LegacyConv, MAP_ORIGIN_TILE, MapName, TILE_SIZE, WorldMapper,
+};
+use codex_core::navigate::LINKS_FILE;
+use codex_core::paths::{Graph, GraphBuilder, Link, SPRINGS_FILE, Spring};
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{Archive, Entry, find_pem_keys, path_hash};
+use crate::game::decompress_dcx;
+use crate::navmesh::{NavMesh, USER_EDGE_BLOCKED, read_binder};
+use crate::{Decompress, Result};
+
+/// Bumped when the graph changes meaning, to force a rebuild.
+pub const PATHS_FORMAT: u32 = 1;
+/// What is built from the navmeshes (blocks placed, cells, seams): a new
+/// one rebuilds the graphs even when the file format is the same.
+/// (Stage 23a took 10: stages 23b and 23c, built beside it, both took 7,
+/// and a test slot's graphs built by one would be read by the other.
+/// Stage 23b: 11. Stage 23c, merged last: 12. Stage 39, the
+/// spiritsprings from the layouts: 13. Stage 42's review: the imp
+/// statues' seals and the tunnels' lifts: 14. Stage 47: the ladders the
+/// scripts register, the dungeons' hand-made ways: 15. Stage 50: ladders
+/// and the dungeons' steps between ground a one-way drop joins, and more
+/// hand-made ways: 16. Stage 50b: the shared lift and ladder events on
+/// every map, the gaps of every block a conversion row places: 17.
+/// Stage 50c: a tile's quarter meshes, Castle Sol's: 18. Stage 50d: long
+/// drops onto ground nothing else leads to: 19. Stage 50e: the gap rules
+/// in the open world's castles: 20.)
+pub const PATHS_PLAN: u32 = 20;
+/// Edge of a node's cell in metres.
+pub const CELL_M: f32 = 8.0;
+/// The graphs' folder in the data folder.
+pub const PATHS_DIR: &str = "paths";
+const MANIFEST: &str = "paths.json";
+
+/// How close two border edges must lie to be one seam (metres).
+const SEAM_TOLERANCE: f32 = 0.3;
+const SEAM_HEIGHT: f32 = 1.0;
+const SEAM_CELL: f32 = 4.0;
+/// Cuts: one mesh's border edges within this of each other's line and
+/// height (metres).
+const CUT_TOLERANCE: f32 = 0.05;
+const CUT_HEIGHT: f32 = 0.5;
+/// A grid block's border edges lie on its edge, ±128 m from its centre.
+const BORDER: f32 = TILE_SIZE / 2.0;
+const BORDER_TOLERANCE: f32 = 0.25;
+
+/// The archive files of a block's navmeshes.
+pub fn navmesh_path(area: u8, x: u8, z: u8, index: u8) -> String {
+    let name = format!("m{area:02}_{x:02}_{z:02}_{index:02}");
+    format!("/map/m{area:02}/{name}/{name}.nvmhktbnd.dcx")
+}
+
+/// A pixel of the map image and the height, for a global position.
+pub fn to_point(g: [f32; 3]) -> [f32; 3] {
+    let (ox, oz) = (MAP_ORIGIN_TILE.0 as f32, MAP_ORIGIN_TILE.1 as f32);
+    [
+        g[0] - (ox * TILE_SIZE - TILE_SIZE / 2.0),
+        (oz * TILE_SIZE + TILE_SIZE / 2.0) - g[2],
+        g[1],
+    ]
+}
+
+/// A border edge of a mesh, in global metres.
+#[derive(Clone, Copy, Debug)]
+struct Seg {
+    a: [f32; 3],
+    b: [f32; 3],
+    node: u32,
+    owner: u32,
+}
+
+/// Whether two border edges lie on each other: parallel, within
+/// [`SEAM_TOLERANCE`] of each other's line, overlapping, at the same
+/// height.
+fn seam(p: &Seg, q: &Seg) -> bool {
+    lie_on_each_other(p, q, SEAM_TOLERANCE, SEAM_HEIGHT)
+}
+
+/// Whether two border edges of one mesh lie on each other: a cut the game
+/// left in the mesh (a door, a gate, a barricade). Stricter than a seam:
+/// the two sides of a thin wall are not one.
+fn cut(p: &Seg, q: &Seg) -> bool {
+    lie_on_each_other(p, q, CUT_TOLERANCE, CUT_HEIGHT)
+}
+
+fn lie_on_each_other(p: &Seg, q: &Seg, tolerance: f32, height: f32) -> bool {
+    let (dx, dz) = (p.b[0] - p.a[0], p.b[2] - p.a[2]);
+    let len = (dx * dx + dz * dz).sqrt();
+    let (qx, qz) = (q.b[0] - q.a[0], q.b[2] - q.a[2]);
+    let qlen = (qx * qx + qz * qz).sqrt();
+    if len < 0.05 || qlen < 0.05 {
+        return false;
+    }
+    let (ux, uz) = (dx / len, dz / len);
+    let along = |v: &[f32; 3]| (v[0] - p.a[0]) * ux + (v[2] - p.a[2]) * uz;
+    let across = |v: &[f32; 3]| ((v[0] - p.a[0]) * uz - (v[2] - p.a[2]) * ux).abs();
+    if across(&q.a) > tolerance || across(&q.b) > tolerance {
+        return false;
+    }
+    let (t0, t1) = (along(&q.a), along(&q.b));
+    let lo = t0.min(t1).max(0.0);
+    let hi = t0.max(t1).min(len);
+    if hi - lo < (0.5 * len.min(qlen)).min(0.3) {
+        return false;
+    }
+    let tm = (lo + hi) / 2.0;
+    let yp = p.a[1] + (p.b[1] - p.a[1]) * tm / len;
+    let s = ((tm - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    let yq = q.a[1] + (q.b[1] - q.a[1]) * s;
+    (yp - yq).abs() < height
+}
+
+/// Border edges by cell, to find seams.
+#[derive(Default)]
+struct SeamIndex {
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    segs: Vec<Seg>,
+}
+
+impl SeamIndex {
+    fn cells_of(s: &Seg) -> impl Iterator<Item = (i32, i32)> {
+        let r = SEAM_TOLERANCE;
+        let c = |v: f32| (v / SEAM_CELL).floor() as i32;
+        let (x0, x1) = (c(s.a[0].min(s.b[0]) - r), c(s.a[0].max(s.b[0]) + r));
+        let (z0, z1) = (c(s.a[2].min(s.b[2]) - r), c(s.a[2].max(s.b[2]) + r));
+        (x0..=x1).flat_map(move |x| (z0..=z1).map(move |z| (x, z)))
+    }
+
+    fn insert(&mut self, s: Seg) {
+        let i = self.segs.len() as u32;
+        for c in Self::cells_of(&s) {
+            self.cells.entry(c).or_default().push(i);
+        }
+        self.segs.push(s);
+    }
+
+    /// The nodes of other owners' edges lying on `s`.
+    fn matches(&self, s: &Seg, out: &mut Vec<u32>) {
+        self.matches_by(s, seam, out)
+    }
+
+    fn matches_by(&self, s: &Seg, test: fn(&Seg, &Seg) -> bool, out: &mut Vec<u32>) {
+        for c in Self::cells_of(s) {
+            let Some(list) = self.cells.get(&c) else {
+                continue;
+            };
+            for &i in list {
+                let t = &self.segs[i as usize];
+                if t.owner != s.owner && test(s, t) && !out.contains(&t.node) {
+                    out.push(t.node);
+                }
+            }
+        }
+    }
+}
+
+/// How far apart two faces' heights may be to be the same ground where
+/// they cover each other (metres), and the index's cell.
+const OVERLAP_HEIGHT: f32 = 0.75;
+const OVERLAP_CELL: f32 = 2.0;
+/// Coarse tiles telling where the overlap index has anything.
+const OVERLAP_TILE: f32 = 64.0;
+
+/// A legacy face's centre, for finding faces of other meshes lying on it.
+#[derive(Clone, Copy)]
+struct FacePoint {
+    at: [f32; 3],
+    node: u32,
+    /// Block and mesh: points of the same mesh are never matched.
+    owner: u32,
+}
+
+/// The legacy blocks' face centres by cell: where a face of another mesh
+/// covers one at the same height, both are the same ground. Legacy
+/// dungeons lie over the land (Raya Lucaria's base, the land's own copy of
+/// it) instead of meeting it at a border, so seams alone miss them.
+#[derive(Default)]
+struct OverlapIndex {
+    cells: HashMap<(i32, i32), Vec<FacePoint>>,
+    tiles: std::collections::HashSet<(i32, i32)>,
+}
+
+impl OverlapIndex {
+    fn insert(&mut self, p: FacePoint) {
+        let c = |v: f32, s: f32| (v / s).floor() as i32;
+        self.cells
+            .entry((c(p.at[0], OVERLAP_CELL), c(p.at[2], OVERLAP_CELL)))
+            .or_default()
+            .push(p);
+        self.tiles
+            .insert((c(p.at[0], OVERLAP_TILE), c(p.at[2], OVERLAP_TILE)));
+    }
+
+    /// The nodes of other meshes' face centres that the polygon `poly`
+    /// (a face, global metres) covers at its own height.
+    fn covered(&self, poly: &[[f32; 3]], owner: u32, out: &mut Vec<u32>) {
+        if self.cells.is_empty() || poly.len() < 3 {
+            return;
+        }
+        let (mut x0, mut x1, mut z0, mut z1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for v in poly {
+            x0 = x0.min(v[0]);
+            x1 = x1.max(v[0]);
+            z0 = z0.min(v[2]);
+            z1 = z1.max(v[2]);
+        }
+        let c = |v: f32, s: f32| (v / s).floor() as i32;
+        let any_tile = (c(x0, OVERLAP_TILE)..=c(x1, OVERLAP_TILE)).any(|x| {
+            (c(z0, OVERLAP_TILE)..=c(z1, OVERLAP_TILE)).any(|z| self.tiles.contains(&(x, z)))
+        });
+        if !any_tile {
+            return;
+        }
+        for x in c(x0, OVERLAP_CELL)..=c(x1, OVERLAP_CELL) {
+            for z in c(z0, OVERLAP_CELL)..=c(z1, OVERLAP_CELL) {
+                let Some(list) = self.cells.get(&(x, z)) else {
+                    continue;
+                };
+                for p in list {
+                    if p.owner != owner
+                        && height_at(poly, p.at[0], p.at[2])
+                            .is_some_and(|h| (h - p.at[1]).abs() <= OVERLAP_HEIGHT)
+                        && !out.contains(&p.node)
+                    {
+                        out.push(p.node);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The height of a convex polygon (seen from above) at `(x, z)`, if the
+/// point lies in it: by the triangle of its fan holding the point.
+fn height_at(poly: &[[f32; 3]], x: f32, z: f32) -> Option<f32> {
+    let a = poly[0];
+    for w in poly[1..].windows(2) {
+        let (b, c) = (w[0], w[1]);
+        let det = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+        if det.abs() < 1e-9 {
+            continue;
+        }
+        let l1 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / det;
+        let l2 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / det;
+        let l3 = 1.0 - l1 - l2;
+        const E: f32 = -1e-4;
+        if l1 >= E && l2 >= E && l3 >= E {
+            return Some(l1 * a[1] + l2 * b[1] + l3 * c[1]);
+        }
+    }
+    None
+}
+
+/// Counts for the manifest and the log.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapStats {
+    pub blocks: usize,
+    pub meshes: usize,
+    pub faces: usize,
+    pub nodes: usize,
+    pub edges: usize,
+    /// Links across seams (block borders, dungeon pieces).
+    pub seams: usize,
+    /// Links where faces of two meshes cover each other.
+    #[serde(default)]
+    pub overlaps: usize,
+    /// Cuts: places where one mesh's faces meet with no link (doors,
+    /// gates, barricades), as node pairs; joined only when asked.
+    #[serde(default)]
+    pub cuts: usize,
+    /// Passages (fog gates, seals, doors, ladders, lifts) that joined
+    /// something, by kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passages: BTreeMap<String, usize>,
+    /// Ways listed by hand that found ground at both ends.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub joins: usize,
+    /// Ways listed by hand whose end found its node far from where the
+    /// list places it (more than [`JOIN_OFF_M`]), or none, or both ends
+    /// the same node: their ends need placing again (stage 50d).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins_off: Vec<String>,
+    /// Of those, the ways that join nothing: both ends the same node, or
+    /// an end with no node (stage 50e; the census fails on any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins_dead: Vec<String>,
+    /// Gaps of the small dungeons' meshes joined: steps and doorways
+    /// (both ways), and drops (one way down).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub steps: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub drops: usize,
+    /// Size of the graph file.
+    pub bytes: usize,
+    /// The nodes of each legacy block (first, one past the last), by
+    /// block name: for looking into how the dungeons join the land.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub legacy: BTreeMap<String, [u32; 2]>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Where a block's frame lies.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub block: BlockId,
+    /// The block frame's origin in global metres.
+    pub offset: [f32; 3],
+    /// A grid block (borders at ±128 m).
+    pub grid: bool,
+}
+
+/// What a passage is, by the model the map layout places there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageKind {
+    /// A fog gate or mist wall (gone once its boss is beaten or always
+    /// passable).
+    Fog,
+    /// A seal that a key or an item opens (Raya Lucaria's), an illusory
+    /// wall.
+    Seal,
+    /// An imp statue's seal: a Stonesword Key opens it.
+    Imp,
+    /// A door or gate.
+    Door,
+    /// A ladder: joins what lies above and below it.
+    Ladder,
+    /// A lift: joins the floors of its shaft.
+    Lift,
+    /// A ladder the scripts name whose model gives no shaft (stage 50b:
+    /// the base game's, in castles): its asset may stand at its top or
+    /// its foot, so it joins up and down, but only as far as a ladder
+    /// reaches. (As a lift, Raya Lucaria's by the Church of the Cuckoo
+    /// joined ground 118 m under the church.)
+    ScriptLadder,
+}
+
+impl PassageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PassageKind::Fog => "fog",
+            PassageKind::Seal => "seal",
+            PassageKind::Imp => "imp",
+            PassageKind::Door => "door",
+            PassageKind::Ladder => "ladder",
+            // Drawn on the plans as before (as a lift's shaft).
+            PassageKind::Lift | PassageKind::ScriptLadder => "lift",
+        }
+    }
+
+    /// Joins up and down a shaft, not across a doorway.
+    fn vertical(self) -> bool {
+        matches!(
+            self,
+            PassageKind::Ladder | PassageKind::Lift | PassageKind::ScriptLadder
+        )
+    }
+}
+
+/// A passage the map layouts place: its map and its position in global
+/// metres (x east, y up, z north).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Passage {
+    pub map: MapName,
+    pub kind: PassageKind,
+    pub at: [f32; 3],
+}
+
+/// A way on foot inside one map that the navmeshes leave open, listed by
+/// hand (`codex_items::links::STEPS`): stairs behind a door, a seam of a
+/// few metres between two meshes, a ledge to step off. Its ends are map
+/// pixels and heights; the graph's nodes nearest them are joined.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Join {
+    pub map: MapName,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    /// Walked both ways; else only from `from` to `to` (a drop).
+    pub two_way: bool,
+    /// What the dungeon plans draw it as (`stairs`, `drop`, `lift`,
+    /// `ladder`, `warp`); empty: stairs both ways, else a drop.
+    pub kind: &'static str,
+    /// What the player uses there, for the plans (a lowered pipe, a
+    /// raising statue); empty for a plain way on foot.
+    pub via: &'static str,
+}
+
+impl Join {
+    /// A plain way on foot: stairs both ways, else a drop.
+    pub const fn plain(map: MapName, from: [f32; 3], to: [f32; 3], two_way: bool) -> Join {
+        Join {
+            map,
+            from,
+            to,
+            two_way,
+            kind: "",
+            via: "",
+        }
+    }
+}
+
+/// How far from a join's end its node may be (metres, horizontal and in
+/// height).
+const JOIN_SNAP_M: f32 = 12.0;
+const JOIN_SNAP_HEIGHT_M: f32 = 4.0;
+/// A way listed by hand whose end lands farther than this from its node
+/// is reported ([`MapStats::joins_off`]).
+pub const JOIN_OFF_M: f32 = 2.5;
+/// With faces noted ([`MapGraphBuilder::passages_by_face`]): how far from
+/// an end of a way listed by hand a face may lie.
+const JOIN_FACE_M: f32 = 3.0;
+const JOIN_FACE_HEIGHT_M: f32 = 2.0;
+
+/// How far from a doorway's passage (fog gate, seal, door) the pieces are
+/// joined, horizontally (metres).
+const PASSAGE_R: f32 = 6.0;
+/// The height window around a doorway's passage (its model stands on the
+/// floor).
+const PASSAGE_BELOW: f32 = 2.0;
+const PASSAGE_ABOVE: f32 = 2.5;
+/// How far from a ladder's or lift's foot the floors it joins lie,
+/// horizontally (metres).
+const SHAFT_R: f32 = 4.0;
+/// How far a ladder reaches up, and a lift up or down (metres).
+const LADDER_UP: f32 = 40.0;
+const LIFT_RANGE: f32 = 150.0;
+/// Pieces of the graph smaller than this are left out of passages
+/// (furniture tops, ledges).
+const PASSAGE_MIN_PIECE: u32 = 20;
+
+/// The cell the passages are kept by, to find those near a face: wider
+/// than any passage reaches across.
+const PASSAGE_CELL: f32 = 8.0;
+
+fn passage_cell(x: f32, y: f32) -> (i32, i32) {
+    (
+        (x / PASSAGE_CELL).floor() as i32,
+        (y / PASSAGE_CELL).floor() as i32,
+    )
+}
+
+/// How far a passage reaches: across, below and above its position.
+fn reach_of(kind: PassageKind) -> (f32, f32, f32) {
+    match kind {
+        PassageKind::Ladder => (SHAFT_R, PASSAGE_BELOW, LADDER_UP),
+        PassageKind::Lift => (SHAFT_R, LIFT_RANGE, LIFT_RANGE),
+        PassageKind::ScriptLadder => (SHAFT_R, LADDER_UP, LADDER_UP),
+        _ => (PASSAGE_R, PASSAGE_BELOW, PASSAGE_ABOVE),
+    }
+}
+
+/// What a passage joined (for looking into them).
+#[derive(Clone, Debug, Serialize)]
+pub struct PassageLinks {
+    pub kind: PassageKind,
+    /// Map pixel and height.
+    pub at: [f32; 3],
+    /// Cuts joined.
+    pub cuts: usize,
+    /// Links between pieces of the graph.
+    pub links: usize,
+}
+
+/// One map's graph while it is built.
+pub struct MapGraphBuilder {
+    pub map: MapName,
+    cell: f32,
+    g: GraphBuilder,
+    seams: SeamIndex,
+    seam_links: usize,
+    overlap: OverlapIndex,
+    overlap_links: usize,
+    /// Join the cuts (for looking into what they would open).
+    join_cuts: bool,
+    cuts: Vec<Cut>,
+    passages: Vec<Passage>,
+    /// Join at a passage the pieces with a face within its reach, not
+    /// only those whose node is ([`Self::passages_by_face`]).
+    by_face: bool,
+    /// Per passage, the faces within its reach: (node, how far, height).
+    passage_faces: Vec<Vec<(u32, f32, f32)>>,
+    /// The passages by cell of [`PASSAGE_CELL`] metres (map pixels).
+    passage_cells: HashMap<(i32, i32), Vec<u32>>,
+    /// With `by_face`: per end of a way listed by hand (two per way, in
+    /// their order) the node of the face nearest to it, and the cells
+    /// the ends are looked up by.
+    join_faces: Vec<Option<(f32, u32)>>,
+    join_cells: HashMap<(i32, i32), Vec<u32>>,
+    passage_links: Vec<PassageLinks>,
+    joins: Vec<Join>,
+    joins_placed: usize,
+    /// The open land's areas whose meshes get the dungeons' gap rules.
+    areas: Vec<OpenArea>,
+    /// The small dungeons' border edges and the gaps at them.
+    gaps: crate::inside::Gaps,
+    /// Every face's node and middle, and every border edge's node and
+    /// ends (map pixels and height), when asked for
+    /// ([`Self::keep_faces`]): for looking into gaps.
+    keep_faces: bool,
+    faces: Vec<(u32, [f32; 3])>,
+    borders: Vec<(u32, [f32; 3], [f32; 3])>,
+    blocks: u32,
+    stats: MapStats,
+}
+
+/// A cut in a mesh: the nodes on its two sides, and where it is (map
+/// pixel and height), with its length.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Cut {
+    pub a: u32,
+    pub b: u32,
+    pub at: [f32; 3],
+    pub length_m: f32,
+}
+
+fn find(p: &mut [u32], mut a: u32) -> u32 {
+    while p[a as usize] != a {
+        p[a as usize] = p[p[a as usize] as usize];
+        a = p[a as usize];
+    }
+    a
+}
+
+impl MapGraphBuilder {
+    pub fn new(map: MapName, cell: f32) -> Self {
+        Self {
+            map,
+            cell,
+            g: GraphBuilder::default(),
+            seams: SeamIndex::default(),
+            seam_links: 0,
+            overlap: OverlapIndex::default(),
+            overlap_links: 0,
+            join_cuts: false,
+            cuts: Vec::new(),
+            passages: Vec::new(),
+            by_face: false,
+            passage_faces: Vec::new(),
+            passage_cells: HashMap::new(),
+            join_faces: Vec::new(),
+            join_cells: HashMap::new(),
+            passage_links: Vec::new(),
+            joins: Vec::new(),
+            joins_placed: 0,
+            areas: Vec::new(),
+            gaps: crate::inside::Gaps::default(),
+            keep_faces: false,
+            faces: Vec::new(),
+            borders: Vec::new(),
+            blocks: 0,
+            stats: MapStats::default(),
+        }
+    }
+
+    /// Joins the cuts too (doors, gates, barricades: some never open, so
+    /// only for looking into what they would join).
+    pub fn join_cuts(&mut self, yes: bool) {
+        self.join_cuts = yes;
+    }
+
+    /// Keeps every face's node and middle and every border edge (much
+    /// memory: only for looking into gaps, never in the game).
+    pub fn keep_faces(&mut self, yes: bool) {
+        self.keep_faces = yes;
+    }
+
+    /// The faces kept (node, map pixel and height) and the border edges
+    /// (node, both ends), as little-endian numbers: 16 and 28 bytes each.
+    pub fn faces_bytes(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut f = Vec::with_capacity(self.faces.len() * 16);
+        for (n, at) in &self.faces {
+            f.extend_from_slice(&n.to_le_bytes());
+            at.iter()
+                .for_each(|v| f.extend_from_slice(&v.to_le_bytes()));
+        }
+        let mut b = Vec::with_capacity(self.borders.len() * 28);
+        for (n, p, q) in &self.borders {
+            b.extend_from_slice(&n.to_le_bytes());
+            p.iter()
+                .chain(q)
+                .for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        }
+        (f, b)
+    }
+
+    /// The cuts found so far.
+    pub fn cuts(&self) -> &[Cut] {
+        &self.cuts
+    }
+
+    /// The passages to join when the graph is finished (those of other
+    /// maps are left out). Before the blocks are added.
+    pub fn add_passages(&mut self, all: &[Passage]) {
+        // Before the blocks: a small dungeon's wide gaps are only kept
+        // at its doorways.
+        self.gaps.add_doorways(
+            all.iter()
+                .filter(|p| p.map == self.map && !p.kind.vertical())
+                .map(|p| p.at),
+        );
+        for p in all.iter().filter(|p| p.map == self.map) {
+            let at = to_point(p.at);
+            let c = passage_cell(at[0], at[1]);
+            let i = self.passages.len() as u32;
+            for x in c.0 - 1..=c.0 + 1 {
+                for y in c.1 - 1..=c.1 + 1 {
+                    self.passage_cells.entry((x, y)).or_default().push(i);
+                }
+            }
+            self.passages.push(*p);
+            self.passage_faces.push(Vec::new());
+        }
+    }
+
+    /// Joins at a passage every piece with a face within its reach. A
+    /// node stands for the faces of its 8 m cell, so in a wide hall the
+    /// node of the ground right at a gate can lie farther from the gate
+    /// than the passage reaches; with this the faces themselves are
+    /// looked at (the passages must be added before the blocks).
+    pub fn passages_by_face(&mut self, yes: bool) {
+        self.by_face = yes;
+    }
+
+    /// Notes the faces of a block that lie within reach of a passage.
+    fn note_passage_faces(&mut self, centre: &[[f32; 3]], node: &[u32], small: bool) {
+        // A small dungeon's rooms are tight: a node there stands for
+        // ground that can lie past a ladder's reach too (its passages'
+        // faces are noted; the ways listed by hand keep their nodes).
+        if !(self.by_face || small) || (self.passages.is_empty() && self.joins.is_empty()) {
+            return;
+        }
+        for (f, c) in centre.iter().enumerate() {
+            let at = to_point(*c);
+            let cell = passage_cell(at[0], at[1]);
+            // The ways listed by hand keep their nodes outside the Realm
+            // of Shadow (their ends were placed by them).
+            let joins = if self.by_face {
+                self.join_cells.get(&cell)
+            } else {
+                None
+            };
+            for &e in joins.into_iter().flatten() {
+                let j = &self.joins[e as usize / 2];
+                let q = if e % 2 == 0 { j.from } else { j.to };
+                let d = (q[0] - at[0]).hypot(q[1] - at[1]);
+                let dh = (at[2] - q[2]).abs();
+                let k = d + 3.0 * dh;
+                let best = &mut self.join_faces[e as usize];
+                if d <= JOIN_FACE_M && dh <= JOIN_FACE_HEIGHT_M && best.is_none_or(|b| k < b.0) {
+                    *best = Some((k, node[f]));
+                }
+            }
+            let Some(list) = self.passage_cells.get(&cell) else {
+                continue;
+            };
+            for &i in list {
+                let p = &self.passages[i as usize];
+                let q = to_point(p.at);
+                let (r, below, above) = reach_of(p.kind);
+                let d = (q[0] - at[0]).hypot(q[1] - at[1]);
+                let dh = at[2] - q[2];
+                if d < r && dh > -below && dh < above {
+                    self.passage_faces[i as usize].push((node[f], d, at[2]));
+                }
+            }
+        }
+    }
+
+    /// The open land's areas whose meshes get the dungeons' gap rules
+    /// (those of other maps are left out). Give them before the blocks.
+    pub fn add_open_areas(&mut self, all: &[OpenArea]) {
+        self.areas
+            .extend(all.iter().filter(|a| a.map == self.map).copied());
+    }
+
+    /// Whether a point (global metres) lies in one of the open areas.
+    fn in_open_area(&self, g: &[f32; 3]) -> bool {
+        !self.areas.is_empty() && self.in_open_area_at(&to_point(*g))
+    }
+
+    /// Whether a point (map pixel x, y and height) lies in one of the open
+    /// areas.
+    fn in_open_area_at(&self, p: &[f32; 3]) -> bool {
+        self.areas.iter().any(|a| {
+            (p[0] - a.at[0]).hypot(p[1] - a.at[1]) <= a.radius_m
+                && (p[2] - a.at[2]).abs() <= a.height_m
+        })
+    }
+
+    /// The ways listed by hand to join when the graph is finished (those
+    /// of other maps are left out).
+    pub fn add_joins(&mut self, all: &[Join]) {
+        for j in all.iter().filter(|j| j.map == self.map) {
+            for q in [j.from, j.to] {
+                let c = passage_cell(q[0], q[1]);
+                let e = self.join_faces.len() as u32;
+                for x in c.0 - 1..=c.0 + 1 {
+                    for y in c.1 - 1..=c.1 + 1 {
+                        self.join_cells.entry((x, y)).or_default().push(e);
+                    }
+                }
+                self.join_faces.push(None);
+            }
+            self.joins.push(*j);
+        }
+    }
+
+    /// Joins the nodes nearest the ends of the ways listed by hand; one
+    /// without ground at both ends is left out.
+    fn join_by_hand(&mut self) {
+        let joins = std::mem::take(&mut self.joins);
+        if joins.is_empty() {
+            return;
+        }
+        let pos = self.g.positions();
+        let near = |at: &[f32; 3]| -> Option<u32> {
+            let mut best: Option<(f32, u32)> = None;
+            for (i, q) in pos.iter().enumerate() {
+                let d = (q[0] - at[0]).hypot(q[1] - at[1]);
+                let dh = (q[2] - at[2]).abs();
+                if d <= JOIN_SNAP_M && dh <= JOIN_SNAP_HEIGHT_M {
+                    let k = d + 3.0 * dh;
+                    if best.is_none_or(|b| k < b.0) {
+                        best = Some((k, i as u32));
+                    }
+                }
+            }
+            best.map(|b| b.1)
+        };
+        // With `by_face` an end is where a face lies, which need not be
+        // the nearest node: the node of that face, else the nearest.
+        let faces = std::mem::take(&mut self.join_faces);
+        self.join_cells.clear();
+        let face = |e: usize| faces.get(e).copied().flatten().map(|f| f.1);
+        let mut off = Vec::new();
+        let mut dead = Vec::new();
+        let found: Vec<(u32, u32, bool)> = joins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| {
+                // An end on a noted face is where the list places it;
+                // one snapped to the nearest node may be far from it.
+                let (fa, fb) = (face(2 * i), face(2 * i + 1));
+                let a = fa.or_else(|| near(&j.from));
+                let b = fb.or_else(|| near(&j.to));
+                let far = |on_face: bool, n: Option<u32>, q: &[f32; 3]| {
+                    !on_face
+                        && n.is_none_or(|n| {
+                            let p = pos[n as usize];
+                            (p[0] - q[0]).hypot(p[1] - q[1]) > JOIN_OFF_M
+                        })
+                };
+                if a == b || far(fa.is_some(), a, &j.from) || far(fb.is_some(), b, &j.to) {
+                    let at = |n: Option<u32>| match n {
+                        Some(n) => {
+                            let p = pos[n as usize];
+                            format!("{n} ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2])
+                        }
+                        None => "no node".to_string(),
+                    };
+                    let line = format!("{:?} -> {:?}: {} -> {}", j.from, j.to, at(a), at(b));
+                    if a == b || a.is_none() || b.is_none() {
+                        dead.push(line.clone());
+                    }
+                    off.push(line);
+                }
+                Some((a?, b?, j.two_way))
+            })
+            .filter(|(a, b, _)| a != b)
+            .collect();
+        self.stats.joins_off = off;
+        self.stats.joins_dead = dead;
+        for (a, b, two_way) in found {
+            self.g.add_edge(a, b);
+            if two_way {
+                self.g.add_edge(b, a);
+            }
+            self.joins_placed += 1;
+        }
+    }
+
+    /// What each passage joined (after [`Self::join_passages`]).
+    pub fn passage_links(&self) -> &[PassageLinks] {
+        &self.passage_links
+    }
+
+    /// Joins the pieces of the graph at the passages: at a doorway the
+    /// cuts near it and the nearest node of each piece around it, to the
+    /// nearest of all; along a shaft the pieces above each other, one to
+    /// the next.
+    /// Done once: [`Self::finish`] calls it too.
+    pub fn join_passages(&mut self) {
+        self.join_by_hand();
+        let passages = std::mem::take(&mut self.passages);
+        let faces = std::mem::take(&mut self.passage_faces);
+        self.passage_cells.clear();
+        self.join_at(&passages, &faces);
+        // The dungeons' gaps last: only between pieces still apart.
+        let joined = self.gaps.join(&mut self.g);
+        self.stats.steps += joined.steps + joined.doorways + joined.mouths;
+        self.stats.drops += joined.drops + joined.long_drops;
+    }
+
+    fn join_at(&mut self, passages: &[Passage], faces: &[Vec<(u32, f32, f32)>]) {
+        if passages.is_empty() {
+            return;
+        }
+        let pos = self.g.positions();
+        let n = pos.len();
+        let mut parent: Vec<u32> = (0..n as u32).collect();
+        // Pieces walked both ways: ground that only a one-way drop joins
+        // to the floor below (the jump down beside a ladder) is a piece of
+        // its own, so the ladder still leads up to it.
+        let mut both: Vec<u32> = (0..n as u32).collect();
+        let one_way: std::collections::HashSet<(u32, u32)> =
+            self.g.edges().iter().copied().collect();
+        for &(a, b) in self.g.edges() {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra.max(rb) as usize] = ra.min(rb);
+            }
+            if one_way.contains(&(b, a)) {
+                let (ra, rb) = (find(&mut both, a), find(&mut both, b));
+                if ra != rb {
+                    both[ra.max(rb) as usize] = ra.min(rb);
+                }
+            }
+        }
+        let whole: Vec<u32> = (0..n as u32).map(|a| find(&mut parent, a)).collect();
+        let mut size = vec![0u32; n];
+        for &p in &whole {
+            size[p as usize] += 1;
+        }
+        // How big a piece counts (furniture tops left out) by the ground
+        // it joins either way; which piece a node is in by the ways both.
+        let size: Vec<u32> = (0..n).map(|i| size[whole[i] as usize]).collect();
+        let piece: Vec<u32> = (0..n as u32).map(|a| find(&mut both, a)).collect();
+        const CELL: f32 = 8.0;
+        let cell = |x: f32, y: f32| ((x / CELL).floor() as i32, (y / CELL).floor() as i32);
+        let mut nodes: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (i, p) in pos.iter().enumerate() {
+            // A dungeon's rooms are small: all of its pieces count (a
+            // legacy dungeon's too, since stage 50b: the ledge at a
+            // ladder's top; an open world's castle's since stage 50e:
+            // Fog Rift Fort's tower top with the talisman's chest).
+            if size[i] >= PASSAGE_MIN_PIECE
+                || self.gaps.is_placed(i as u32)
+                || self.in_open_area_at(p)
+            {
+                nodes.entry(cell(p[0], p[1])).or_default().push(i as u32);
+            }
+        }
+        let mut cuts: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, c) in self.cuts.iter().enumerate() {
+            cuts.entry(cell(c.at[0], c.at[1])).or_default().push(i);
+        }
+        let around = |at: &[f32; 3], r: f32| {
+            let (cx, cy) = cell(at[0], at[1]);
+            let k = (r / CELL).ceil() as i32;
+            (cx - k..=cx + k).flat_map(move |x| (cy - k..=cy + k).map(move |y| (x, y)))
+        };
+        let mut links = Vec::new();
+        let mut report = Vec::new();
+        for (pi, p) in passages.iter().enumerate() {
+            let at = to_point(p.at);
+            let first = links.len();
+            let mut joined_cuts = 0;
+            // The nearest ground of each piece around it: piece to
+            // (distance, node, height).
+            let mut best: HashMap<u32, (f32, u32, f32)> = HashMap::new();
+            let (r, below, above) = reach_of(p.kind);
+            for c in around(&at, r) {
+                for &i in nodes.get(&c).into_iter().flatten() {
+                    let q = pos[i as usize];
+                    let d = (q[0] - at[0]).hypot(q[1] - at[1]);
+                    let dh = q[2] - at[2];
+                    if d < r && dh > -below && dh < above {
+                        let e = best
+                            .entry(piece[i as usize])
+                            .or_insert((f32::INFINITY, i, q[2]));
+                        if d < e.0 {
+                            *e = (d, i, q[2]);
+                        }
+                    }
+                }
+            }
+            // The faces noted within its reach (their node may lie
+            // farther off).
+            for &(i, d, h) in faces.get(pi).into_iter().flatten() {
+                if size[i as usize] < PASSAGE_MIN_PIECE
+                    && !self.gaps.is_placed(i)
+                    && !self.in_open_area_at(&pos[i as usize])
+                {
+                    continue;
+                }
+                let e = best
+                    .entry(piece[i as usize])
+                    .or_insert((f32::INFINITY, i, h));
+                if d < e.0 {
+                    *e = (d, i, h);
+                }
+            }
+            let mut found: Vec<(f32, u32, f32)> = best.into_values().collect();
+            if p.kind.vertical() {
+                // Bottom to top, each floor to the next.
+                found.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)));
+                for w in found.windows(2) {
+                    links.push((w[0].1, w[1].1));
+                }
+            } else {
+                found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                if let Some((_, hub, _)) = found.first() {
+                    for (_, o, _) in &found[1..] {
+                        links.push((*hub, *o));
+                    }
+                }
+                for c in around(&at, PASSAGE_R) {
+                    for &i in cuts.get(&c).into_iter().flatten() {
+                        let cut = &self.cuts[i];
+                        let d = (cut.at[0] - at[0]).hypot(cut.at[1] - at[1]);
+                        let dh = cut.at[2] - at[2];
+                        if d < PASSAGE_R && dh > -PASSAGE_BELOW && dh < PASSAGE_ABOVE {
+                            links.push((cut.a, cut.b));
+                            joined_cuts += 1;
+                        }
+                    }
+                }
+            }
+            report.push(PassageLinks {
+                kind: p.kind,
+                at,
+                cuts: joined_cuts,
+                links: links.len() - first - joined_cuts,
+            });
+        }
+        for (a, b) in links {
+            self.g.add_two_way(a, b);
+        }
+        for r in &report {
+            if r.links + r.cuts > 0 {
+                *self
+                    .stats
+                    .passages
+                    .entry(r.kind.as_str().to_string())
+                    .or_default() += 1;
+            }
+        }
+        self.passage_links = report;
+    }
+
+    /// Adds a block's navmeshes. Add legacy dungeons before the grid
+    /// blocks: all their border edges are kept to find seams, of grid
+    /// blocks only those on the block's edge.
+    pub fn add_block(&mut self, at: &Placement, meshes: &[NavMesh]) {
+        let first = self.g.node_count() as u32;
+        self.add_block_nodes(at, meshes);
+        if !at.grid {
+            let last = self.g.node_count() as u32;
+            self.stats.legacy.insert(at.block.name(), [first, last]);
+        }
+    }
+
+    fn add_block_nodes(&mut self, at: &Placement, meshes: &[NavMesh]) {
+        self.blocks += 1;
+        let owner = self.blocks;
+        let first_node = self.g.node_count() as u32;
+        self.stats.blocks += 1;
+        self.stats.meshes += meshes.len();
+        let global = |v: &[f32; 3]| {
+            [
+                v[0] + at.offset[0],
+                v[1] + at.offset[1],
+                v[2] + at.offset[2],
+            ]
+        };
+        // Faces of all meshes, numbered one after the other.
+        let mut base = Vec::with_capacity(meshes.len());
+        let mut total = 0u32;
+        for m in meshes {
+            base.push(total);
+            total += m.faces.len() as u32;
+        }
+        self.stats.faces += total as usize;
+        let mut centre = Vec::with_capacity(total as usize);
+        let mut area = Vec::with_capacity(total as usize);
+        for m in meshes {
+            for f in 0..m.faces.len() {
+                let (c, a) = m.face_centre(f);
+                centre.push(global(&c));
+                area.push(a.max(0.01));
+            }
+        }
+        let cell_of = |c: &[f32; 3]| {
+            (
+                (c[0] / self.cell).floor() as i32,
+                (c[2] / self.cell).floor() as i32,
+            )
+        };
+        // Faces of one cell joined by their edges: one group.
+        let mut parent: Vec<u32> = (0..total).collect();
+        for (mi, m) in meshes.iter().enumerate() {
+            for f in 0..m.faces.len() {
+                let a = base[mi] + f as u32;
+                for e in m.face_edges(f) {
+                    if let Some(o) = e.opposite() {
+                        let b = base[mi] + o;
+                        if cell_of(&centre[a as usize]) == cell_of(&centre[b as usize]) {
+                            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                            if ra != rb {
+                                parent[ra.max(rb) as usize] = ra.min(rb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Each group's area-weighted middle, then the face nearest to it.
+        let mut groups: HashMap<u32, (f32, f32, f32)> = HashMap::new();
+        for f in 0..total {
+            let r = find(&mut parent, f);
+            let g = groups.entry(r).or_default();
+            let c = centre[f as usize];
+            let w = area[f as usize];
+            g.0 += c[0] * w;
+            g.1 += c[2] * w;
+            g.2 += w;
+        }
+        let mut rep: HashMap<u32, (f32, u32)> = HashMap::new();
+        for f in 0..total {
+            let r = find(&mut parent, f);
+            let (sx, sz, w) = groups[&r];
+            let c = centre[f as usize];
+            let d = (c[0] - sx / w).powi(2) + (c[2] - sz / w).powi(2);
+            let e = rep.entry(r).or_insert((f32::INFINITY, f));
+            if d < e.0 {
+                *e = (d, f);
+            }
+        }
+        let mut roots: Vec<u32> = rep.keys().copied().collect();
+        roots.sort_unstable();
+        let mut node_of_root = HashMap::with_capacity(roots.len());
+        for r in roots {
+            let face = rep[&r].1;
+            let id = self.g.add_node(to_point(centre[face as usize]));
+            node_of_root.insert(r, id);
+        }
+        let node: Vec<u32> = (0..total)
+            .map(|f| node_of_root[&find(&mut parent, f)])
+            .collect();
+        let small_first = [first_node, self.g.node_count() as u32];
+        if self.keep_faces {
+            self.faces
+                .extend((0..total as usize).map(|f| (node[f], to_point(centre[f]))));
+        }
+        self.note_passage_faces(&centre, &node, crate::inside::is_small(at.block));
+        // Edges: faces that touch, and user edges in their direction.
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut cut_index = SeamIndex::default();
+        let mut cut_found = Vec::new();
+        let mut cut_pairs = std::collections::HashSet::new();
+        for (mi, m) in meshes.iter().enumerate() {
+            cut_index.cells.clear();
+            cut_index.segs.clear();
+            for f in 0..m.faces.len() {
+                let a = node[(base[mi] + f as u32) as usize];
+                for e in m.face_edges(f) {
+                    match e.opposite() {
+                        Some(o) => edges.push((a, node[(base[mi] + o) as usize])),
+                        None => {
+                            let s = Seg {
+                                a: global(&m.vertices[e.a as usize]),
+                                b: global(&m.vertices[e.b as usize]),
+                                node: a,
+                                owner: mi as u32,
+                            };
+                            segs.push(s);
+                            if self.keep_faces {
+                                self.borders.push((a, to_point(s.a), to_point(s.b)));
+                            }
+                            // Cuts: this mesh's border edges on each other
+                            // (owners are faces here).
+                            let s = Seg {
+                                owner: f as u32,
+                                ..s
+                            };
+                            cut_found.clear();
+                            cut_index.matches_by(&s, cut, &mut cut_found);
+                            for &n in &cut_found {
+                                if n != a && cut_pairs.insert((a.min(n), a.max(n))) {
+                                    let mid = [
+                                        (s.a[0] + s.b[0]) / 2.0,
+                                        (s.a[1] + s.b[1]) / 2.0,
+                                        (s.a[2] + s.b[2]) / 2.0,
+                                    ];
+                                    self.cuts.push(Cut {
+                                        a,
+                                        b: n,
+                                        at: to_point(mid),
+                                        length_m: (s.b[0] - s.a[0]).hypot(s.b[2] - s.a[2]),
+                                    });
+                                    if self.join_cuts {
+                                        edges.push((a, n));
+                                        edges.push((n, a));
+                                    }
+                                }
+                            }
+                            cut_index.insert(s);
+                        }
+                    }
+                }
+                for e in m.user_edges(f) {
+                    if let Some(o) = e.opposite()
+                        && e.flags & USER_EDGE_BLOCKED == 0
+                    {
+                        edges.push((a, node[(base[mi] + o) as usize]));
+                    }
+                }
+            }
+        }
+        // Faces lying on another mesh's faces (legacy meshes before, and
+        // earlier meshes of this block): the same ground. Then this
+        // block's own face centres, if it is a legacy block, mesh by mesh.
+        let mut covered = Vec::new();
+        let mut pairs = std::collections::HashSet::new();
+        let mut poly = Vec::new();
+        for (mi, m) in meshes.iter().enumerate() {
+            let mesh_owner = (owner << 12) | (mi as u32 & 0xFFF);
+            for f in 0..m.faces.len() {
+                let a = node[(base[mi] + f as u32) as usize];
+                poly.clear();
+                poly.extend(
+                    m.face_edges(f)
+                        .iter()
+                        .map(|e| global(&m.vertices[e.a as usize])),
+                );
+                covered.clear();
+                self.overlap.covered(&poly, mesh_owner, &mut covered);
+                for &n in &covered {
+                    if n != a && pairs.insert((a.min(n), a.max(n))) {
+                        edges.push((a, n));
+                        edges.push((n, a));
+                    }
+                }
+            }
+            if !at.grid {
+                for f in 0..m.faces.len() {
+                    let (c, _) = m.face_centre(f);
+                    self.overlap.insert(FacePoint {
+                        at: global(&c),
+                        node: node[(base[mi] + f as u32) as usize],
+                        owner: mesh_owner,
+                    });
+                }
+            }
+        }
+        self.overlap_links += pairs.len();
+        // Seams between the block's own meshes.
+        let mut found = Vec::new();
+        if meshes.len() > 1 {
+            let mut local = SeamIndex::default();
+            for s in &segs {
+                found.clear();
+                local.matches(s, &mut found);
+                for &n in &found {
+                    edges.push((s.node, n));
+                    edges.push((n, s.node));
+                    self.seam_links += 1;
+                }
+                local.insert(*s);
+            }
+        }
+        // Seams with blocks added before; then keep this block's edges
+        // that later blocks may meet.
+        let on_border = |v: &[f32; 3]| {
+            let l = [v[0] - at.offset[0], v[2] - at.offset[2]];
+            l.iter()
+                .any(|c| (c.abs() - BORDER).abs() < BORDER_TOLERANCE)
+        };
+        // The small dungeons' gaps, and since stage 50b the legacy
+        // dungeons' and the underground's too: every block a conversion
+        // row places is made of many meshes whose borders do not meet.
+        if !at.grid {
+            let edges: Vec<([f32; 3], [f32; 3], u32)> =
+                segs.iter().map(|s| (s.a, s.b, s.node)).collect();
+            if crate::inside::is_small(at.block) {
+                self.gaps.add_dungeon(small_first, &edges);
+            } else {
+                self.gaps.add_legacy(small_first, &edges);
+            }
+        } else {
+            for s in &segs {
+                self.gaps.meet(s.a, s.b, s.node);
+            }
+            // The open world's castles (stage 50e): built of courtyards,
+            // ledges, cellars and gaols like a legacy dungeon, on the
+            // land's tiles; their meshes' gaps are joined the same way.
+            let open: Vec<([f32; 3], [f32; 3], u32)> = segs
+                .iter()
+                .filter(|s| self.in_open_area(&s.a) || self.in_open_area(&s.b))
+                .map(|s| (s.a, s.b, s.node))
+                .collect();
+            if !open.is_empty() {
+                self.gaps.add_open(&open);
+            }
+        }
+
+        for s in &mut segs {
+            s.owner = owner;
+            found.clear();
+            self.seams.matches(s, &mut found);
+            for &n in &found {
+                edges.push((s.node, n));
+                edges.push((n, s.node));
+                self.seam_links += 1;
+            }
+            if !at.grid || (on_border(&s.a) && on_border(&s.b)) {
+                self.seams.insert(*s);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        for (a, b) in edges {
+            self.g.add_edge(a, b);
+        }
+    }
+
+    pub fn finish(mut self) -> (Graph, MapStats) {
+        self.join_passages();
+        let mut stats = self.stats;
+        let graph = self.g.finish(self.map);
+        stats.nodes = graph.node_count();
+        stats.edges = graph.edge_count();
+        stats.seams = self.seam_links;
+        stats.overlaps = self.overlap_links;
+        stats.cuts = self.cuts.len();
+        stats.joins = self.joins_placed;
+        (graph, stats)
+    }
+}
+
+/// Describes a finished build (`paths/paths.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PathManifest {
+    pub format: u32,
+    /// The game files and conversion rows the graphs were built from.
+    pub fingerprint: String,
+    pub cell_m: f32,
+    /// Per map built.
+    pub maps: BTreeMap<String, MapStats>,
+    /// The conversion rows used (numbers from the game's parameters).
+    pub conversions: Vec<LegacyConv>,
+    /// Blocks that could not be read, with the reason.
+    pub skipped: Vec<String>,
+    /// Passages read from the map layouts.
+    #[serde(default)]
+    pub passages: usize,
+    /// Why the map layouts could not be read (the graphs are then built
+    /// without passages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_error: Option<String>,
+    /// Connections between the maps written to `links.json`, by kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, usize>,
+    pub build_seconds: f32,
+}
+
+/// What happens while [`ensure_paths`] works.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PathEvent {
+    /// Blocks read and in all.
+    Building(usize, usize),
+    Ready(PathManifest),
+    Failed(String),
+}
+
+/// Identifies the game's archives (sizes and change times), the
+/// conversion rows, the graph format and the plan.
+/// For looking into the cuts (`codex-paths-build … check cuts`): write
+/// each map's cuts next to its graph (1), and join them too (2). Never set
+/// in the game.
+pub static LOOK_INTO_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn look_into_cuts() -> u8 {
+    LOOK_INTO_CUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn fingerprint(game_dir: &Path, mapper: &WorldMapper) -> Result<String> {
+    let mut parts = vec![
+        format!("p{PATHS_FORMAT}"),
+        format!("v{PATHS_PLAN}"),
+        format!("c{CELL_M}"),
+    ];
+    if look_into_cuts() > 0 {
+        parts.push(format!("cuts{}", look_into_cuts()));
+    }
+    for name in [
+        "Data0.bhd",
+        "Data1.bhd",
+        "Data2.bhd",
+        "Data3.bhd",
+        "DLC.bhd",
+    ] {
+        match std::fs::metadata(game_dir.join(name)) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                parts.push(format!("{}-{}", meta.len(), mtime));
+            }
+            Err(_) if name == "DLC.bhd" => parts.push("nodlc".into()),
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    let rows = serde_json::to_string(mapper.rows()).unwrap_or_default();
+    parts.push(format!("{:016x}", crate::fnv64(rows.as_bytes())));
+    Ok(parts.join("_"))
+}
+
+/// The graph file of a map.
+pub fn graph_path(dir: &Path, map: MapName) -> PathBuf {
+    dir.join(format!("{}.bin", map.as_str()))
+}
+
+/// The finished build in `dir` if it was made from these files.
+pub fn load_ready(dir: &Path, fingerprint: &str) -> Option<PathManifest> {
+    let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
+    let m: PathManifest = serde_json::from_str(&text).ok()?;
+    let all_there = m
+        .maps
+        .keys()
+        .all(|name| MapName::parse(name).is_some_and(|map| graph_path(dir, map).is_file()));
+    let links = dir.join(LINKS_FILE).is_file();
+    (m.format == PATHS_FORMAT && m.fingerprint == fingerprint && all_there && links).then_some(m)
+}
+
+/// Blocks left out although the game places them: Ashen Leyndell (m11_05,
+/// in Leyndell's place with other rubble: one of the two only) and the
+/// Roundtable Hold (m11_10, reached only by being carried there).
+pub const LEFT_OUT: &[(u8, u8)] = &[(11, 5), (11, 10)];
+
+/// The blocks of each map, in build order (legacy dungeons first), with
+/// their archive paths.
+pub fn plan(mapper: &WorldMapper, dlc: bool) -> Vec<(MapName, String, Placement)> {
+    let mut legacy = Vec::new();
+    // The small dungeons first: the blocks after them look for the gaps
+    // at their mouths.
+    let areas = DUNGEON_AREAS.into_iter().chain(10u8..=28).chain([34, 39]);
+    for area in areas {
+        for b in 0..100u8 {
+            if LEFT_OUT.contains(&(area, b)) {
+                continue;
+            }
+            let block = BlockId::from_parts(area, b, 0, 0);
+            let Some(g) = mapper.to_global(block, [0.0; 3]) else {
+                continue;
+            };
+            let Some(map) = MapName::walking(Layer::of(block, Some(&g)), &g) else {
+                continue;
+            };
+            if map == MapName::Dlc && !dlc {
+                continue;
+            }
+            legacy.push((
+                map,
+                navmesh_path(area, b, 0, 0),
+                Placement {
+                    block,
+                    offset: [g.x, g.y, g.z],
+                    grid: false,
+                },
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    for map in MapName::ALL {
+        if map == MapName::Dlc && !dlc {
+            continue;
+        }
+        out.extend(legacy.iter().filter(|l| l.0 == map).cloned());
+        if map == MapName::Underground {
+            continue;
+        }
+        let area = map.grid_area();
+        for x in 0..100u8 {
+            for z in 0..100u8 {
+                out.push((
+                    map,
+                    navmesh_path(area, x, z, 0),
+                    Placement {
+                        block: BlockId::from_parts(area, x, z, 0),
+                        offset: [x as f32 * TILE_SIZE, 0.0, z as f32 * TILE_SIZE],
+                        grid: true,
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// What the build reads from the map layouts and event scripts: the
+/// passages its graphs are joined at, and the connections between the
+/// maps that go beside them.
+/// An area of the open land built like a legacy dungeon (an open
+/// world's castle): its meshes' steps, doorways and drops are joined as
+/// a legacy block's ([`crate::inside`]). Map pixel x, y and height of
+/// its middle, how far it reaches on the map and in height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenArea {
+    pub map: MapName,
+    pub at: [f32; 3],
+    pub radius_m: f32,
+    pub height_m: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layouts {
+    pub passages: Vec<Passage>,
+    pub links: Vec<Link>,
+    /// Ways on foot inside a map, listed by hand.
+    pub joins: Vec<Join>,
+    /// The spiritsprings of the layouts; the build finds the ground above
+    /// each on its map's graph and adds their connections to `links`.
+    pub springs: Vec<Spring>,
+    /// The open land's areas whose meshes get the gap rules.
+    pub areas: Vec<OpenArea>,
+}
+
+/// Reads the passages and connections from the game's files (only when
+/// the graphs are built).
+pub type ReadPassages<'a> = dyn Fn() -> Result<Layouts> + 'a;
+
+/// Makes sure the path graphs in `<data_dir>/paths` were built from these
+/// game files and conversion rows, building them if not, with the
+/// passages `passages` reads.
+pub fn ensure_paths(
+    game_dir: &Path,
+    data_dir: &Path,
+    oodle: &dyn Decompress,
+    mapper: &WorldMapper,
+    passages: &ReadPassages,
+    on: &mut dyn FnMut(PathEvent),
+) {
+    let result = (|| -> Result<PathManifest> {
+        let fp = fingerprint(game_dir, mapper)?;
+        let dir = data_dir.join(PATHS_DIR);
+        if let Some(m) = load_ready(&dir, &fp) {
+            return Ok(m);
+        }
+        build(game_dir, &dir, oodle, mapper, passages, &fp, &mut |d, t| {
+            on(PathEvent::Building(d, t))
+        })
+    })();
+    on(match result {
+        Ok(m) => PathEvent::Ready(m),
+        Err(e) => PathEvent::Failed(e),
+    });
+}
+
+/// The navmesh binders of some blocks in the game's archives.
+pub struct Navmeshes {
+    archives: Vec<Archive>,
+    /// By the index of the path asked for: its archive and entry.
+    found: HashMap<usize, (usize, Entry)>,
+}
+
+impl Navmeshes {
+    /// Looks up `paths` (archive paths, [`navmesh_path`]) in the game's
+    /// archives (the DLC's too when it is installed).
+    pub fn open(game_dir: &Path, paths: &[String], dlc: bool) -> Result<Navmeshes> {
+        let exe = std::fs::read(game_dir.join("eldenring.exe"))
+            .map_err(|e| format!("read eldenring.exe: {e}"))?;
+        let keys = find_pem_keys(&exe);
+        drop(exe);
+        let wanted: HashMap<u64, usize> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (path_hash(p), i))
+            .collect();
+        let mut archives: Vec<Archive> = Vec::new();
+        let mut found: HashMap<usize, (usize, Entry)> = HashMap::new();
+        let names: &[&str] = if dlc {
+            &["Data2", "Data3", "Data1", "Data0", "DLC"]
+        } else {
+            &["Data2", "Data3", "Data1", "Data0"]
+        };
+        for name in names {
+            let ar = Archive::open(game_dir, name, &keys)?;
+            for e in &ar.entries {
+                if let Some(&i) = wanted.get(&e.hash) {
+                    found.entry(i).or_insert((archives.len(), e.clone()));
+                }
+            }
+            archives.push(ar);
+        }
+        Ok(Navmeshes { archives, found })
+    }
+
+    /// How many of the paths were found.
+    pub fn found(&self) -> usize {
+        self.found.len()
+    }
+
+    /// The navmeshes of the `i`th path asked for, if it was found.
+    pub fn read(&mut self, i: usize, oodle: &dyn Decompress) -> Option<Result<Vec<NavMesh>>> {
+        let (ai, entry) = self.found.get(&i)?.clone();
+        Some(
+            self.archives[ai]
+                .read_at(&entry, 0, entry.size as usize)
+                .and_then(|b| decompress_dcx(oodle, &b))
+                .and_then(|bnd| read_binder(&bnd))
+                .map(|m| m.into_iter().map(|(_, m)| m).collect()),
+        )
+    }
+}
+
+fn build(
+    game_dir: &Path,
+    dir: &Path,
+    oodle: &dyn Decompress,
+    mapper: &WorldMapper,
+    passages: &ReadPassages,
+    fp: &str,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<PathManifest> {
+    let started = Instant::now();
+    let dlc = crate::dlc_installed(game_dir);
+    // Every block that has a navmesh, and the archive holding it.
+    let plan = plan(mapper, dlc);
+    let paths: Vec<String> = plan.iter().map(|p| p.1.clone()).collect();
+    let mut source = Navmeshes::open(game_dir, &paths, dlc)?;
+    if source.found() == 0 {
+        return Err("no navmeshes found in the game files".into());
+    }
+    let total = source.found();
+    let mut done = 0;
+    progress(0, total);
+    let (
+        Layouts {
+            passages,
+            mut links,
+            joins,
+            mut springs,
+            areas,
+        },
+        passage_error,
+    ) = match passages() {
+        Ok(p) => (p, None),
+        Err(e) => (Layouts::default(), Some(e)),
+    };
+    let mut builders: Vec<MapGraphBuilder> = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, (map, _, at)) in plan.iter().enumerate() {
+        let Some(meshes) = source.read(i, oodle) else {
+            continue;
+        };
+        if builders.last().is_none_or(|b| b.map != *map) {
+            builders.push(MapGraphBuilder::new(*map, CELL_M));
+            let b = builders.last_mut().unwrap();
+            b.join_cuts(look_into_cuts() == 2);
+            b.keep_faces(look_into_cuts() > 0);
+            // The Realm of Shadow's halls are wide: see `passages_by_face`.
+            b.passages_by_face(*map == MapName::Dlc);
+            b.add_passages(&passages);
+            b.add_joins(&joins);
+            b.add_open_areas(&areas);
+        }
+        match meshes {
+            Ok(meshes) => {
+                builders.last_mut().unwrap().add_block(at, &meshes);
+            }
+            Err(e) => skipped.push(format!("{}: {e}", at.block.name())),
+        }
+        done += 1;
+        progress(done, total);
+    }
+    drop(source);
+    // Write next to the old graphs, then swap.
+    let partial = dir.with_file_name(format!("{PATHS_DIR}.partial"));
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)
+            .map_err(|e| format!("clear {}: {e}", partial.display()))?;
+    }
+    std::fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    let mut maps = BTreeMap::new();
+    for b in builders {
+        let mut b = b;
+        let map = b.map;
+        b.join_passages();
+        if look_into_cuts() > 0 {
+            let json = serde_json::to_string(b.cuts()).map_err(|e| e.to_string())?;
+            std::fs::write(partial.join(format!("{}.cuts.json", map.as_str())), json)
+                .map_err(|e| format!("write cuts: {e}"))?;
+            let json = serde_json::to_string(b.passage_links()).map_err(|e| e.to_string())?;
+            std::fs::write(
+                partial.join(format!("{}.passages.json", map.as_str())),
+                json,
+            )
+            .map_err(|e| format!("write passages: {e}"))?;
+            {
+                let (faces, borders) = b.faces_bytes();
+                std::fs::write(partial.join(format!("{}.faces.bin", map.as_str())), faces)
+                    .and_then(|_| {
+                        std::fs::write(
+                            partial.join(format!("{}.borders.bin", map.as_str())),
+                            borders,
+                        )
+                    })
+                    .map_err(|e| format!("write faces: {e}"))?;
+            }
+        }
+        let (graph, mut stats) = b.finish();
+        let bytes = graph.to_bytes();
+        stats.bytes = bytes.len();
+        std::fs::write(graph_path(&partial, map), &bytes)
+            .map_err(|e| format!("write {} graph: {e}", map.as_str()))?;
+        // The ground above the spiritsprings, on the graph as it is read
+        // back (its positions are rounded in the file), and not a cave's
+        // under the land.
+        let mut graph = Graph::from_bytes(&bytes)?;
+        graph.set_inside(
+            stats
+                .legacy
+                .iter()
+                .filter(|(name, _)| {
+                    BlockId::parse(name).is_some_and(|b| Layer::of(b, None) == Layer::Dungeon)
+                })
+                .map(|(_, r)| *r)
+                .collect(),
+        );
+        graph.place_springs(&mut springs);
+        maps.insert(map.as_str().to_string(), stats);
+    }
+    links.extend(springs.iter().flat_map(Spring::links));
+    let json = serde_json::to_string_pretty(&links).map_err(|e| e.to_string())?;
+    std::fs::write(partial.join(LINKS_FILE), json).map_err(|e| format!("write links: {e}"))?;
+    let json = serde_json::to_string(&springs).map_err(|e| e.to_string())?;
+    std::fs::write(partial.join(SPRINGS_FILE), json).map_err(|e| format!("write springs: {e}"))?;
+    let mut link_kinds = BTreeMap::new();
+    for l in &links {
+        *link_kinds.entry(l.kind.as_str().to_string()).or_default() += 1;
+    }
+    let manifest = PathManifest {
+        format: PATHS_FORMAT,
+        fingerprint: fp.to_string(),
+        cell_m: CELL_M,
+        maps,
+        conversions: mapper.rows().to_vec(),
+        skipped,
+        passages: passages.len(),
+        passage_error,
+        links: link_kinds,
+        build_seconds: started.elapsed().as_secs_f32(),
+    };
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    std::fs::write(partial.join(MANIFEST), json).map_err(|e| format!("write manifest: {e}"))?;
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("replace {}: {e}", dir.display()))?;
+    }
+    std::fs::rename(&partial, dir).map_err(|e| format!("rename paths folder: {e}"))?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navmesh::tests::{TestFace, navmesh_hkx, two_squares};
+
+    fn mesh(hkx: &[u8]) -> NavMesh {
+        NavMesh::read(hkx).unwrap()
+    }
+
+    /// A strip of `n` squares of `size` metres along x from `x0`, at
+    /// height `y`, in block-local metres.
+    fn strip(x0: f32, z0: f32, n: usize, size: f32, y: f32) -> NavMesh {
+        let mut verts = Vec::new();
+        for i in 0..=n {
+            let x = x0 + i as f32 * size;
+            verts.push([x, y, z0]);
+            verts.push([x, y, z0 + size]);
+        }
+        let faces: Vec<TestFace> = (0..n)
+            .map(|i| {
+                let v = (2 * i) as u32;
+                TestFace {
+                    // Counter-clockwise seen from above: (x,z) (x+s,z) (x+s,z+s) (x,z+s).
+                    verts: vec![v, v + 2, v + 3, v + 1],
+                    across: vec![
+                        None,
+                        (i + 1 < n).then_some(i as u32 + 1),
+                        None,
+                        i.checked_sub(1).map(|j| j as u32),
+                    ],
+                    user: vec![],
+                }
+            })
+            .collect();
+        mesh(&navmesh_hkx(&verts, &faces))
+    }
+
+    fn grid_block(x: u8, z: u8) -> Placement {
+        Placement {
+            block: BlockId::from_parts(60, x, z, 0),
+            offset: [x as f32 * 256.0, 0.0, z as f32 * 256.0],
+            grid: true,
+        }
+    }
+
+    #[test]
+    fn an_open_castles_ledges_join_like_a_legacy_blocks() {
+        // The land's strip and, 1 m past its end and 1.5 m lower, a
+        // castle's ledge on the same tile: no seam, no passage.
+        let build = |areas: &[OpenArea]| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+            b.add_open_areas(areas);
+            b.add_block(
+                &grid_block(40, 40),
+                &[
+                    strip(-48.0, 0.0, 8, 8.0, 50.0),
+                    strip(17.0, 0.0, 2, 8.0, 48.5),
+                ],
+            );
+            b.finish()
+        };
+        let reaches = |(g, _): &(Graph, MapStats)| {
+            let (mut west, mut east) = (g.position(0), g.position(0));
+            for n in 0..g.node_count() as u32 {
+                let p = g.position(n);
+                if p[0] < west[0] {
+                    west = p;
+                }
+                if p[0] > east[0] {
+                    east = p;
+                }
+            }
+            g.find(west, true, [east[0], east[1]], Some(east[2]))
+                .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
+        };
+        let castle = |radius_m: f32| OpenArea {
+            map: MapName::Overworld,
+            at: to_point([40.0 * 256.0, 50.0, 40.0 * 256.0]),
+            radius_m,
+            height_m: 80.0,
+        };
+        // Outside any castle the land's gaps are not looked at.
+        assert!(!reaches(&build(&[])));
+        // Far from the ledge: still not.
+        let far = OpenArea {
+            at: to_point([40.0 * 256.0 + 500.0, 50.0, 40.0 * 256.0]),
+            ..castle(100.0)
+        };
+        assert!(!reaches(&build(&[far])));
+        // In the castle's area: the drop onto the ledge is joined.
+        let built = build(&[castle(200.0)]);
+        assert!(reaches(&built));
+        assert!(built.1.drops + built.1.steps >= 1);
+        // Another map's castle does not count.
+        let dlc = OpenArea {
+            map: MapName::Dlc,
+            ..castle(200.0)
+        };
+        assert!(!reaches(&build(&[dlc])));
+    }
+
+    #[test]
+    fn ways_listed_by_hand_join_the_nodes_nearest_their_ends() {
+        // Two strips 3 m apart at the same height (a seam the meshes
+        // leave), a third 10 m lower (a drop), a fourth far away.
+        let build = |joins: &[Join]| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+            b.add_block(
+                &grid_block(40, 40),
+                &[
+                    strip(-48.0, 0.0, 8, 8.0, 50.0),
+                    strip(19.0, 0.0, 2, 8.0, 50.0),
+                    strip(38.0, 0.0, 2, 8.0, 40.0),
+                ],
+            );
+            b.add_joins(joins);
+            b.finish()
+        };
+        let (plain, stats) = build(&[]);
+        assert_eq!(stats.joins, 0);
+        let px = |x: f32, h: f32| {
+            let g = [40.0 * 256.0 + x, h, 40.0 * 256.0 + 4.0];
+            to_point(g)
+        };
+        // The start: only the first strip within reach.
+        let from = px(-44.0, 50.0);
+        let to = px(50.0, 40.0);
+        assert!(plain.find(from, true, [to[0], to[1]], Some(40.0)).is_err());
+        let joins = [
+            Join::plain(MapName::Overworld, px(15.0, 50.0), px(20.0, 50.0), true),
+            Join::plain(MapName::Overworld, px(34.0, 50.0), px(39.0, 40.0), false),
+            // No ground at its far end: left out.
+            Join::plain(MapName::Overworld, px(34.0, 50.0), px(120.0, 50.0), true),
+            // Another map's.
+            Join::plain(MapName::Underground, px(15.0, 50.0), px(39.0, 40.0), true),
+        ];
+        let (g, stats) = build(&joins);
+        assert_eq!(stats.joins, 2);
+        assert_eq!(g.edge_count(), plain.edge_count() + 3);
+        // Across the seam and down the drop (the seam is two edges, the
+        // drop one: it is not climbed).
+        let there = g.find(from, true, [to[0], to[1]], Some(40.0)).unwrap();
+        assert!((there.points.last().unwrap()[2] - 40.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn faces_of_a_cell_make_one_node() {
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        // 16 squares of 2 m: 32 m, four cells of 8 m.
+        b.add_block(&grid_block(42, 36), &[strip(0.0, 0.0, 16, 2.0, 5.0)]);
+        let (g, stats) = b.finish();
+        assert_eq!(stats.faces, 16);
+        assert_eq!(g.node_count(), 4);
+        // A chain: 3 links, both ways.
+        assert_eq!(g.edge_count(), 6);
+        // Nodes lie on face centres, on the map image (block 42, 36: its
+        // centre is pixel (14·256 + 128, 28·256 + 128)).
+        let p = g.position(0);
+        assert!((p[2] - 5.0).abs() < 1e-3);
+        assert!((p[0] - (14.0 * 256.0 + 128.0 + 3.0)).abs() < 1.01, "{p:?}");
+    }
+
+    #[test]
+    fn user_edges_one_way_and_the_blocked_direction_dropped() {
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 1.0);
+        b.add_block(&grid_block(42, 36), &[mesh(&two_squares())]);
+        let (g, _) = b.finish();
+        // Cells of 1 m: each square its own node; joined both ways by the
+        // shared edge anyway. The user edge back (blocked) adds nothing.
+        assert_eq!(g.node_count(), 2);
+        assert_eq!(g.edge_count(), 2);
+        let f = g.find(
+            g.position(0),
+            true,
+            [g.position(1)[0], g.position(1)[1]],
+            None,
+        );
+        assert!(f.is_ok());
+    }
+
+    #[test]
+    fn blocks_are_stitched_at_their_borders() {
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        // Block 42 ends at its east border (+128); block 43 starts at its
+        // west border (−128), with a slightly different subdivision.
+        b.add_block(&grid_block(42, 36), &[strip(96.0, 0.0, 8, 4.0, 0.0)]);
+        b.add_block(&grid_block(43, 36), &[strip(-128.0, 0.0, 10, 3.2, 0.3)]);
+        let (g, stats) = b.finish();
+        assert!(stats.seams >= 1, "{stats:?}");
+        let from = g.position(0);
+        let last = g.position(g.node_count() as u32 - 1);
+        let f = g.find(from, true, [last[0], last[1]], None).unwrap();
+        assert!(f.length_m > 50.0);
+        // Not at another height: no seam.
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        b.add_block(&grid_block(42, 36), &[strip(96.0, 0.0, 8, 4.0, 0.0)]);
+        b.add_block(&grid_block(43, 36), &[strip(-128.0, 0.0, 10, 3.2, 5.0)]);
+        assert_eq!(b.finish().1.seams, 0);
+        // Not on the border: blocks never meet.
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        b.add_block(&grid_block(42, 36), &[strip(0.0, 0.0, 8, 4.0, 0.0)]);
+        b.add_block(&grid_block(43, 36), &[strip(-128.0, 0.0, 10, 3.2, 0.0)]);
+        assert_eq!(b.finish().1.seams, 0);
+    }
+
+    #[test]
+    fn a_legacy_dungeon_lying_on_the_land_joins_it_where_their_faces_overlap() {
+        // The land: block 42, local x −124..−24 (a strip of 2 m squares,
+        // its west end out of the path start's reach of the dungeon).
+        // The dungeon's frame puts its strip over the land's last 10 m
+        // (no shared border edge), 0.4 m higher; then 20 m beyond it.
+        let dungeon = |dy: f32| Placement {
+            block: BlockId::from_parts(10, 0, 0, 0),
+            offset: [42.0 * 256.0 - 34.0, dy, 36.0 * 256.0 + 0.5],
+            grid: false,
+        };
+        let build = |dy: f32| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+            b.add_block(&dungeon(dy), &[strip(0.0, 0.0, 15, 2.0, 0.0)]);
+            b.add_block(&grid_block(42, 36), &[strip(-124.0, 0.0, 50, 2.0, 0.0)]);
+            b.finish()
+        };
+        let (g, stats) = build(0.4);
+        assert!(stats.overlaps >= 1, "{stats:?}");
+        assert_eq!(stats.seams, 0, "{stats:?}");
+        let west = (0..g.node_count() as u32)
+            .map(|n| g.position(n))
+            .min_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let east = (0..g.node_count() as u32)
+            .map(|n| g.position(n))
+            .max_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let f = g.find(west, true, [east[0], east[1]], None).unwrap();
+        assert!(f.length_m > 110.0, "{}", f.length_m);
+        // A floor 3 m above the land (a bridge, a storey): not the same ground.
+        let (g, stats) = build(3.0);
+        assert_eq!(stats.overlaps, 0, "{stats:?}");
+        // The path ends on the land, short of the dungeon's far end.
+        if let Ok(f) = g.find(west, true, [east[0], east[1]], None) {
+            let end = f.points.last().unwrap();
+            assert!(east[0] - end[0] > 10.0, "{end:?} {east:?}");
+        }
+    }
+
+    #[test]
+    fn passages_join_the_pieces_around_them() {
+        // Two strips of twenty 2 m squares (cells of 1 m: a node each),
+        // 4 m apart along x; `upper` lifts the second one.
+        let at = |x: f32, y: f32| [42.0 * 256.0 + x, y, 36.0 * 256.0 + 1.0];
+        let build = |upper: f32, second: usize, passages: &[Passage]| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 1.0);
+            b.add_block(
+                &grid_block(42, 36),
+                &[
+                    strip(0.0, 0.0, 20, 2.0, 0.0),
+                    strip(44.0, 0.0, second, 2.0, upper),
+                ],
+            );
+            b.add_passages(passages);
+            b.finish()
+        };
+        let reaches = |(g, _): &(Graph, MapStats)| {
+            let east = (0..g.node_count() as u32)
+                .map(|n| g.position(n))
+                .max_by(|a, b| a[0].total_cmp(&b[0]))
+                .unwrap();
+            g.find(g.position(0), true, [east[0], east[1]], None)
+                .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
+        };
+        let fog = |x: f32, y: f32| Passage {
+            map: MapName::Overworld,
+            kind: PassageKind::Fog,
+            at: at(x, y),
+        };
+        assert!(!reaches(&build(0.0, 20, &[])));
+        // A fog gate in the gap joins them, once.
+        let built = build(0.0, 20, &[fog(42.0, 0.0)]);
+        assert!(reaches(&built));
+        assert_eq!(built.1.passages.get("fog"), Some(&1));
+        // Not one of another map, nor one 5 m above the floor, nor one
+        // 10 m away.
+        let dlc = Passage {
+            map: MapName::Dlc,
+            ..fog(42.0, 0.0)
+        };
+        assert!(!reaches(&build(0.0, 20, &[dlc])));
+        assert!(!reaches(&build(0.0, 20, &[fog(42.0, 5.0)])));
+        assert!(!reaches(&build(0.0, 20, &[fog(52.0 + 10.0, 0.0)])));
+        // A piece of a few nodes (a table top) is left out.
+        assert!(!reaches(&build(0.0, 5, &[fog(42.0, 0.0)])));
+        // A ladder joins the floor 10 m up; a doorway's passage would not.
+        let ladder = Passage {
+            kind: PassageKind::Ladder,
+            ..fog(42.0, 0.0)
+        };
+        assert!(reaches(&build(10.0, 20, &[ladder])));
+        assert!(!reaches(&build(10.0, 20, &[fog(42.0, 0.0)])));
+        // A ladder up to a ledge of a few nodes (a tower's top): left out
+        // on the land, kept in an open world's castle (stage 50e).
+        let ladder = [ladder];
+        let castle = |x: f32| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 1.0);
+            b.add_open_areas(&[OpenArea {
+                map: MapName::Overworld,
+                at: to_point(at(x, 0.0)),
+                radius_m: 60.0,
+                height_m: 80.0,
+            }]);
+            b.add_block(
+                &grid_block(42, 36),
+                &[
+                    strip(0.0, 0.0, 20, 2.0, 0.0),
+                    strip(44.0, 0.0, 3, 2.0, 10.0),
+                ],
+            );
+            b.add_passages(&ladder);
+            b.finish()
+        };
+        let up = |(g, _): &(Graph, MapStats)| {
+            let ends = |east: bool| {
+                (0..g.node_count() as u32)
+                    .map(|n| g.position(n))
+                    .max_by(|a, b| {
+                        let o = a[0].total_cmp(&b[0]);
+                        if east { o } else { o.reverse() }
+                    })
+                    .unwrap()
+            };
+            let (west, east) = (ends(false), ends(true));
+            g.find(west, true, [east[0], east[1]], Some(east[2]))
+                .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
+        };
+        assert!(!up(&build(10.0, 3, &ladder)));
+        assert!(up(&castle(40.0)));
+        assert!(!up(&castle(400.0)));
+    }
+
+    #[test]
+    fn by_face_a_passage_and_a_way_join_the_ground_at_them_in_wide_cells() {
+        // Two strips of 2 m squares with 4 m between them at x 30..34, in
+        // cells of 16 m: the nodes of the cells at the gap lie 9 m from
+        // its middle, their faces 3 m.
+        let at = |x: f32| [42.0 * 256.0 + x, 0.0, 36.0 * 256.0 + 1.0];
+        let build = |by_face: bool, passages: &[Passage], joins: &[Join]| {
+            let mut b = MapGraphBuilder::new(MapName::Dlc, 16.0);
+            b.passages_by_face(by_face);
+            b.add_passages(passages);
+            b.add_joins(joins);
+            b.add_block(
+                &grid_block(42, 36),
+                &[
+                    strip(-370.0, 0.0, 200, 2.0, 0.0),
+                    strip(34.0, 0.0, 200, 2.0, 0.0),
+                ],
+            );
+            b.finish()
+        };
+        let reaches = |(g, _): &(Graph, MapStats)| {
+            let (mut west, mut east) = (g.position(0), g.position(0));
+            for n in 0..g.node_count() as u32 {
+                let p = g.position(n);
+                if p[0] < west[0] {
+                    west = p;
+                }
+                if p[0] > east[0] {
+                    east = p;
+                }
+            }
+            g.find(west, true, [east[0], east[1]], None)
+                .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
+        };
+        let fog = [Passage {
+            map: MapName::Dlc,
+            kind: PassageKind::Fog,
+            at: at(32.0),
+        }];
+        assert!(!reaches(&build(true, &[], &[])));
+        assert!(!reaches(&build(false, &fog, &[])));
+        let built = build(true, &fog, &[]);
+        assert!(reaches(&built));
+        assert_eq!(built.1.passages.get("fog"), Some(&1));
+        // A way listed by hand with its ends on the two last faces: by
+        // node both ends are nearest the same node or none (left out),
+        // by face each end has the node of its face.
+        let way = [Join::plain(
+            MapName::Dlc,
+            to_point(at(29.0)),
+            to_point(at(35.0)),
+            true,
+        )];
+        let built = build(true, &[], &way);
+        assert_eq!(built.1.joins, 1);
+        assert!(reaches(&built));
+        assert!(built.1.joins_off.is_empty());
+        assert!(built.1.joins_dead.is_empty());
+        // By node the ends land on the nodes 9 m from them: reported.
+        let built = build(false, &[], &way);
+        assert_eq!(built.1.joins_off.len(), 1, "{:?}", built.1.joins_off);
+        // A way whose two ends find the same node joins nothing.
+        let same = [Join::plain(
+            MapName::Dlc,
+            to_point(at(35.0)),
+            to_point(at(35.5)),
+            true,
+        )];
+        let built = build(true, &[], &same);
+        assert_eq!(built.1.joins_dead.len(), 1, "{:?}", built.1.joins_dead);
+    }
+
+    #[test]
+    fn a_legacy_dungeon_joins_the_land_around_it_and_its_pieces_join() {
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        // The dungeon's frame is 1000 m east of block 42's; two pieces
+        // that meet at local x = 10, the second running on to x = 30.
+        let dungeon = Placement {
+            block: BlockId::from_parts(10, 0, 0, 0),
+            offset: [42.0 * 256.0 + 1000.0, 0.0, 36.0 * 256.0],
+            grid: false,
+        };
+        b.add_block(
+            &dungeon,
+            &[strip(0.0, 0.0, 5, 2.0, 0.0), strip(10.0, 0.0, 10, 2.0, 0.0)],
+        );
+        // The land: in block 46 (offset 46·256 = 42·256 + 1024), from local
+        // x = −24 (global 42·256 + 1000 + 0) westward... it ends where the
+        // dungeon starts: global x 42·256 + 1000 is local −24 of block 46.
+        b.add_block(&grid_block(46, 36), &[strip(-64.0, 0.0, 20, 2.0, 0.0)]);
+        let (g, stats) = b.finish();
+        assert!(stats.seams >= 2, "{stats:?}");
+        // From the land's west end to the dungeon's far end.
+        let land_start = (0..g.node_count() as u32)
+            .map(|n| g.position(n))
+            .min_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let far = (0..g.node_count() as u32)
+            .map(|n| g.position(n))
+            .max_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let f = g.find(land_start, true, [far[0], far[1]], None).unwrap();
+        assert!(f.length_m > 60.0 && f.length_m < 80.0, "{}", f.length_m);
+    }
+
+    #[test]
+    fn a_legacy_dungeons_meshes_join_at_steps_and_drops_between_them() {
+        // Stage 50b: three meshes of a castle whose borders do not meet:
+        // a hall (x 0..20, 5 m up), a room a step up beyond a 1 m gap
+        // (x 21..41, 5.6 m), and a yard 5 m under the hall's west end
+        // beyond a 1 m gap (x −21..−1, 0 m).
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 2.0);
+        let castle = Placement {
+            block: BlockId::from_parts(10, 0, 0, 0),
+            offset: [42.0 * 256.0, 0.0, 36.0 * 256.0],
+            grid: false,
+        };
+        b.add_block(
+            &castle,
+            &[
+                strip(0.0, 0.0, 10, 2.0, 5.0),
+                strip(21.0, 0.0, 10, 2.0, 5.6),
+                strip(-21.0, 0.0, 10, 2.0, 0.0),
+            ],
+        );
+        let (g, stats) = b.finish();
+        assert!(stats.steps >= 1 && stats.drops >= 1, "{stats:?}");
+        let at = |x: f32| {
+            let n = (0..g.node_count() as u32)
+                .min_by(|&a, &b| {
+                    let d = |n: u32| (g.position(n)[0] - (42.0 * 256.0 + x)).abs();
+                    d(a).total_cmp(&d(b))
+                })
+                .unwrap();
+            g.position(n)
+        };
+        let (hall, room, yard) = (at(10.0), at(31.0), at(-11.0));
+        let go = |a: [f32; 3], b: [f32; 3]| g.find(a, true, [b[0], b[1]], Some(b[2]));
+        // The step: both ways.
+        assert!(go(hall, room).is_ok() && go(room, hall).is_ok());
+        // The drop: down only (an edge from the hall to the yard, none
+        // back up).
+        assert!(go(hall, yard).is_ok());
+        let up = |a: u32, b: u32| g.position(a)[2] < 1.0 && g.position(b)[2] > 4.0;
+        let edges = |up_: &dyn Fn(u32, u32) -> bool| {
+            (0..g.node_count() as u32).any(|a| g.edges(a).iter().any(|&b| up_(a, b)))
+        };
+        assert!(edges(&|a, b| up(b, a)));
+        assert!(!edges(&up));
+    }
+
+    #[test]
+    fn a_ladder_the_scripts_name_reaches_as_far_as_a_ladder() {
+        // A floor at 0 m with the ladder's asset on it, a ledge 30 m
+        // below it and ground 100 m below it, all under the asset.
+        assert_eq!(
+            reach_of(PassageKind::ScriptLadder),
+            (SHAFT_R, LADDER_UP, LADDER_UP)
+        );
+        let build = |kind: PassageKind| {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 1.0);
+            b.add_block(
+                &grid_block(42, 36),
+                &[
+                    strip(0.0, 0.0, 30, 2.0, 0.0),
+                    strip(0.0, 0.0, 30, 2.0, -30.0),
+                    strip(0.0, 0.0, 30, 2.0, -100.0),
+                ],
+            );
+            b.add_passages(&[Passage {
+                map: MapName::Overworld,
+                kind,
+                at: [42.0 * 256.0 + 1.0, 0.0, 36.0 * 256.0 + 1.0],
+            }]);
+            b.finish().0
+        };
+        let joined = |g: &Graph, low: f32| {
+            (0..g.node_count() as u32).any(|a| {
+                g.position(a)[2] > -1.0
+                    && g.edges(a)
+                        .iter()
+                        .any(|&b| (g.position(b)[2] - low).abs() < 1.0)
+            })
+        };
+        let g = build(PassageKind::ScriptLadder);
+        assert!(joined(&g, -30.0));
+        assert!(!joined(&g, -100.0));
+        // A lift reaches the ground far below.
+        let g = build(PassageKind::Lift);
+        assert!(joined(&g, -100.0) || joined(&g, -30.0));
+    }
+
+    #[test]
+    fn the_plan_places_grid_blocks_and_converted_dungeons() {
+        let mapper = WorldMapper::new(vec![LegacyConv {
+            src: (10, 0, 0),
+            src_pos: [0.0, 0.0, 0.0],
+            dst: (60, 39, 39),
+            dst_pos: [387.383, 273.608, -282.331],
+        }]);
+        let p = plan(&mapper, false);
+        assert!(p.iter().all(|p| p.0 != MapName::Dlc));
+        // Ashen Leyndell has a row, but only Leyndell is placed.
+        let leyndell = |b: u8| LegacyConv {
+            src: (11, b, 0),
+            src_pos: [0.0; 3],
+            dst: (60, 45, 52),
+            dst_pos: [0.0; 3],
+        };
+        let both = WorldMapper::new(vec![leyndell(0), leyndell(5)]);
+        let names: Vec<String> = plan(&both, false)
+            .into_iter()
+            .filter(|p| !p.2.grid)
+            .map(|p| p.1)
+            .collect();
+        assert_eq!(names, ["/map/m11/m11_00_00_00/m11_00_00_00.nvmhktbnd.dcx"]);
+        // Stormveil first (legacy before grid), then 100 × 100 candidates.
+        assert_eq!(p[0].1, "/map/m10/m10_00_00_00/m10_00_00_00.nvmhktbnd.dcx");
+        assert!((p[0].2.offset[0] - (39.0 * 256.0 + 387.383)).abs() < 1e-2);
+        assert_eq!(p.len(), 1 + 100 * 100);
+        assert_eq!(plan(&mapper, true).len(), 1 + 2 * 100 * 100);
+    }
+
+    #[test]
+    fn seams_need_parallel_overlapping_edges() {
+        let s = |a: [f32; 3], b: [f32; 3]| Seg {
+            a,
+            b,
+            node: 0,
+            owner: 0,
+        };
+        let p = s([0.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        assert!(seam(&p, &s([1.0, 0.1, 0.1], [3.0, 0.0, 0.1])));
+        assert!(seam(&p, &s([3.0, 0.0, 0.0], [5.0, 0.0, 0.0])));
+        assert!(!seam(&p, &s([4.0, 0.0, 0.0], [6.0, 0.0, 0.0])));
+        assert!(!seam(&p, &s([1.0, 0.0, 1.0], [3.0, 0.0, 1.0])));
+        assert!(!seam(&p, &s([2.0, 0.0, -1.0], [2.0, 0.0, 1.0])));
+        assert!(!seam(&p, &s([1.0, 2.0, 0.0], [3.0, 2.0, 0.0])));
+    }
+
+    /// Research D's proof (docs/navigation-research.md): from the Church of
+    /// Elleh grace, 309 m north up the road (277 m straight) and 426 m east
+    /// into the Mistwood (372 m straight), over the full face graph. The
+    /// coarse graph must come close. Needs the five extracted binders in
+    /// `CODEX_NAVMESH_DIR` (scratch only, never in the repo).
+    #[test]
+    fn elleh_proof_if_given() {
+        let Some(dir) = std::env::var_os("CODEX_NAVMESH_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let started = Instant::now();
+        let cell = std::env::var("CODEX_CELL_M")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(CELL_M);
+        let mut b = MapGraphBuilder::new(MapName::Overworld, cell);
+        for (x, z) in [(42, 36), (43, 36), (41, 36), (42, 37), (42, 35)] {
+            let name = format!("m60_{x}_{z}_00");
+            let bnd = std::fs::read(dir.join(format!("m60/{name}/{name}.nvmhktbnd.dcx"))).unwrap();
+            let meshes: Vec<NavMesh> = read_binder(&bnd)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.1)
+                .collect();
+            b.add_block(&grid_block(x, z), &meshes);
+        }
+        let (g, stats) = b.finish();
+        let built = started.elapsed();
+        let px = |gx: f32, gz: f32| [gx - (28.0 * 256.0 - 128.0), (64.0 * 256.0 + 128.0) - gz];
+        let start = px(42.0 * 256.0 - 41.0, 36.0 * 256.0 + 79.0);
+        let east = px(43.0 * 256.0 + 60.0, 36.0 * 256.0 - 20.0);
+        let north = px(42.0 * 256.0 + 20.0, 37.0 * 256.0 + 90.0);
+        let from = [start[0], start[1], 120.0];
+        let t = Instant::now();
+        let e = g.find(from, true, east, None).unwrap();
+        let n = g.find(from, true, north, None).unwrap();
+        let searched = t.elapsed();
+        let bytes = g.to_bytes().len();
+        eprintln!(
+            "elleh: {stats:?}, {bytes} bytes, built in {built:?}; east {:.0} m ({} points), \
+             north {:.0} m ({} points), both in {searched:?}",
+            e.length_m,
+            e.points.len(),
+            n.length_m,
+            n.points.len()
+        );
+        if let Some(out) = std::env::var_os("CODEX_PATH_DUMP") {
+            let json = serde_json::json!({"east": e.points, "north": n.points});
+            std::fs::write(out, json.to_string()).unwrap();
+        }
+        assert!(stats.seams > 50, "{stats:?}");
+        assert!(
+            (e.length_m - 426.0).abs() < 0.12 * 426.0,
+            "east {}",
+            e.length_m
+        );
+        assert!(
+            (n.length_m - 309.0).abs() < 0.12 * 309.0,
+            "north {}",
+            n.length_m
+        );
+    }
+}

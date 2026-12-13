@@ -1,0 +1,53 @@
+# A `v*` tag builds both release zips with scripts/package.sh and attaches
+# them and their checksums to a draft GitHub Release, for the maintainer to
+# check and publish.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  WIN: x86_64-pc-windows-gnu
+  # package.sh's scratch folder: package-src, package-target, dist.
+  CODEX_SCRATCH: ${{ github.workspace }}/../scratch
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$WIN"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: MinGW (linker and windres for the Windows target)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: The tag matches the version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml version $v"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Build the zips
+        run: scripts/package.sh
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$CODEX_SCRATCH/dist"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Wayfarer’s Codex $VERSION" \
+            --notes "Wayfarer’s Codex $VERSION. Installation: see README.md. Check a download with its .sha256 file." \
+            "$d/wayfarers-codex-$VERSION-linux.zip" "$d/wayfarers-codex-$VERSION-linux.zip.sha256" \
+            "$d/wayfarers-codex-$VERSION-windows.zip" "$d/wayfarers-codex-$VERSION-windows.zip.sha256"

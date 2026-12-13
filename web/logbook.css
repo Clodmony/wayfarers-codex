@@ -1,0 +1,425 @@
+/* The logbook (stage 33b), after the approved design: a full view over the map below the header, the page's own
+   tokens; one column on phones. Classes are prefixed lb-. */
+
+/* The header: Logbook beside Explore; the map's own controls step aside
+   while the logbook is read. */
+.logbook-open { flex: none; display: inline-flex; align-items: center; gap: 7px; }
+.logbook-open svg { color: var(--accent); flex: none; }
+.logbook-open[aria-expanded="true"] { color: var(--accent); border-color: #995638; background: #ff875010; }
+body.lb-viewing .maptabs, body.lb-viewing .map-tools { visibility: hidden; }
+body.lb-viewing #panel-toggle { visibility: hidden; }
+main { position: relative; }
+
+.logbook { position: absolute; inset: 0; z-index: 1050; overflow: auto; overscroll-behavior: contain; background: var(--bg);
+  scroll-padding-top: 56px; scrollbar-width: thin; scrollbar-color: #53646b transparent; container: logbook / inline-size; }
+.lb-scroll-hold { position: absolute; top: 0; left: 0; width: 1px; visibility: hidden; pointer-events: none; }
+.logbook-inner { max-width: 1184px; margin: 0 auto; padding: 0 28px 20px; }
+@media (min-width: 1500px) { .logbook-inner { max-width: 1320px; } }
+.logbook h3 { font: 650 19px/1.25 var(--sans); color: var(--text); margin: 0; font-weight: 600; }
+.logbook h4 { font-size: 12px; font-weight: 600; margin: 0; }
+.logbook p { margin: 0; }
+.lb-small-label { color: var(--muted); font-size: 10px; font-weight: 650; letter-spacing: 0.1em; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+
+.lb-page-head { display: flex; gap: 20px; justify-content: space-between; align-items: center; padding: 28px 0 24px; }
+.lb-page-head h2 { font: 34px/1.2 Georgia, serif; margin: 5px 0 6px; letter-spacing: 0.005em; color: var(--text); text-transform: none; }
+.lb-page-head h2:focus { outline: none; }
+.lb-page-head p { color: var(--muted); font-size: 12px; }
+.lb-head-actions { display: flex; gap: 6px; align-items: center; }
+.lb-head-actions [aria-expanded="true"] { color: var(--accent); border-color: #995638; background: #ff875010; }
+
+.lb-section-nav { position: sticky; top: 0; z-index: 10; display: flex; gap: 22px; background: #111215f5; border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line); backdrop-filter: blur(10px); overflow-x: auto; scrollbar-width: thin; }
+.lb-section-nav a { display: block; flex: none; padding: 13px 0; color: var(--muted); text-decoration: none; font-size: 12px; border-bottom: 2px solid transparent; }
+.lb-section-nav a:hover, .lb-section-nav a:focus-visible { color: var(--accent); border-bottom-color: var(--accent); }
+.lb-note { display: flex; gap: 8px; align-items: center; padding: 16px 0; color: var(--muted); font-size: 11px; flex-wrap: wrap; }
+.lb-note .pill { margin-right: auto; }
+
+.lb-card { background: var(--panel); border: 1px solid var(--line); border-radius: 13px; padding: 22px; margin-bottom: 18px; min-width: 0; }
+.lb-overview-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.6fr); gap: 18px; margin-bottom: 18px; align-items: start; }
+.lb-two-columns { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 18px; margin-bottom: 18px; align-items: start; }
+.lb-overview-grid > .lb-card, .lb-two-columns > .lb-card { margin-bottom: 0; }
+.lb-overview-grid:has(> .lb-card[hidden]), .lb-two-columns:has(> .lb-card[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.lb-overview-grid:not(:has(> .lb-card:not([hidden]))), .lb-two-columns:not(:has(> .lb-card:not([hidden]))) { margin-bottom: 0; }
+.lb-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
+.lb-section-heading h3 { margin-top: 4px; }
+.lb-section-heading > span { flex: none; font-size: 11px; }
+.lb-section-description { color: var(--muted); font-size: 12px; margin: -5px 0 18px !important; }
+.lb-table-note { font-size: 10px; color: var(--muted); margin-top: 12px !important; }
+
+/* The character. */
+.lb-character { padding: 0; overflow: hidden; }
+.lb-character-intro { background: var(--panel); padding: 22px; border-bottom: 1px solid var(--line); }
+.lb-character-name { display: flex; gap: 12px; align-items: center; margin: 12px 0 15px; }
+.lb-sigil { display: grid; place-items: center; width: 48px; height: 48px; flex: none; border: 1px solid #695c4e; background: #ff875008;
+  color: var(--accent); font: 30px Georgia, serif; border-radius: 50%; }
+.lb-character-name h3 { font-size: 29px; overflow-wrap: anywhere; }
+.lb-character-name p { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.lb-level-runes { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.lb-level-runes > div { display: flex; align-items: baseline; gap: 7px; }
+.lb-level-runes strong { font-size: 23px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lb-level-runes span { font-size: 11px; color: var(--muted); }
+
+/* The character card (stage 52): the equipped gear as a figure beside the
+   name, above it where the card is narrow. */
+.lb-character { container-type: inline-size; }
+.lb-hero { display: flex; gap: 14px; justify-content: space-between; align-items: flex-start; }
+.lb-hero-text { flex: 1; min-width: 0; }
+.lb-figure { --slot: 60px; --icon: 56px; --small: 42px; --gap: 6px; flex: none; display: grid; grid-template-columns: repeat(3, var(--slot));
+  grid-template-areas: "right armour left" "talismans talismans talismans"; justify-content: center; gap: var(--gap); margin-top: 8px; }
+.lb-figure[hidden] { display: none; }
+.lb-fig-col { display: flex; flex-direction: column; gap: var(--gap); }
+.lb-fig-right { grid-area: right; }
+.lb-fig-armour { grid-area: armour; }
+.lb-fig-left { grid-area: left; }
+.lb-fig-caption { color: #d7d5da; font-size: 9px; font-weight: 650; letter-spacing: 0.1em; line-height: 12px; text-align: center;
+  text-transform: uppercase; text-shadow: 0 1px 4px #000; }
+.lb-fig-talismans { grid-area: talismans; display: flex; justify-content: center; gap: var(--gap); padding-top: var(--gap);
+  border-top: 1px solid var(--line); }
+.logbook .lb-slot { display: grid; place-items: center; flex: none; width: var(--slot); height: var(--slot); min-height: 0; padding: 0;
+  border: 1px solid var(--line); border-radius: 9px; background: #0c151bd9; }
+.logbook button.lb-slot:hover, .logbook button.lb-slot:focus-visible { border-color: var(--accent); background: #0c151b; }
+.logbook .lb-fig-talismans .lb-slot { --slot: var(--small); --icon: calc(var(--small) - 4px); }
+.logbook .lb-slot.held { border-color: var(--accent); background: #2a1a14e6; box-shadow: 0 0 0 1px var(--accent), 0 0 12px #ff875059; }
+.logbook .lb-slot.empty { border-style: dashed; border-color: #53646b; background: #0c151b73; }
+.logbook .lb-slot.empty.held { border-color: var(--accent); }
+.lb-slot-icon { width: var(--icon); height: var(--icon); object-fit: contain; }
+.lb-slot-mark { color: var(--muted); font-size: 18px; }
+.lb-slot-name { color: var(--muted); font-size: 9px; line-height: 1.2; text-align: center; padding: 0 2px; }
+.lb-fig-talismans .lb-slot-name { font-size: 7px; }
+@container (max-width: 389px) {
+  .lb-hero { flex-direction: column-reverse; align-items: stretch; }
+  .lb-hero .lb-character-name { margin-top: 8px; }
+}
+.lb-character-details { padding: 16px 22px 18px; }
+.lb-attributes { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 24px; margin: 11px 0 16px; }
+.lb-attribute { display: flex; align-items: center; gap: 10px; justify-content: space-between; color: var(--muted); font-size: 11px; }
+.lb-attribute strong { color: var(--text); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lb-equipment { border-top: 1px solid var(--line); padding-top: 5px; }
+.lb-equipment summary { font-size: 12px; padding: 8px 0; }
+.lb-equipment dl { display: grid; grid-template-columns: 85px 1fr; gap: 8px; font-size: 11px; margin: 6px 0 0; align-items: start; }
+.lb-equipment dt { color: var(--muted); padding-top: 5px; }
+.lb-equipment dd { margin: 0; word-break: normal; }
+.lb-equipment > .muted { font-size: 10px; margin: 12px 0 0; }
+.lb-chips-row { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+/* Like the Quests tab's reward chips (stage 34). */
+.lb-item-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 28px; padding: 2px 9px 2px 3px;
+  border: 1px solid var(--line); border-radius: 999px; background: #0c151b; color: var(--text); font-size: 12px; line-height: 1.2; text-align: left; }
+.lb-item-chip:hover, .lb-item-chip:focus-visible { border-color: var(--accent); background: #0c151b; }
+.lb-item-chip .list-icon { flex: none; width: 20px; height: 20px; border-radius: 50%; }
+.lb-item-chip .swatch { flex: none; width: 10px; height: 10px; margin: 0 5px; border-radius: 50%; background: #53646b; }
+.lb-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* The totals. */
+.lb-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 -7px 15px; }
+.lb-stat { padding: 12px 10px; border-bottom: 1px solid #35444b80; }
+.lb-stat strong { display: block; font-size: 29px; font-weight: 500; line-height: 1.2; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+.lb-stat strong.deaths { color: var(--bad); }
+.lb-stat span { display: block; color: var(--muted); font-size: 11px; margin-top: 5px; }
+.lb-distance-row { display: flex; gap: 24px; flex-wrap: wrap; padding: 0 3px 15px; color: var(--muted); font-size: 11px; }
+.lb-distance-row strong { color: var(--text); font-size: 14px; font-weight: 500; margin-right: 5px; }
+.lb-exploration { padding-top: 12px; border-top: 1px solid var(--line); }
+.lb-explored-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 9px; }
+.lb-progress-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--muted); margin-bottom: 6px; }
+.lb-progress-label strong { color: var(--text); font-weight: 500; font-size: 12px; }
+.lb-progress { display: block; height: 3px; border-radius: 2px; overflow: hidden; background: var(--line); }
+.lb-progress > span { display: block; height: 100%; background: var(--accent); }
+
+/* Regions and bosses. */
+.lb-region-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 15px 0 10px; }
+.lb-region-heading label { font-size: 11px; color: var(--muted); }
+.lb-region-heading select { min-height: 30px; font-size: 11px; padding: 3px 5px; margin-left: 5px; }
+.lb-table-wrap { overflow-x: auto; }
+.logbook table { border-collapse: collapse; width: 100%; font-size: 11px; font-variant-numeric: tabular-nums; }
+.logbook th { text-align: right; font-size: 10px; color: var(--muted); font-weight: 500; padding: 8px 5px; border-bottom: 1px solid var(--line); }
+.logbook td { padding: 11px 5px; text-align: right; border-bottom: 1px solid #35444b80; }
+.logbook th:first-child, .logbook td:first-child { text-align: left; padding-left: 0; }
+.logbook th:last-child, .logbook td:last-child { padding-right: 0; }
+.lb-region-name { width: 43%; font-weight: 500 !important; color: var(--text) !important; font-size: 11px !important; }
+.lb-region-name small { display: block; color: var(--muted); font-size: 10px; margin-top: 3px; font-weight: 400; }
+.lb-show-more { margin-top: 10px; }
+.lb-boss-list { list-style: none; padding: 0; margin: 0; }
+.lb-boss-list li { border-bottom: 1px solid #35444b80; padding: 10px 0; }
+.lb-boss-row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.lb-boss-name { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+button.lb-boss-name { min-height: 0; flex: 0 1 auto; color: var(--text); }
+.lb-boss-tries { flex: none; font-size: 11px; }
+.lb-boss-tries strong { color: var(--accent); font-weight: 600; }
+.lb-boss-meta { font-size: 10px; color: var(--muted); margin-top: 4px !important; }
+.logbook .success { color: var(--ok); }
+.logbook .pending { color: var(--warn); }
+
+/* Charts. */
+.lb-chart-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
+.lb-chart { min-width: 0; margin: 0; position: relative; }
+.lb-chart + .lb-chart:not(.lb-heat) { border-left: 1px solid var(--line); padding-left: 22px; }
+.lb-chart-grid > .lb-chart:not([hidden]):first-child { border-left: 0; padding-left: 0; }
+.lb-chart.lb-heat { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 18px; }
+.lb-chart figcaption { margin-bottom: 8px; }
+.lb-chart figcaption strong { display: block; font-size: 12px; font-weight: 500; }
+.lb-chart figcaption span { color: var(--muted); font-size: 10px; }
+.lb-chart svg { display: block; max-width: 100%; overflow: visible; touch-action: pan-y; }
+.lb-tick { fill: var(--muted); font: 10px system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.lb-grid { stroke: var(--line); stroke-dasharray: 3 4; }
+.lb-axis { stroke: #53646b; }
+.lb-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.lb-mark { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; outline: none; }
+.lb-mark:focus-visible { stroke: var(--text); stroke-width: 2; }
+.lb-end-label { fill: var(--text); font: 600 11px system-ui, sans-serif; }
+.lb-hair { stroke: #c3cdd0; stroke-width: 1; }
+.lb-bar { fill: var(--bad); opacity: 0.85; outline: none; }
+.lb-bar.zero { opacity: 0.5; }
+.lb-bar:hover, .lb-bar:focus-visible { opacity: 1; }
+.lb-hit { fill: transparent; }
+.lb-chart-tip { position: absolute; z-index: 5; pointer-events: none; white-space: nowrap; padding: 5px 9px; border-radius: 6px;
+  background: #191a1ef5; border: 1px solid #657079; color: var(--text); font-size: 12px; box-shadow: var(--shadow); }
+.lb-values { font-size: 11px; }
+.lb-values summary { padding: 8px 0; }
+.lb-values table { font-size: 10px; }
+.lb-chart-empty { min-height: 140px; display: grid; align-content: center; }
+/* Kills (stage 35): the total beside the kinds, each with a bar and its regions. */
+.lb-kills-grid { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 22px; align-items: start; }
+.lb-kills-total { display: flex; flex-direction: column; gap: 5px; padding: 12px 0; border-right: 1px solid #35444b80; }
+.lb-kills-total strong { font-size: 29px; font-weight: 500; line-height: 1.2; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; color: var(--accent); }
+.lb-kills-total > span:not(.pill) { color: var(--muted); font-size: 11px; }
+.lb-kills-total .pill { align-self: flex-start; margin-top: 6px; }
+.lb-kills-list-box .lb-region-heading { margin-top: 0; }
+.lb-kill-list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 22px; }
+.lb-kill-list li { border-bottom: 1px solid #35444b80; padding: 9px 0; min-width: 0; }
+.lb-kill-row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.lb-kill-name { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.lb-kill-name small { margin-left: 6px; color: var(--muted); font-size: 10px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.lb-kill-count { flex: none; font-size: 11px; }
+.lb-kill-count strong { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+.lb-kill-bar { height: 3px; background: var(--line); margin-top: 6px; }
+.lb-kill-bar > span { display: block; height: 100%; background: var(--accent); opacity: .75; }
+.lb-kill-regions { font-size: 10px; color: var(--muted); margin-top: 5px !important; overflow-wrap: anywhere; }
+.lb-critters { margin-top: 16px; padding-top: 12px; border-top: 1px solid #35444b80; }
+.lb-critters-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 8px; }
+.lb-critters-title { color: var(--muted); font-size: 11px; }
+.lb-critters-head strong { font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lb-critter-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 11px; }
+.lb-critter-list li { display: flex; gap: 6px; align-items: baseline; }
+.lb-critter-list strong { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+.lb-death-bars { display: grid; gap: 12px; padding: 10px 0 6px; }
+.lb-death-bar-label { display: flex; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+.lb-death-bar-label b { color: var(--bad); font-weight: 500; }
+.lb-death-bar { height: 4px; background: var(--line); }
+.lb-death-bar > span { display: block; height: 100%; background: var(--bad); }
+.lb-heat-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.lb-heat-tabs button[aria-pressed="true"] { color: var(--accent); border-color: #995638; background: #ff875010; }
+.lb-heat-wrap { position: relative; }
+.lb-heat-canvas { display: block; width: 100%; border-radius: 5px; border: 1px solid var(--line); background: #0b1216; }
+#lb-heat-note { margin-top: 6px; font-size: 11px; }
+
+/* The timeline. */
+.lb-filter-top { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.lb-filter-top .lb-small-label { margin-right: auto; }
+.lb-kind-filters { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.lb-kind-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--line); background: var(--bg);
+  border-radius: 4px; font-size: 11px; color: var(--muted); cursor: pointer; min-height: 34px; user-select: none; }
+.lb-kind-chip:has(input:checked) { background: #ff875010; border-color: #695c4e; color: var(--text); }
+.lb-kind-chip input { width: 12px; height: 12px; }
+.lb-chip-count { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 10px; }
+.lb-glyph { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
+#lb-events-count { margin: 12px 0; font-size: 11px; }
+.lb-event-day { font-size: 10px !important; color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; margin: 22px 0 4px !important; font-weight: 600; }
+.lb-event-day:first-child { margin-top: 8px !important; }
+.lb-event-row { display: grid; grid-template-columns: 48px 26px minmax(0, 1fr) auto; gap: 12px; padding: 12px 0; border-bottom: 1px solid #35444b80; align-items: center; }
+.lb-event-row time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.lb-event-icon { display: grid; place-items: center; width: 26px; height: 26px; background: #ff87500d; border: 1px solid #695c4e; border-radius: 50%; }
+.lb-ev-death .lb-event-icon { border-color: #ffab9b60; background: #ffab9b08; }
+.lb-ev-boss .lb-event-icon { border-color: #a1cfad60; background: #a1cfad08; }
+.lb-event-content { min-width: 0; }
+.lb-event-content strong { display: block; font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.lb-event-content p { color: var(--muted); font-size: 10px; margin-top: 3px !important; overflow-wrap: anywhere; }
+.lb-map-link { color: var(--teal); background: none; border-color: var(--line); font-size: 11px; padding: 6px 9px; min-height: 32px; }
+.lb-no-location { color: var(--muted); font-size: 10px; }
+.lb-event-row.lb-flash { background: #ff87501a; transition: background-color 600ms; }
+.lb-load-more { display: block; width: 100%; margin-top: 16px; font-size: 12px; }
+
+/* Settings and forget. */
+.lb-settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.lb-settings-list { display: grid; gap: 16px; align-content: start; }
+.lb-setting-label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.lb-setting-label input { margin-top: 3px; }
+.lb-setting-label strong { display: block; font-size: 12px; font-weight: 500; }
+.lb-setting-label small { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; }
+.lb-kinds { border: 1px solid var(--line); border-radius: 5px; margin: 0 0 0 26px; padding: 8px 12px; }
+.lb-kinds legend { color: var(--muted); font-size: 10px; font-weight: 650; letter-spacing: 0.1em; text-transform: uppercase; padding: 0 6px; }
+.lb-kinds:disabled { opacity: 0.5; }
+.lb-kind-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 0 12px; }
+.lb-kind-grid label { display: flex; align-items: center; gap: 7px; min-height: 30px; font-size: 11px; cursor: pointer; }
+.lb-kinds-quick { display: flex; gap: 6px; margin-top: 6px; }
+.lb-forget-box { padding-left: 28px; border-left: 1px solid var(--line); }
+.lb-forget-box p { color: var(--muted); font-size: 11px; margin: 6px 0 12px !important; }
+.lb-forget-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.lb-forget-actions button { font-size: 11px; }
+.lb-danger-all { display: block; margin-top: 10px; border-color: #ffab9b60; font-size: 11px; }
+
+.lb-footer { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 10px; padding: 5px 0 10px; }
+.lb-footer .local-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--ok); margin-right: 6px; vertical-align: 2px; }
+
+/* The Sections editor. */
+.lb-customizer { background: var(--panel); border: 1px solid #695c4e; border-radius: 6px; padding: 20px; margin-bottom: 20px; }
+.lb-customizer h3 { font-size: 21px; }
+.lb-option-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 18px; padding: 10px 0; }
+.lb-option-grid label { display: flex; align-items: center; gap: 8px; min-height: 36px; font-size: 12px; cursor: pointer; }
+.lb-customizer details { border-top: 1px solid var(--line); margin: 4px 0 12px; }
+.lb-customizer summary { padding: 8px 0; }
+
+/* Empty states. */
+.lb-empty-box { padding: 24px 18px; border: 1px dashed #53616a; background: #10171b60; border-radius: 6px; color: var(--muted); font-size: 12px; }
+.lb-empty-box h3 { font-size: 21px; margin-bottom: 8px; }
+.lb-empty-box h4 { color: var(--text); margin-bottom: 4px; }
+.lb-empty-box p { margin: 8px 0; max-width: 400px; }
+.lb-empty-box button { margin-top: 12px; }
+.lb-large-empty { display: grid; justify-items: center; text-align: center; gap: 6px; margin: 20px 0 36px; padding: 54px 20px; border: 1px dashed #53616a;
+  background: #10171b60; border-radius: 6px; color: var(--muted); }
+.lb-large-empty h3 { font-size: 29px; margin: 10px 0 3px; }
+.lb-large-empty button { margin-top: 12px; }
+.lb-empty-mark { font: 56px Georgia, serif; color: var(--accent); padding-bottom: 20px; }
+
+/* Dialogs: forget, and an item's details. */
+.logbook dialog { width: 420px; max-width: calc(100% - 32px); color: var(--text); background: var(--panel); padding: 25px; border: 1px solid #695c4e;
+  border-radius: 7px; box-shadow: var(--shadow); }
+.logbook dialog::backdrop { background: #070d12bd; }
+.logbook dialog h2 { font: 26px/1.2 Georgia, serif; margin: 8px 0 15px; color: var(--text); text-transform: none; letter-spacing: 0; }
+.logbook dialog p { font-size: 12px; margin-bottom: 12px; }
+.lb-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.logbook .lb-item-dialog { width: 380px; max-height: min(80vh, 720px); overflow: auto; padding: 16px 20px 20px; }
+.lb-item-close-row { margin-bottom: 6px; }
+
+/* On the map: the journey markers, the ring and popup of an event shown. */
+.journey-marker { background: none; border: none; }
+.jm { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: #10171be6; border: 1px solid currentColor;
+  box-shadow: 0 0 0 1px #0009; cursor: pointer; }
+.lb-ring { animation: lb-pulse 1.2s ease-out 3; }
+@keyframes lb-pulse { from { stroke-opacity: 1; } to { stroke-opacity: 0.2; } }
+.lb-pop { min-width: 200px; display: grid; gap: 4px; }
+.lb-pop-head { display: flex; align-items: center; gap: 8px; }
+.lb-pop .lb-pop-open { margin-top: 6px; justify-self: start; }
+
+@media (max-width: 1150px) {
+  .logbook-open { margin-bottom: 10px; }
+  /* Here the map's tabs and switches have rows of their own: gone while
+     the logbook is read, the room goes to it. */
+  body.lb-viewing .maptabs, body.lb-viewing .map-tools { display: none; }
+}
+/* By the logbook's own width (stage 52): the full view, the panel beside
+   the map and its own window lay out alike. Sizes for fingers stay by the
+   screen's (below). */
+@container logbook (max-width: 950px) {
+  .lb-overview-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
+  .lb-two-columns { grid-template-columns: minmax(0, 1fr); }
+  .lb-kill-list { grid-template-columns: minmax(0, 1fr); }
+  .lb-chart-grid { gap: 15px; }
+  .lb-chart + .lb-chart:not(.lb-heat) { padding-left: 15px; }
+  .lb-card { padding: 18px; }
+  .lb-character { padding: 0; }
+  .lb-head-actions { flex-wrap: wrap; max-width: 220px; justify-content: flex-end; }
+}
+@container logbook (max-width: 700px) {
+  .logbook-inner { padding: 0 14px 80px; }
+  .lb-page-head { padding: 22px 0 17px; display: block; }
+  .lb-page-head h2 { font-size: 30px; }
+  .lb-page-head p { font-size: 11px; }
+  .lb-head-actions { max-width: none; justify-content: stretch; margin-top: 16px; flex-wrap: nowrap; gap: 6px; }
+  .lb-head-actions button { font-size: 11px; padding: 8px 9px; }
+  .lb-head-actions button:last-child { margin-left: auto; }
+  .lb-section-nav { margin: 0 -14px; padding: 0 14px; }
+  .lb-section-nav a { min-height: 44px; font-size: 11px; display: flex; align-items: center; padding: 0; }
+  .lb-note { padding: 12px 0; row-gap: 5px; }
+  .lb-overview-grid, .lb-two-columns { grid-template-columns: minmax(0, 1fr); gap: 14px; margin-bottom: 14px; }
+  .lb-card { padding: 18px; margin-bottom: 14px; }
+  .lb-character { padding: 0; }
+  .lb-character-intro { padding: 18px; }
+  .lb-character-details { padding: 15px 18px; }
+  .lb-character-name h3 { font-size: 27px; }
+  .lb-attributes { gap: 7px 30px; }
+  .lb-stat { padding: 12px 8px; }
+  .lb-stat strong { font-size: 27px; }
+  .lb-stat span { font-size: 10px; }
+  .lb-explored-grid { gap: 12px; }
+  .lb-progress-label { flex-wrap: wrap; gap: 2px; font-size: 9px; }
+  .lb-progress-label strong { width: 100%; }
+  .lb-distance-row { gap: 16px; }
+  .logbook-inner th, .logbook-inner td { padding-left: 4px; padding-right: 4px; }
+  .logbook-inner th { font-size: 9px; }
+  .lb-region-name { width: 37%; }
+  .lb-region-heading { flex-wrap: wrap; }
+  .lb-boss-row { align-items: flex-start; gap: 8px; }
+  .lb-kills-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .lb-kills-total { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; border-right: none; border-bottom: 1px solid #35444b80; padding: 4px 0 12px; }
+  .lb-kills-total .pill { margin-top: 0; }
+  .lb-chart-grid { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+  .lb-chart + .lb-chart:not(.lb-heat) { border-left: 0; border-top: 1px solid var(--line); padding: 20px 0 0; }
+  .lb-chart.lb-heat { padding-top: 20px; }
+  .lb-event-row { grid-template-columns: 35px 26px minmax(0, 1fr); gap: 8px; align-items: start; padding: 13px 0; }
+  .lb-event-row time { font-size: 10px; padding-top: 4px; }
+  .lb-event-row .lb-map-link, .lb-event-row .lb-no-location { grid-column: 3; justify-self: start; }
+  .lb-settings-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .lb-kinds { margin-left: 0; }
+  .lb-forget-box { padding: 20px 0 0; border-left: 0; border-top: 1px solid var(--line); }
+  .lb-danger-all { width: 100%; }
+  .lb-footer { display: grid; font-size: 9px; gap: 5px; padding: 5px 4px; }
+  .lb-option-grid { grid-template-columns: 1fr 1fr; gap: 4px 12px; }
+  .lb-customizer { padding: 16px; }
+}
+@media (max-width: 700px) {
+  /* Logbook as a book in the header, beside the status (its name stays
+     for readers): beside the floating Explore it would cover the
+     drawer's grab tab on narrow phones. */
+  .logbook-open { padding: 6px 10px; min-height: 40px; }
+  .logbook-open-text { display: none; }
+  .logbook { scroll-padding-top: 52px; }
+  .logbook button, .logbook input, .logbook select { min-height: 44px; }
+  .logbook button.small { min-height: 36px; }
+  .logbook input[type="checkbox"] { min-height: 0; }
+  .lb-hero { flex-direction: column-reverse; align-items: stretch; }
+  .lb-figure { --slot: 50px; --icon: 46px; --small: 40px; }
+  .lb-item-chip { min-height: 36px; font-size: 13px; }
+  .lb-region-heading select { min-height: 38px; }
+  .lb-kind-chip { min-height: 44px; padding: 8px 10px; }
+  .lb-kind-chip input { width: 14px; height: 14px; }
+  .lb-map-link { min-height: 40px !important; }
+  .lb-setting-label { min-height: 44px; }
+  .lb-kind-grid label { min-height: 40px; }
+  .lb-option-grid label { min-height: 44px; font-size: 11px; }
+  /* A phone has no second window to open. */
+  .logbook #lb-window { display: none; }
+}
+
+/* Split view (stage 52): the logbook beside the map, a divider between.
+   On the right by default; on the left it sits between the map and its
+   panel. Its width is set by logbook.js. */
+.lb-split-toggle { flex: none; display: none; place-items: center; width: 38px; height: 38px; padding: 0; margin-left: -8px; background: #222328; }
+.lb-split-toggle[aria-pressed="true"] { color: var(--accent); border-color: #995638; background: #ff875010; }
+@media (min-width: 1000px) { .lb-split-toggle { display: grid; } }
+.lb-divider { flex: none; order: 2; width: 7px; cursor: col-resize; touch-action: none; background: #2a2b31; }
+.lb-divider:hover, .lb-divider:focus-visible { background: var(--accent); outline: none; }
+.lb-divider[hidden] { display: none; }
+body.lb-split .logbook { position: relative; inset: auto; flex: none; order: 3; z-index: 1; min-width: 0; }
+body.lb-split-left .lb-divider, body.lb-split-left.lb-split .logbook { order: -1; }
+.logbook:not([data-mode="side"]) :is(#lb-full, #lb-swap) { display: none; }
+.logbook[data-mode="side"] :is(#lb-settings-jump, #lb-empty-map), .logbook[data-mode="window"] :is(#lb-window, #logbook-close, #lb-empty-map) { display: none; }
+.logbook[data-mode="side"] .logbook-inner { padding-bottom: 20px; }
+.logbook[data-mode="side"] .lb-page-head { padding: 14px 0 12px; }
+.logbook[data-mode="side"] .lb-page-head h2 { font-size: 22px; }
+.logbook[data-mode="side"] .lb-head-actions { flex-wrap: wrap; max-width: none; margin-top: 10px; justify-content: flex-start; }
+.logbook[data-mode="side"] .lb-head-actions button:last-child { margin-left: auto; }
+.logbook[data-mode="side"] .lb-page-head #logbook-close { color: var(--text); background: none; font-weight: 500; }
+/* Its own window: the logbook alone. */
+body.lb-window :is(#mapwrap, #panel, #maptabs, #logbook-open, #lb-split-toggle) { display: none !important; }
+body.lb-window .app-header #status { margin-left: auto; max-width: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lb-ring { animation: none; }
+}
+
+.lb-character-intro .landscape { opacity: .78; }
+.lb-character-name h3 { font-size: 24px; text-shadow: 0 1px 5px #111; }
+.lb-character-name p, .lb-level-runes span { color: #d7d5da; }
+.lb-section-nav a { font-weight: 550; }
+.lb-page-head #logbook-close { color: var(--bg); background: var(--accent); font-weight: 650; }
+body.lb-viewing .app-header #status { margin-left: auto; }

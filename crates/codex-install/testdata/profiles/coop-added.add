@@ -1,0 +1,6 @@
+
+[[natives]]
+path = 'early.dll'
+
+[[packages]]
+path = 'mod'

@@ -1,0 +1,318 @@
+//! Passages for the walking paths (`codex_map::pathgraph::Passage`): the
+//! fog gates, seals, doors, ladders and lifts the map layouts (MSB) place,
+//! read with [`crate::msb`] from the same files as the item list.
+//!
+//! Only assets with an entity id count: the game's events act on those
+//! (a fog gate that goes once its boss is beaten, a door that opens, a
+//! lift that moves). The same models placed without one are scenery.
+//!
+//! The models are the game's asset ids; what each one is comes from the
+//! asset names of Smithbox (GPL-3.0). Ladders are also read from the
+//! events (stage 47): an asset the scripts register as a ladder
+//! (`2009:00`, RegisterLadder) is one whatever its model (the Realm of
+//! Shadow's catacombs and forges have ladder models of their own the list
+//! did not name).
+
+use std::collections::HashSet;
+
+use codex_core::coords::{Layer, MapName, WorldMapper};
+use codex_map::pathgraph::{Passage, PassageKind};
+
+use crate::{Result, Source, msb, parse_block, to_level0};
+
+use PassageKind::{Door, Fog, Imp, Ladder, Lift, Seal};
+
+/// The models that are passages.
+pub const MODELS: &[(&str, PassageKind)] = &[
+    // Fog gates: invisible collision with the fog effect, and mist walls.
+    ("AEG099_001", Fog),
+    ("AEG099_002", Fog),
+    ("AEG099_003", Fog),
+    ("AEG099_017", Fog),
+    ("AEG099_019", Fog),
+    ("AEG099_024", Fog),
+    ("AEG099_028", Fog),
+    ("AEG099_029", Fog),
+    ("AEG099_239", Fog),
+    ("AEG099_251", Fog),
+    // Seals: Raya Lucaria's (large and small) and the illusory one.
+    ("AEG099_260", Seal),
+    ("AEG099_261", Seal),
+    ("AEG099_264", Seal),
+    // The imp statue a Stonesword Key opens (its seal, `AEG027_216`,
+    // stands at the same spot).
+    ("AEG027_079", Imp),
+    // Doors and gates.
+    ("AEG027_006", Door),
+    ("AEG027_019", Door),
+    ("AEG027_030", Door),
+    ("AEG027_031", Door),
+    ("AEG027_039", Door),
+    ("AEG027_041", Door),
+    ("AEG027_043", Door),
+    ("AEG027_063", Door),
+    ("AEG027_072", Door),
+    ("AEG027_143", Door),
+    ("AEG027_144", Door),
+    ("AEG027_170", Door),
+    ("AEG027_201", Door),
+    ("AEG030_000", Door),
+    ("AEG030_605", Door),
+    ("AEG110_156", Door),
+    ("AEG239_000", Door),
+    ("AEG239_001", Door),
+    ("AEG277_009", Door),
+    ("AEG277_010", Door),
+    ("AEG277_013", Door),
+    ("AEG277_014", Door),
+    ("AEG277_016", Door),
+    ("AEG300_004", Door),
+    ("AEG400_042", Door),
+    ("AEG400_043", Door),
+    // Ladders.
+    ("AEG027_000", Ladder),
+    ("AEG027_005", Ladder),
+    ("AEG027_007", Ladder),
+    ("AEG027_014", Ladder),
+    ("AEG027_032", Ladder),
+    ("AEG027_034", Ladder),
+    ("AEG027_035", Ladder),
+    ("AEG027_040", Ladder),
+    ("AEG027_045", Ladder),
+    ("AEG027_046", Ladder),
+    ("AEG027_047", Ladder),
+    ("AEG027_048", Ladder),
+    ("AEG027_049", Ladder),
+    ("AEG027_064", Ladder),
+    ("AEG027_071", Ladder),
+    ("AEG027_200", Ladder),
+    ("AEG027_209", Ladder),
+    ("AEG027_210", Ladder),
+    ("AEG027_211", Ladder),
+    ("AEG027_212", Ladder),
+    ("AEG030_001", Ladder),
+    ("AEG030_003", Ladder),
+    ("AEG030_015", Ladder),
+    ("AEG030_016", Ladder),
+    ("AEG030_017", Ladder),
+    ("AEG030_608", Ladder),
+    ("AEG030_860", Ladder),
+    ("AEG030_902", Ladder),
+    ("AEG110_119", Ladder),
+    ("AEG219_061", Ladder),
+    ("AEG239_040", Ladder),
+    ("AEG239_042", Ladder),
+    ("AEG239_043", Ladder),
+    ("AEG239_044", Ladder),
+    ("AEG267_019", Ladder),
+    ("AEG277_001", Ladder),
+    ("AEG277_002", Ladder),
+    ("AEG277_006", Ladder),
+    ("AEG277_007", Ladder),
+    ("AEG277_008", Ladder),
+    // Lifts.
+    ("AEG027_001", Lift),
+    ("AEG027_010", Lift),
+    ("AEG027_011", Lift),
+    ("AEG027_012", Lift),
+    ("AEG027_016", Lift),
+    ("AEG027_017", Lift),
+    ("AEG027_033", Lift),
+    ("AEG027_036", Lift),
+    ("AEG027_038", Lift),
+    ("AEG027_054", Lift),
+    ("AEG027_058", Lift),
+    ("AEG027_061", Lift),
+    ("AEG027_065", Lift),
+    ("AEG027_070", Lift),
+    ("AEG027_099", Lift),
+    ("AEG030_095", Lift),
+    ("AEG267_026", Lift),
+    ("AEG267_027", Lift),
+    ("AEG277_003", Lift),
+    ("AEG277_005", Lift),
+    ("AEG400_044", Lift),
+];
+
+/// The mark at a small dungeon's mouth and at its inner thresholds (where
+/// the game changes blocks or starts an event): the land's mesh and the
+/// dungeon's end short of each other there. It stands all over the land
+/// too, where it is no doorway: it counts in a small dungeon's own
+/// layout only.
+pub const DUNGEON_MARK: &str = "AEG099_090";
+
+/// What a model is, if it is a passage.
+pub fn kind(model: &str) -> Option<PassageKind> {
+    MODELS.iter().find(|(m, _)| *m == model).map(|(_, k)| *k)
+}
+
+/// The entities the scripts register as ladders (`2009:00`: the flags
+/// of its top and foot, then the asset's entity id).
+pub fn ladders_of(script: &crate::emevd::Emevd) -> HashSet<i32> {
+    script
+        .events
+        .iter()
+        .flat_map(|e| &e.instructions)
+        .filter(|i| i.is(2009, 0) && i.args.len() >= 12)
+        .map(|i| crate::emevd::arg_i32(&i.args, 8))
+        .filter(|&e| e > 0)
+        .collect()
+}
+
+/// The passages of one map layout.
+pub fn of_block(block: &str, layout: &msb::Msb, mapper: &WorldMapper) -> Vec<Passage> {
+    of_block_with(block, layout, mapper, &HashSet::new())
+}
+
+/// The passages of one map layout, with the entities the scripts register
+/// as ladders ([`ladders_of`]).
+pub fn of_block_with(
+    block: &str,
+    layout: &msb::Msb,
+    mapper: &WorldMapper,
+    ladders: &HashSet<i32>,
+) -> Vec<Passage> {
+    let Some(block) = parse_block(block) else {
+        return Vec::new();
+    };
+    layout
+        .parts
+        .iter()
+        .filter(|p| p.kind == msb::PART_ASSET && p.entity != 0)
+        .filter_map(|p| {
+            let kind = kind(p.model())
+                .or_else(|| ladders.contains(&p.entity).then_some(Ladder))
+                .or_else(|| {
+                    (p.model() == DUNGEON_MARK && crate::inside::is_small(block)).then_some(Door)
+                })?;
+            let (b, pos) = to_level0(block, p.pos);
+            let g = mapper.to_global(b, pos)?;
+            let map = MapName::walking(Layer::of(b, Some(&g)), &g)?;
+            Some(Passage {
+                map,
+                kind,
+                at: [g.x, g.y, g.z],
+            })
+        })
+        .collect()
+}
+
+/// Every passage of the game's map layouts. A layout that cannot be read
+/// is skipped (its passages are missing, the rest is kept).
+pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Vec<Passage>> {
+    let mut out = Vec::new();
+    src.each_msb(&mut |_, _, block, bytes| {
+        if let Ok(layout) = bytes.and_then(|b| msb::parse(&b)) {
+            out.extend(of_block(block, &layout, mapper));
+        }
+    })?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_core::coords::LegacyConv;
+
+    fn part(name: &str, entity: i32, pos: [f32; 3]) -> msb::Part {
+        msb::Part {
+            name: name.into(),
+            kind: msb::PART_ASSET,
+            pos,
+            entity,
+            instance: 0,
+            npc_param: -1,
+            talk: 0,
+        }
+    }
+
+    #[test]
+    fn only_passage_models_with_an_entity_id_count() {
+        let layout = msb::Msb {
+            parts: vec![
+                part("AEG099_001_9000", 10001800, [1.0, 2.0, 3.0]),
+                // The same model as scenery, and another model.
+                part("AEG099_001_9001", 0, [1.0, 2.0, 3.0]),
+                part("AEG210_171_2000", 10001801, [1.0, 2.0, 3.0]),
+                part("AEG027_070_1000", 1043311500, [-10.0, 50.0, 20.0]),
+            ],
+            treasures: Vec::new(),
+            regions: Vec::new(),
+            jumps: Vec::new(),
+        };
+        let mapper = WorldMapper::new(Vec::new());
+        let p = of_block("m60_42_36_00", &layout, &mapper);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].kind, PassageKind::Fog);
+        assert_eq!(p[0].map, MapName::Overworld);
+        assert_eq!(p[0].at, [42.0 * 256.0 + 1.0, 2.0, 36.0 * 256.0 + 3.0]);
+        assert_eq!(p[1].kind, PassageKind::Lift);
+        // A large block's part lands in its small block.
+        let p = of_block("m60_21_18_01", &layout, &mapper);
+        assert_eq!(
+            p[0].at,
+            [42.0 * 256.0 + 256.0 + 1.0, 2.0, 36.0 * 256.0 + 256.0 + 3.0]
+        );
+    }
+
+    #[test]
+    fn an_asset_the_scripts_register_as_a_ladder_is_one() {
+        use crate::emevd::tests::{build, i};
+        let script = crate::emevd::parse(&build(&[(
+            41002580,
+            vec![
+                i(2009, 0, &[41000580, 41000581, 41001580], &[]),
+                // Another instruction naming an entity: not a ladder.
+                i(2003, 18, &[41001590, 10, 0, 0], &[]),
+            ],
+        )]))
+        .unwrap();
+        let ladders = ladders_of(&script);
+        assert_eq!(ladders, HashSet::from([41001580]));
+        let layout = msb::Msb {
+            parts: vec![
+                part("AEG449_018_0500", 41001580, [1.0, 2.0, 3.0]),
+                part("AEG449_017_0500", 41001590, [1.0, 2.0, 3.0]),
+            ],
+            treasures: Vec::new(),
+            regions: Vec::new(),
+            jumps: Vec::new(),
+        };
+        let mapper = WorldMapper::new(Vec::new());
+        assert!(of_block("m60_42_36_00", &layout, &mapper).is_empty());
+        let p = of_block_with("m60_42_36_00", &layout, &mapper, &ladders);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].kind, PassageKind::Ladder);
+    }
+
+    #[test]
+    fn a_legacy_dungeon_is_placed_by_its_conversion_row() {
+        let layout = msb::Msb {
+            parts: vec![part("AEG099_260_1000", 14001500, [5.0, 1.0, -5.0])],
+            treasures: Vec::new(),
+            regions: Vec::new(),
+            jumps: Vec::new(),
+        };
+        let none = WorldMapper::new(Vec::new());
+        assert!(of_block("m14_00_00_00", &layout, &none).is_empty());
+        let mapper = WorldMapper::new(vec![LegacyConv {
+            src: (14, 0, 0),
+            src_pos: [0.0, 0.0, 0.0],
+            dst: (60, 35, 47),
+            dst_pos: [10.0, 300.0, 20.0],
+        }]);
+        let p = of_block("m14_00_00_00", &layout, &mapper);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].kind, PassageKind::Seal);
+        assert_eq!(p[0].at, [35.0 * 256.0 + 15.0, 301.0, 47.0 * 256.0 + 15.0]);
+    }
+
+    #[test]
+    fn every_model_is_listed_once() {
+        let mut models: Vec<&str> = MODELS.iter().map(|(m, _)| *m).collect();
+        models.sort_unstable();
+        let n = models.len();
+        models.dedup();
+        assert_eq!(models.len(), n);
+    }
+}

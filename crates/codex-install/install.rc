@@ -1,0 +1,31 @@
+// The installer's manifest (no admin rights, UTF-8, long paths) and
+// version information. Compiled by windres in build.rs.
+#include <winver.h>
+
+1 24 "install.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     CODEX_VERSION_COMMAS
+PRODUCTVERSION  CODEX_VERSION_COMMAS
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "Wayfarer's Codex"
+      VALUE "FileDescription",  "Wayfarer's Codex installer"
+      VALUE "FileVersion",      CODEX_VERSION
+      VALUE "InternalName",     "install"
+      VALUE "LegalCopyright",   "MIT OR Apache-2.0"
+      VALUE "OriginalFilename", "install.exe"
+      VALUE "ProductName",      "Wayfarer's Codex"
+      VALUE "ProductVersion",   CODEX_VERSION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

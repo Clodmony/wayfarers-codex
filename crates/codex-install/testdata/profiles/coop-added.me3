@@ -1,0 +1,18 @@
+profileVersion = "v1"
+
+# Ours.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'early.dll'
+
+[[natives]]
+path = "C:\\Games\\ELDEN RING\\Game\\SeamlessCoop\\ersc.dll"
+
+[[natives]]
+path = 'wayfarers_codex.dll'
+
+[[packages]]
+path = 'mod'

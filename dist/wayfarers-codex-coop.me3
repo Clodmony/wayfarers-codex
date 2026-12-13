@@ -1,0 +1,18 @@
+profileVersion = "v1"
+
+# Wayfarer’s Codex together with Seamless Co-op (not included: install it
+# yourself). The installer (install.sh or install.exe) points the first
+# path at the ersc.dll in your game folder (Game/SeamlessCoop/ersc.dll) if
+# it finds one; otherwise put the SeamlessCoop folder next to this profile.
+# Start the game with this profile:
+#   me3 launch --auto-detect -p wayfarers-codex-coop.me3
+# then open http://localhost:47811 in a browser.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'SeamlessCoop/ersc.dll'
+
+[[natives]]
+path = 'wayfarers_codex.dll'

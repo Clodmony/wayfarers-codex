@@ -1,0 +1,61 @@
+/* Stage 54 (pad.js): the page with a controller. Everything here but the
+   list to pick from shows only while a controller or the arrow keys are in
+   use (body.navving). */
+
+/* The focus: a bright ring with a dark edge, to read over the map, the
+   panel and a small window in the game's overlay. */
+body.navving :focus {
+  outline: 3px solid #ffd45c !important;
+  outline-offset: -1px !important;
+  box-shadow: 0 0 0 4px #000b, 0 0 0 7px #ffd45c66;
+}
+body.navving input[type="checkbox"]:focus, body.navving input[type="radio"]:focus { outline-offset: 2px !important; }
+body.navving label:has(> input:focus) { background: #ffd45c26; border-radius: 6px; }
+/* A control scrolled to does not end up under the logbook's section links. */
+body.navving #logbook-body :focus { scroll-margin: 64px 0 24px; }
+body.navving #map:focus { outline-offset: -3px !important; box-shadow: none; }
+
+#pad-hints {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 16px;
+  padding: 5px 12px; background: #0c0d10; border-top: 1px solid var(--line); color: #e4e5ea; font-size: 12px;
+  position: relative; z-index: 1100;
+}
+#pad-hints[hidden] { display: none; }
+.pad-hint { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+#pad-hints kbd {
+  display: inline-block; min-width: 22px; padding: 0 6px; font: 700 12px/19px var(--sans, system-ui); text-align: center;
+  color: #fff; background: #2b2d33; border: 1px solid #676a73; border-radius: 11px;
+}
+#pad-hints .pad-glyphs { min-height: 0; padding: 1px 8px; font-size: 11px; color: var(--muted); }
+
+/* The Position tab's readout of what arrives. */
+#pad-test dd { overflow-wrap: anywhere; }
+
+/* The cross in the middle of the map. */
+#pad-cursor { position: absolute; left: 50%; top: 50%; width: 0; height: 0; z-index: 850; pointer-events: none; }
+#pad-cursor[hidden] { display: none; }
+#pad-cursor .pad-cross {
+  position: absolute; left: -17px; top: -17px; width: 34px; height: 34px; border: 2px solid #fff; border-radius: 50%;
+  box-shadow: 0 0 0 2px #000a, inset 0 0 0 2px #000a;
+}
+#pad-cursor .pad-cross::before, #pad-cursor .pad-cross::after {
+  content: ""; position: absolute; background: #fff; box-shadow: 0 0 2px 1px #000a;
+}
+#pad-cursor .pad-cross::before { left: 14px; top: -9px; width: 2px; height: 48px; mask: linear-gradient(#000 24%, #0000 24% 76%, #000 76%); }
+#pad-cursor .pad-cross::after { top: 14px; left: -9px; height: 2px; width: 48px; mask: linear-gradient(90deg, #000 24%, #0000 24% 76%, #000 76%); }
+#pad-cursor.on-target .pad-cross { border-color: #ffd45c; transform: scale(1.3); }
+#pad-cursor .pad-cursor-name {
+  position: absolute; top: 30px; left: 0; transform: translateX(-50%); width: max-content; max-width: 260px;
+  padding: 3px 9px; background: var(--float); border: 1px solid #ffffff2a; border-radius: 6px; color: #fff;
+  font-size: 12px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* The list to pick from, in place of a browser's own drop-down. */
+#pad-picker {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2600; display: flex;
+  flex-direction: column; gap: 8px; min-width: 260px; max-width: 90vw; max-height: 80vh; padding: 14px;
+  background: var(--panel); color: var(--text); border: 1px solid #657079; border-radius: 10px; box-shadow: 0 8px 40px #000c;
+}
+#pad-picker .pad-options { display: flex; flex-direction: column; gap: 4px; overflow: auto; padding: 5px; }
+#pad-picker button { flex: none; text-align: left; }
+#pad-picker button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }

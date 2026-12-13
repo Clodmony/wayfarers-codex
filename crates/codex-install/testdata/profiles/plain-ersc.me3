@@ -1,0 +1,12 @@
+profileVersion = "v1"
+
+# Ours.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'SeamlessCoop/ersc.dll'
+
+[[natives]]
+path = 'wayfarers_codex.dll'

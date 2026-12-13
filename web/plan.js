@@ -1,0 +1,1283 @@
+// Wayfarer’s Codex page: routes, waypoints, live progress and personal
+// markers. Everything is stored by the DLL (files on the gaming PC); this
+// script shows it and sends changes. Progress is ticked off by the DLL from
+// the live position, so it counts with no page open, and every open page
+// (PC, phone) reloads when the server announces a change.
+//
+// A route can mix maps: each map shows its own waypoints and the route line
+// between consecutive waypoints on it; waypoints and markers added by
+// clicking go on the map shown.
+//
+// Uses `map`, `ll`, `hooks`, `$`, `followBox`, `shownMap`, `pickMap` and
+// `MAP_TITLE` from app.js.
+"use strict";
+
+const plan = {
+  data: { routes: [], markers: [], active: null, problems: [], radius_default_m: 30 },
+  mode: null, // null, "wp" or "marker"
+  dragging: false,
+  player: null, // last player map point {name, x, y, live}
+  queue: Promise.resolve(),
+  // The guide bar of a walked route: the route walked while this page
+  // looked, the one whose bar is gone (dismissed, or its time was up),
+  // and the timer that takes it away.
+  justWalked: null,
+  barGone: null,
+  barTimer: null,
+  barFor: null,
+};
+// How long "route complete" stays when walked routes go from sight.
+const DONE_BAR_MS = 6000;
+
+// --- server calls ----------------------------------------------------------------
+
+async function api(method, path, body) {
+  const init = { method, cache: "no-store" };
+  if (body !== undefined) {
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
+  let json = null;
+  try { json = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) {
+    const err = new Error((json && json.error) || `${res.status} ${res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+// Runs server changes one after another, so each sees the previous result.
+function enqueue(job) {
+  plan.queue = plan.queue.then(job).catch((e) => toast(e.message));
+  return plan.queue;
+}
+
+const reload = () => enqueue(fetchData);
+
+async function fetchData() {
+  const before = plan.data.active;
+  plan.data = await api("GET", "/api/data");
+  // The route followed until now was walked to its end.
+  if (!plan.data.active && before && plan.data.finished === before) plan.justWalked = before;
+  render();
+}
+
+function toast(text) {
+  const el = $("toast");
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { el.hidden = true; }, 5000);
+}
+
+const activeRoute = () => plan.data.routes.find((r) => r.id === plan.data.active) || null;
+
+// Sends a changed copy of route `r` with the rev it was based on; the
+// saved route replaces it. A conflict (another device changed it) reloads
+// instead and gives null.
+async function putRoute(r, copy) {
+  try {
+    const saved = await api("PUT", `/api/routes/${r.id}`, {
+      rev: r.rev, name: copy.name, radius_m: copy.radius_m, waypoints: copy.waypoints,
+    });
+    plan.data.routes = plan.data.routes.map((x) => (x.id === saved.id ? saved : x));
+    render();
+    return saved;
+  } catch (e) {
+    toast(e.status === 409 ? "The route changed on another device; reloaded it." : e.message);
+    await fetchData();
+    return null;
+  }
+}
+
+// Changes the active route: `mutate` edits a copy.
+function editRoute(mutate) {
+  return enqueue(async () => {
+    const r = activeRoute();
+    if (!r) return;
+    const copy = structuredClone(r);
+    mutate(copy);
+    await putRoute(r, copy);
+  });
+}
+
+// A quick route ("Quick route", "Quick route 2", ...): made when a waypoint
+// is added with no route chosen, no name asked. "Keep as…" names it.
+const QUICK = /^Quick route( \d+)?$/;
+const isQuick = (r) => !!r && QUICK.test(r.name);
+
+async function newRoute(base) {
+  const names = new Set(plan.data.routes.map((r) => r.name));
+  let name = base;
+  for (let n = 2; names.has(name); n++) name = `${base} ${n}`;
+  const r = await api("POST", "/api/routes", { name });
+  await api("POST", "/api/active", { route: r.id });
+  await fetchData();
+  return activeRoute();
+}
+
+const round1 = (v) => Math.round(v * 10) / 10;
+
+// A waypoint from what was clicked: a place, a boss, an item or a spot on
+// the map (`{name, x, y, map}`, and `h` when its height is known). Every
+// waypoint "Go here" and "Add to route" make comes from here. With a
+// height the walking path ends on the waypoint's own floor: the door at
+// the foot of a wall, not the top of the wall.
+function waypointFrom(src) {
+  const wp = { id: 0, name: (src.name || "").slice(0, 80), x: round1(src.x), y: round1(src.y), map: src.map || shownMap };
+  if (typeof src.h === "number" && Number.isFinite(src.h)) wp.h = round1(src.h);
+  // What lies in a small dungeon (`m31_03`) is reached only in there,
+  // and a Site of Grace also by lighting it (its flag).
+  if (typeof src.dungeon === "string" && /^m\d\d_\d\d$/.test(src.dungeon)) wp.dungeon = src.dungeon;
+  if (Number.isInteger(src.grace) && src.grace > 0) wp.grace = src.grace;
+  return wp;
+}
+
+// Adds the waypoint `wp` ({name, x, y, map}) to the route followed (a
+// quick route if there is none): at the end, or with `now` right before
+// the next waypoint, which it then is ("Go here"). A route walked to its
+// end is not just added to: the player is asked first (askContinue).
+function addToRoute(src, opts = {}) {
+  const point = waypointFrom(src);
+  return enqueue(async () => {
+    const walked = walkedRoute();
+    if (walked) return askContinue(walked, point, opts);
+    closeAsk();
+    await putWaypoint(activeRoute() || await newRoute("Quick route"), point, opts);
+  });
+}
+
+async function putWaypoint(r, point, { now = false, quiet = false } = {}) {
+  const copy = structuredClone(r);
+  let at = now && r.next !== null && r.next !== undefined ? r.next : copy.waypoints.length;
+  // Stage 53: a single new waypoint goes where it adds the least walking
+  // (unless the route setting says at the end, or it is "Go here").
+  const best = now ? null : await bestSlot(r, point);
+  if (best && best.at !== null) at = best.at;
+  copy.waypoints.splice(at, 0, point);
+  const saved = await putRoute(r, copy);
+  if (!saved) return;
+  if (best) {
+    const text = slotText(saved, at, point, best);
+    // Map clicks (quiet) say where only when it is not the end, and why
+    // it is the end once per reason.
+    const why = best.reason && !plan.slotSaid.has(best.reason);
+    if (text && (!quiet || best.moved || why)) {
+      if (best.reason) plan.slotSaid.add(best.reason);
+      toast(text);
+      return;
+    }
+  }
+  if (now) {
+    const next = await api("POST", `/api/routes/${r.id}/progress`, { action: "set_next", waypoint: saved.waypoints[at].id });
+    plan.data.routes = plan.data.routes.map((x) => (x.id === next.id ? next : x));
+    render();
+  }
+  if (!quiet) {
+    const what = point.name ? `“${point.name}”` : "This spot";
+    toast(now ? `${what} is the next waypoint.` : `Added ${what} to the route.`);
+  }
+}
+
+// Where a single new waypoint goes (stage 53): the server's cheapest
+// insertion among the waypoints still ahead, with the player's position
+// (or, without it, before the first of them) counted as a slot. Null when
+// the setting puts new waypoints at the end, or nothing is ahead.
+// `{ at, moved, reason, added_m, at_end_m }`: `at` an index into the
+// route's waypoints, null to put it at the end.
+plan.slotSaid = new Set();
+async function bestSlot(r, point) {
+  const s = typeof guide === "object" && guide.view ? guide.view.settings : null;
+  if (s && s.insert_best === false) return null;
+  const ahead = r.waypoints.map((w, i) => ({ w, i })).filter(({ w }) => !doneOf(r, w));
+  if (!ahead.length) return null;
+  const stop = (p) => {
+    const o = { map: mapOf(p), x: p.x, y: p.y };
+    if (typeof p.h === "number") o.h = p.h;
+    if (p.dungeon) o.dungeon = p.dungeon;
+    return o;
+  };
+  let ans;
+  try {
+    ans = await api("POST", "/api/path/order", {
+      from: plan.player && plan.player.live ? "player" : null,
+      points: ahead.map(({ w }) => stop(w)),
+      keep_first: ahead[0].w.death ? 1 : 0,
+      insert: stop(point),
+    });
+  } catch (e) {
+    return { at: null, moved: false, reason: e.status === 400 ? "too_many" : "no_graph" };
+  }
+  if (ans.at === null || ans.at === undefined) return { at: null, moved: false, reason: ans.reason || "no_graph" };
+  const at = ans.at < ahead.length ? ahead[ans.at].i : r.waypoints.length;
+  return { at, moved: at < r.waypoints.length, reason: null, added_m: ans.added_m, at_end_m: ans.at_end_m };
+}
+
+// "Added “X” as waypoint 4 of 9, between “A” and “B”", or why it went to
+// the end.
+function slotText(r, at, point, best) {
+  const what = point.name ? `“${point.name}”` : "this spot";
+  if (best.reason) {
+    const why = { no_graph: "the walking paths are not built for its map", unreachable: "no walk to it is known",
+      too_many: "the route is too long to work it out" }[best.reason] || "the walking distances are not known";
+    return `Added ${what} at the end: ${why}.`;
+  }
+  const i = at;
+  if (i < 0 || i >= r.waypoints.length) return "";
+  const name = (k) => `“${wpTitle(r, k)}”`;
+  const prev = r.waypoints.slice(0, i).map((w, k) => k).filter((k) => !doneOf(r, r.waypoints[k])).at(-1);
+  const next = i + 1 < r.waypoints.length ? i + 1 : null;
+  const no = `waypoint ${wpNo(r, i)} of ${wpCount(r)}`;
+  const Cap = what[0].toUpperCase() + what.slice(1);
+  if (next === null) return `Added ${what} as ${no}, at the end: the least walking there.`;
+  const after = prev !== undefined ? name(prev) : plan.player && plan.player.live ? "where you are" : null;
+  return after ? `Added ${what} as ${no}, between ${after} and ${name(next)}.`
+    : `${Cap} is ${no}, before ${name(next)}.`;
+}
+
+// --- new route, or go on with a walked one ---------------------------------------------
+
+// Walked to its end: it has waypoints and none is left.
+const isWalked = (r) => !!r && r.waypoints.length > 0 && (r.next === null || r.next === undefined);
+
+// The walked route a new waypoint would extend: the one followed, or,
+// with none followed, the one walked last (the server remembers it until
+// another is chosen).
+function walkedRoute() {
+  const r = activeRoute() || plan.data.routes.find((x) => x.id === plan.data.finished);
+  return isWalked(r) ? r : null;
+}
+
+// The question open: the route, the waypoint and how it was to be added.
+let asking = null;
+
+function askBox(name, cls) {
+  const choose = (choice) => () => answerAsk(choice);
+  return el("div", { class: `route-ask ${cls}`, role: "group", "aria-label": "New route or continue" },
+    el("p", { textContent: `“${name}” is walked to its end.` }),
+    el("div", { class: "row buttons" },
+      el("button", { type: "button", class: "ask-new", textContent: "New route", onclick: choose("new") }),
+      el("button", { type: "button", class: "ask-continue", textContent: "Continue this route", onclick: choose("continue") }),
+      el("button", { type: "button", class: "small link ask-cancel", textContent: "Cancel", onclick: choose(null) })));
+}
+
+// Asks in the Route tab and at the spot on the map (where the popup that
+// asked for the waypoint was).
+function askContinue(route, point, opts) {
+  closeAsk();
+  asking = { id: route.id, point, opts, popup: null };
+  const panel = $("route-ask");
+  panel.replaceChildren(askBox(route.name, "ask-panel"));
+  panel.hidden = false;
+  if (onShown(point)) {
+    const popup = clearOfBar(L.popup({ className: "ask-popup", offset: [0, -4], minWidth: 220 }))
+      .setLatLng(ll(point.x, point.y)).setContent(askBox(route.name, "pop ask-map"));
+    asking.popup = popup;
+    popup.openOn(map);
+  }
+  // The keyboard goes to the question.
+  const first = asking.popup?.getElement()?.querySelector(".ask-new") || panel.querySelector(".ask-new");
+  first.focus();
+}
+
+function closeAsk() {
+  const a = asking;
+  if (!a) return;
+  asking = null;
+  $("route-ask").hidden = true;
+  $("route-ask").replaceChildren();
+  if (a.popup) map.closePopup(a.popup);
+}
+
+function answerAsk(choice) {
+  const a = asking;
+  closeAsk();
+  if (!a || !choice) return;
+  enqueue(async () => {
+    let r;
+    if (choice === "new") r = await newRoute("Quick route");
+    else {
+      await api("POST", "/api/active", { route: a.id });
+      await fetchData();
+      r = activeRoute();
+    }
+    if (r) await putWaypoint(r, a.point, a.opts);
+  });
+}
+
+map.on("popupclose", (e) => { if (asking && e.popup === asking.popup) closeAsk(); });
+
+// "Go here" and "Add to route" for a popup (an item, a place, a spot):
+// `cls` prefixes the buttons' own classes. A point that already is a
+// waypoint of the route followed also gets "Waypoint 2 of your route" and
+// the waypoint's own buttons, and Go here makes that waypoint the next one
+// instead of adding it again.
+function routeButtons(wp, cls = "spot") {
+  const at = waypointAt(wp);
+  const go = () => {
+    map.closePopup();
+    if (at) {
+      progress({ action: "set_next", waypoint: at.w.id });
+      toast(`${at.w.name ? `“${at.w.name}”` : "This spot"} is the next waypoint.`);
+    } else addToRoute(wp, { now: true });
+  };
+  const add = () => { map.closePopup(); addToRoute(wp); };
+  const buttons = el("div", { class: "row buttons route-buttons" },
+    el("button", { class: `go-here ${cls}-go`, textContent: "Go here", onclick: go }),
+    el("button", { class: `${cls}-add`, textContent: "Add to route", onclick: add }));
+  if (!at) return buttons;
+  return el("div", { class: "wp-here" },
+    el("p", { class: "wp-here-line", textContent: `${at.w.death ? "The place you died, on" : `Waypoint ${wpNo(at.r, at.i)} of`} your route${at.i === at.r.next ? ": the next one" : ""}` }),
+    ...waypointActions(at.r, at.i, false),
+    buttons);
+}
+
+// The waypoint of the route followed at the point `p` (`{ x, y, map }`):
+// the one "Go here" or "Add to route" put there (the next one if there are
+// several), or null.
+function waypointAt(p) {
+  const r = activeRoute();
+  if (!r || p.x == null || p.y == null) return null;
+  const pm = p.map || shownMap;
+  const here = r.waypoints.map((w, i) => ({ w, i }))
+    .filter(({ w }) => !isHidden(r, w) && mapOf(w) === pm && Math.abs(w.x - p.x) <= 0.5 && Math.abs(w.y - p.y) <= 0.5);
+  if (!here.length) return null;
+  const pick = here.find(({ i }) => i === r.next) || here[0];
+  return { r, ...pick };
+}
+
+// A waypoint's buttons in a popup: make it next (`withNext`), earlier,
+// later, remove, show it in the list. Each closes the popup.
+function waypointActions(r, i, withNext = true) {
+  const w = r.waypoints[i];
+  const id = w.id;
+  const [first, last] = [shownWaypoints(r)[0], shownWaypoints(r).at(-1)];
+  const act = (f) => () => { map.closePopup(); f(); };
+  const move = (by) => moveWaypoint(r, id, by);
+  return [
+    el("div", { class: "row buttons wp-actions" },
+      el("button", { class: "small wp-pop-next", textContent: "Make next", hidden: !withNext || i === r.next,
+        onclick: act(() => progress({ action: "set_next", waypoint: id })) }),
+      el("button", { class: "small wp-pop-up", textContent: "↑ Earlier", disabled: w === first, onclick: act(() => move(-1)) }),
+      el("button", { class: "small wp-pop-down", textContent: "↓ Later", disabled: w === last, onclick: act(() => move(1)) })),
+    el("div", { class: "row buttons wp-actions" },
+      el("button", { class: "small danger wp-pop-del", textContent: "Remove",
+        onclick: act(() => editRoute((c) => { c.waypoints = c.waypoints.filter((v) => v.id !== id); })) }),
+      el("button", { class: "small link wp-pop-list", textContent: "In the list", onclick: act(() => focusWaypoint(id)) })),
+  ];
+}
+
+// What lies under a waypoint (a place, a dungeon, an item: places.js and
+// items.js add a finder each, `(w) => open function or null`): clicking
+// the waypoint opens that thing's popup, with the waypoint's buttons in it.
+const waypointFinders = [];
+
+function progress(action) {
+  return enqueue(async () => {
+    const r = activeRoute();
+    if (!r) return;
+    const saved = await api("POST", `/api/routes/${r.id}/progress`, action);
+    plan.data.routes = plan.data.routes.map((x) => (x.id === saved.id ? saved : x));
+    render();
+  });
+}
+
+function setActive(id) {
+  return enqueue(async () => {
+    await api("POST", "/api/active", { route: id });
+    await fetchData();
+  });
+}
+
+// --- helpers -------------------------------------------------------------------------
+
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of children) e.append(c);
+  return e;
+}
+
+const wpLabel = (w, i) => w.name || `Waypoint ${i + 1}`;
+// The server says which passed waypoints are out of sight (`hidden`).
+const isHidden = (r, w) => !!r.hidden && r.hidden.includes(w.id);
+const shownWaypoints = (r) => r.waypoints.filter((w) => !isHidden(r, w));
+// Numbers count the player's own waypoints: the place of the last death
+// has a sign instead of one.
+const wpNo = (r, i) => r.waypoints.slice(0, i + 1).filter((w) => !w.death).length;
+const wpCount = (r) => r.waypoints.filter((w) => !w.death).length;
+const wpTitle = (r, i) => wpLabel(r.waypoints[i], wpNo(r, i) - 1);
+const DEATH_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 2c3.4 5 7 8.4 7 12.6a7 7 0 1 1-14 0C5 10.4 8.6 7 12 2Zm0 8.5-2.6 4.3 2.6 3.7 2.6-3.7Z" fill-rule="evenodd"/></svg>';
+
+// One earlier or later among the waypoints in sight.
+function moveWaypoint(r, id, by) {
+  const shown = shownWaypoints(r).map((w) => w.id);
+  const other = shown[shown.indexOf(id) + by];
+  if (other === undefined) return;
+  editRoute((c) => {
+    const k = c.waypoints.findIndex((v) => v.id === id);
+    if (k < 0) return;
+    const [x] = c.waypoints.splice(k, 1);
+    const o = c.waypoints.findIndex((v) => v.id === other);
+    c.waypoints.splice(o + (by > 0 ? 1 : 0), 0, x);
+  });
+}
+const mapOf = (p) => p.map || "overworld";
+const onShown = (p) => mapOf(p) === shownMap;
+const MAP_SHORT = { overworld: "OW", underground: "UG", dlc: "DLC" };
+const doneOf = (r, w) => r.progress.find((d) => d.waypoint === w.id);
+
+function distance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function fmtDistance(m) {
+  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(m < 10000 ? 2 : 1)} km`;
+}
+
+const COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+// Bearing in degrees from north, clockwise (map y points south).
+const bearing = (from, to) => (Math.atan2(to.x - from.x, from.y - to.y) * 180) / Math.PI;
+const compass = (deg) => COMPASS[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+
+// Map point under a Leaflet event.
+const pointOf = (e) => ({ x: Math.round(e.latlng.lng * 10) / 10, y: Math.round(-e.latlng.lat * 10) / 10 });
+
+// --- map layers ----------------------------------------------------------------------
+
+const routeLayer = L.layerGroup().addTo(map);
+const markerLayer = L.layerGroup().addTo(map);
+// The route: a light dashed line on a dark casing, apart from the gold trail.
+const routeCasing = L.polyline([], { color: "#15130f", weight: 6, opacity: 0.55, interactive: false });
+const routeLine = L.polyline([], {
+  color: "#ff854c", weight: 4, opacity: 1, dashArray: "10 7", interactive: false,
+});
+const guideLine = L.polyline([], {
+  color: "#ffac75", weight: 2, opacity: 0.9, dashArray: "2 6", interactive: false,
+});
+
+function waypointIcon(r, w, i) {
+  const d = doneOf(r, w);
+  const state = d ? d.state : i === r.next ? "next" : "pending";
+  const size = state === "next" ? 34 : 29;
+  return L.divIcon({
+    className: `wp wp-${state}${w.death ? " wp-death" : ""}`,
+    html: `<span>${w.death ? DEATH_ICON : wpNo(r, i)}</span>`, // a number or a sign, never the player's text
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+  });
+}
+
+// What a waypoint stays on, or "" for one picked on the map (free).
+function fixedWaypoint(w) {
+  if (w.death) return "the place you died";
+  if (w.grace) return "its Site of Grace";
+  if (w.dungeon) return "its place in a dungeon";
+  if (w.h !== undefined && w.h !== null) return "the place it was put on";
+  return "";
+}
+
+function drawRoute() {
+  routeLayer.clearLayers();
+  const r = activeRoute();
+  if (!r) { updateGuide(); return; }
+  // The line between consecutive waypoints that are both on this map.
+  const pieces = [];
+  let piece = [];
+  for (const w of shownWaypoints(r)) {
+    if (onShown(w)) piece.push(ll(w.x, w.y));
+    else { if (piece.length > 1) pieces.push(piece); piece = []; }
+  }
+  if (piece.length > 1) pieces.push(piece);
+  routeCasing.setLatLngs(pieces);
+  routeLine.setLatLngs(pieces);
+  routeLayer.addLayer(routeCasing);
+  routeLayer.addLayer(routeLine);
+  routeLayer.addLayer(guideLine);
+  r.waypoints.forEach((w, i) => {
+    if (!onShown(w) || isHidden(r, w)) return;
+    // A waypoint picked on the map can be dragged to another spot at any
+    // time; one put on an item, a boss, a place or a grace (it has its
+    // height, grace or dungeon) stays where that is (stage 40).
+    const fixed = fixedWaypoint(w);
+    const m = L.marker(ll(w.x, w.y), {
+      icon: waypointIcon(r, w, i),
+      draggable: !fixed,
+      keyboard: false,
+      title: fixed ? `${wpTitle(r, i)} (stays on ${fixed})` : `${wpTitle(r, i)} (drag to move it)`,
+      zIndexOffset: i === r.next ? 2000 : 1500,
+    });
+    m.on("dragstart", () => { plan.dragging = true; });
+    m.on("dragend", () => {
+      // A drop is no click on the map (no waypoint added, no popup).
+      plan.dropAt = Date.now();
+      plan.dragging = false;
+      const p = m.getLatLng();
+      const x = Math.round(p.lng * 10) / 10, y = Math.round(-p.lat * 10) / 10;
+      editRoute((c) => {
+        const t = c.waypoints.find((v) => v.id === w.id);
+        if (t && !fixedWaypoint(t)) { t.x = x; t.y = y; }
+      });
+    });
+    m.on("click", () => waypointPopup(w.id));
+    m.on("contextmenu", () => waypointPopup(w.id));
+    routeLayer.addLayer(m);
+  });
+  updateGuide();
+  if (window.codexWalk) window.codexWalk.drawLegs();
+}
+
+const PIN_COLORS = ["gold", "red", "blue", "green", "purple", "white"];
+
+function drawMarkers() {
+  markerLayer.clearLayers();
+  for (const mk of plan.data.markers) {
+    if (!onShown(mk)) continue;
+    const m = L.marker(ll(mk.x, mk.y), {
+      // The pin's point is 11 px below the centre of its rotated square.
+      icon: L.divIcon({ className: `pin pin-${mk.color}`, iconSize: [16, 16], iconAnchor: [8, 19] }),
+      draggable: plan.mode === "marker",
+      keyboard: false,
+    });
+    // Text nodes, never HTML: labels are the player's own text.
+    m.bindTooltip(el("span", { textContent: mk.label || "Marker" }), {
+      permanent: true, direction: "right", offset: [6, -11], className: "pin-label",
+    });
+    m.on("click", () => openMarkerEditor(mk, m));
+    m.on("dragstart", () => { plan.dragging = true; });
+    m.on("dragend", () => {
+      plan.dragging = false;
+      const p = m.getLatLng();
+      saveMarker({ ...mk, x: Math.round(p.lng * 10) / 10, y: Math.round(-p.lat * 10) / 10 });
+    });
+    markerLayer.addLayer(m);
+  }
+  updateLabelZoom();
+}
+
+// Marker labels only from a zoom where they do not cover the whole map.
+function updateLabelZoom() {
+  map.getContainer().classList.toggle("labels-off", map.getZoom() < -2);
+}
+map.on("zoomend", updateLabelZoom);
+
+function saveMarker(mk) {
+  return enqueue(async () => {
+    await api("PUT", `/api/markers/${mk.id}`, {
+      label: mk.label, x: mk.x, y: mk.y, map: mapOf(mk), color: mk.color, note: mk.note || "",
+    });
+    await fetchData();
+  });
+}
+
+function deleteMarker(id) {
+  return enqueue(async () => {
+    await api("DELETE", `/api/markers/${id}`);
+    map.closePopup();
+    await fetchData();
+  });
+}
+
+function openMarkerEditor(mk, layer) {
+  const label = el("input", { value: mk.label, maxLength: 80, "aria-label": "Label", class: "pop-label" });
+  const color = el("select", { "aria-label": "Colour", class: "pop-color" },
+    ...PIN_COLORS.map((c) => el("option", { value: c, textContent: c, selected: c === mk.color })));
+  const note = el("textarea", { value: mk.note || "", maxLength: 1000, rows: 3, placeholder: "Note", class: "pop-note" });
+  const save = () => {
+    saveMarker({ ...mk, label: label.value, color: color.value, note: note.value });
+    map.closePopup();
+  };
+  label.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  const form = el("div", { class: "pop" },
+    label, color, note,
+    el("div", { class: "row buttons" },
+      el("button", { textContent: "Save", class: "pop-save", onclick: save }),
+      el("button", { textContent: "Delete", class: "danger pop-delete", onclick: () => deleteMarker(mk.id) })));
+  clearOfBar(L.popup({ offset: [0, -4], minWidth: 200 })).setLatLng(layer ? layer.getLatLng() : ll(mk.x, mk.y))
+    .setContent(form).openOn(map);
+  setTimeout(() => { label.focus(); label.select(); }, 0);
+}
+
+// --- adding by clicking the map --------------------------------------------------------
+
+// Switches adding waypoints or markers on (`on` true), off (false) or over
+// (undefined).
+function setMode(mode, on) {
+  const want = on === undefined ? plan.mode !== mode : on;
+  if (!want && plan.mode !== mode) return;
+  plan.mode = want ? mode : null;
+  for (const [id, m] of [["mode-wp", "wp"], ["mode-marker", "marker"], ["quick-route", "wp"], ["mode-select", "select"]]) {
+    if ($(id)) $(id).setAttribute("aria-pressed", String(plan.mode === m));
+  }
+  if ($("quick-route")) $("quick-route-text").textContent = plan.mode === "wp" ? "Done" : "Route";
+  $("mode-wp").textContent = plan.mode === "wp" ? "Done adding waypoints" : "Add waypoint";
+  $("mode-select").textContent = plan.mode === "select" ? "Done selecting" : "Select many";
+  map.getContainer().classList.toggle("adding", plan.mode !== null);
+  // Select mode (stage 53, select.js): a box drawn on the map, not a pan.
+  map.getContainer().classList.toggle("selecting", plan.mode === "select");
+  if (plan.mode === "select") map.dragging.disable(); else map.dragging.enable();
+  const hint = $("modehint");
+  hint.hidden = plan.mode === null;
+  $("modehint-view").hidden = plan.mode !== "select";
+  const on2 = `on the ${MAP_TITLE[shownMap]} map`;
+  $("modehint-text").textContent = plan.mode === "wp"
+    ? `Click the map to add a waypoint (${on2}) · drag to move · click a waypoint to change it`
+    : plan.mode === "select"
+      ? "Draw a box on the map around what to add (what the layers show), or take everything in view"
+      : `Click the map to add a marker (${on2}) · drag to move`;
+  drawRoute();
+  drawMarkers();
+}
+$("modehint-done").addEventListener("click", () => { if (plan.mode) setMode(plan.mode, false); });
+
+// A waypoint's popup: make it next, move it, remove it. A waypoint on a
+// place, a dungeon or an item opens that thing's popup instead, with the
+// same buttons in it (routeButtons).
+function waypointPopup(id) {
+  const r = activeRoute();
+  const i = r ? r.waypoints.findIndex((v) => v.id === id) : -1;
+  if (i < 0) return;
+  const w = r.waypoints[i];
+  for (const find of waypointFinders) {
+    let open = null;
+    try { open = find(w); } catch { /* a layer still loading */ }
+    if (open) { open(); return; }
+  }
+  const body = el("div", { class: "pop wp-pop" },
+    el("div", { class: "item-title", textContent: w.death ? wpTitle(r, i) : `${wpNo(r, i)}. ${wpTitle(r, i)}` }),
+    el("p", { class: "muted small", textContent: w.death
+      ? `${r.name} · where you died; it goes once you are there`
+      : `${r.name} · waypoint ${wpNo(r, i)} of ${wpCount(r)}` }),
+    ...waypointActions(r, i));
+  clearOfBar(L.popup({ offset: [0, -8], className: "wp-popup" })).setLatLng(ll(w.x, w.y)).setContent(body).openOn(map);
+}
+
+// Right-click (long-press on a phone) on the map: this spot as a waypoint
+// or a marker.
+map.on("contextmenu", (e) => {
+  const p = pointOf(e);
+  const body = el("div", { class: "pop spot-pop" },
+    el("div", { class: "item-title", textContent: "This spot" }),
+    el("p", { class: "muted small", textContent: `${MAP_TITLE[shownMap]} map` }),
+    routeButtons({ name: "", x: p.x, y: p.y, map: shownMap }, "spot"),
+    el("button", { class: "small link spot-marker", textContent: "Add a marker here",
+      onclick: () => { map.closePopup(); addMarkerAt(p); } }));
+  clearOfBar(L.popup({ className: "spot-popup" })).setLatLng(e.latlng).setContent(body).openOn(map);
+});
+
+function addMarkerAt(p) {
+  enqueue(async () => {
+    const mk = await api("POST", "/api/markers", {
+      label: `Marker ${plan.data.markers.length + 1}`, x: p.x, y: p.y, map: shownMap, color: "gold",
+    });
+    await fetchData();
+    openMarkerEditor(mk, null);
+  });
+}
+
+map.on("click", (e) => {
+  // The click that ends a waypoint's drag adds nothing.
+  if (plan.dragging || Date.now() - (plan.dropAt || 0) < 400) return;
+  if (plan.mode === "wp") {
+    const p = pointOf(e);
+    addToRoute({ name: "", x: p.x, y: p.y, map: shownMap }, { quiet: true });
+  } else if (plan.mode === "marker") {
+    const p = pointOf(e);
+    enqueue(async () => {
+      const mk = await api("POST", "/api/markers", {
+        label: `Marker ${plan.data.markers.length + 1}`, x: p.x, y: p.y, map: shownMap, color: "gold",
+      });
+      await fetchData();
+      openMarkerEditor(mk, null);
+    });
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (asking) { closeAsk(); e.preventDefault(); }
+  else if (plan.mode) { setMode(plan.mode, false); e.preventDefault(); }
+});
+
+// --- panel -----------------------------------------------------------------------------
+
+const TABS = ["route", "markers", "items", "places", "quests", "guide", "position", "devices"];
+function showTab(name) {
+  window.codexPanel?.open();
+  for (const t of TABS) {
+    $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
+    $(`pane-${t}`).hidden = t !== name;
+  }
+  if (plan.mode === "marker" && name !== "markers") setMode("marker", false);
+}
+for (const t of TABS) $(`tab-${t}`).addEventListener("click", () => showTab(t));
+
+// While the player types in a field of the panel, a reload (another device,
+// a waypoint ticked off) must not replace that field: the panel is redrawn
+// once the field loses focus. The map redraws straight away.
+function typingInPanel() {
+  const a = document.activeElement;
+  return !!a && $("panel").contains(a) && (a.tagName === "TEXTAREA"
+    || (a.tagName === "INPUT" && ["text", "number", "search", ""].includes(a.getAttribute("type") || "")));
+}
+$("panel").addEventListener("focusout", () => setTimeout(() => {
+  if (plan.panelStale && !typingInPanel()) render();
+}, 0));
+
+function render() {
+  if (plan.dragging) return; // redrawn on drag end
+  // The question goes when its route is no longer the walked one (walked
+  // again or deleted on another device, another chosen).
+  if (asking && walkedRoute()?.id !== asking.id) closeAsk();
+  plan.panelStale = typingInPanel();
+  if (!plan.panelStale) renderPanel();
+  drawRoute();
+  drawMarkers();
+  const probs = $("problems");
+  probs.hidden = !plan.data.problems.length;
+  probs.replaceChildren(el("strong", { textContent: "Data files with problems:" }),
+    ...plan.data.problems.map((p) => el("div", { textContent: p })));
+  setNotice("data", plan.data.folder_error ? [
+    "Your routes and markers cannot be saved",
+    `The mod's data folder (wayfarers_codex, next to wayfarers_codex.dll) cannot be written: ${plan.data.folder_error}`,
+    "The game keeps running and the live position works, but changes are lost when the game closes, " +
+      "and the map cannot be built there. Install the mod into a folder you own (the installer does that), " +
+      "not under Program Files or a protected folder, and start the game again.",
+  ] : null);
+}
+
+function renderPanel() {
+  const d = plan.data;
+  const r = activeRoute();
+  const sel = $("route-select");
+  const routes = [...d.routes].sort((a, b) => a.name.localeCompare(b.name));
+  sel.replaceChildren(
+    el("option", { value: "", textContent: routes.length ? "Select a route" : "No routes yet" }),
+    ...routes.map((x) => el("option", { value: x.id,
+      textContent: isWalked(x) && x.hidden?.length ? `${x.name} · walked` : x.name })));
+  sel.value = r ? r.id : "";
+  $("route-options").hidden = !r;
+  $("route-kind").textContent = r ? "Active route" : "Routes";
+  $("route-progress").hidden = $("route-meter").hidden = !r || !r.waypoints.length;
+  $("route-reset").hidden = !r || !r.progress.length;
+  const last = !r && walkedRoute();
+  $("route-walked").hidden = !last;
+  if (last) $("route-walked-name").textContent = `You walked “${last.name}” to its end.`;
+  $("route-export").hidden = !r;
+  $("route-delete").hidden = !r;
+  $("route-body").hidden = !r;
+  $("route-none").hidden = !!r;
+  $("route-keep").hidden = !isQuick(r);
+  if (!isQuick(r)) $("route-keep-form").hidden = true;
+  if (r) {
+    $("route-export").href = `/api/routes/${r.id}/export`;
+    $("route-name").value = r.name;
+    $("route-radius").value = r.radius_m;
+    const own = new Set(r.waypoints.filter((w) => !w.death).map((w) => w.id));
+    const done = (state) => r.progress.filter((x) => x.state === state && own.has(x.waypoint)).length;
+    const [reached, skipped, total] = [done("reached"), done("skipped"), own.size];
+    const shown = shownWaypoints(r);
+    $("wp-count").textContent = total;
+    $("fit-route").disabled = !shown.length;
+    $("route-meter").max = total || 1;
+    $("route-meter").value = reached;
+    $("route-progress").textContent = total
+      ? `${reached} of ${total} reached${skipped ? ` · ${skipped} skipped` : ""}`
+      : "";
+    $("route-reset").hidden = !r.progress.length;
+    $("route-reset").textContent = isWalked(r) ? "Walk again" : "Reset";
+    $("wp-empty").hidden = shown.length > 0;
+    $("wp-empty").textContent = r.waypoints.length
+      ? "Walked to its end: “Walk again” brings its waypoints back."
+      : "Add your first waypoint to start planning.";
+    $("waypoints").replaceChildren(...r.waypoints.map((w, i) => waypointRow(r, w, i))
+      .filter((_, i) => !isHidden(r, r.waypoints[i])));
+    updateRanges(r, plan.player);
+  }
+  if (window.codexSelect) window.codexSelect.renderBest();
+  $("markers-empty").hidden = d.markers.length > 0;
+  $("markers").replaceChildren(...d.markers.map(markerRow));
+}
+
+function waypointRow(r, w, i) {
+  const d = doneOf(r, w);
+  const state = d ? d.state : i === r.next ? "next" : "pending";
+  const shown = shownWaypoints(r);
+  const move = (by) => moveWaypoint(r, w.id, by);
+  // What the row's labels call it.
+  const which = w.death ? "where you died" : `waypoint ${wpNo(r, i)}`;
+  const name = el("input", {
+    value: w.name, placeholder: w.death ? "Where you died" : `Waypoint ${wpNo(r, i)}`, maxLength: 80, class: "wp-name",
+    "aria-label": `Name of ${which}`,
+  });
+  name.addEventListener("change", () => editRoute((c) => {
+    const t = c.waypoints.find((v) => v.id === w.id);
+    if (t) t.name = name.value;
+  }));
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") name.blur(); });
+  const stateTitle = { reached: "Reached – click to undo", skipped: "Skipped – click to tick off",
+    next: "Next – click to tick off", pending: "Pending – click to tick off" }[state];
+  const mark = el("button", {
+    class: `wp-state wp-${state}`, "aria-label": `${stateTitle} (${which})`,
+    onclick: () => progress({ action: "toggle", waypoint: w.id }),
+  });
+  if (w.death) mark.innerHTML = DEATH_ICON;
+  else mark.textContent = String(wpNo(r, i));
+  return el("li", { class: `wp-row wp-row-${state}${w.death ? " wp-row-death" : ""}`, "data-id": w.id },
+    el("span", { class: "wp-grip", "aria-hidden": "true" }),
+    mark,
+    el("div", { class: "wp-info" }, name, el("div", { class: "wp-sub" },
+      el("span", { class: "wp-distance" }),
+      ...mapTag(r.waypoints, w),
+      ...(state === "pending" ? [] : [el("span", { class: "wp-tag", textContent: state })]))),
+    el("button", { class: "wp-focus", "aria-label": `Show ${which} on the map`,
+      onclick: () => { window.codexPanel.map(); flyTo(w); } }),
+    el("button", { class: "wp-more", "aria-expanded": "false", "aria-label": `Edit ${which}`,
+      onclick: e => {
+        const button = e.currentTarget;
+        button.setAttribute("aria-expanded", String(button.nextElementSibling.hidden));
+        button.nextElementSibling.hidden = !button.nextElementSibling.hidden;
+      }}),
+    el("span", { class: "wp-tools", hidden: true },
+      el("button", { class: "small wp-make-next", textContent: "Make next",
+        "aria-label": `Make ${which} the next`, hidden: state === "next",
+        onclick: () => progress({ action: "set_next", waypoint: w.id }) }),
+      el("button", { class: "small wp-up", textContent: "↑ Up", disabled: w === shown[0],
+        "aria-label": `Move ${which} up`, onclick: () => move(-1) }),
+      el("button", { class: "small wp-down", textContent: "↓ Down", disabled: w === shown.at(-1),
+        "aria-label": `Move ${which} down`, onclick: () => move(1) }),
+      el("button", { class: "small danger wp-del", textContent: "Remove",
+        "aria-label": `Delete ${which}`,
+        onclick: () => editRoute((c) => { c.waypoints = c.waypoints.filter((v) => v.id !== w.id); }) })));
+}
+
+// Drag a waypoint's grip to move it in the route (stage 40): pointer
+// events, so a mouse, a pen and a finger all work; the grip alone starts
+// it, so the list still scrolls under a finger elsewhere. A line shows
+// where it lands; on drop the route is saved in the new order, as Up and
+// Down do (which stay in the row's menu for the keyboard).
+(() => {
+  const list = $("waypoints");
+  let drag = null; // { id, row, pointer, startY, k, to, moved, line, scroller, raf }
+  const others = () => [...list.children].filter((e) => e.classList.contains("wp-row") && e !== drag.row);
+  function place(y) {
+    const rows = others();
+    let to = rows.length;
+    for (let j = 0; j < rows.length; j++) {
+      const b = rows[j].getBoundingClientRect();
+      if (y < b.top + b.height / 2) { to = j; break; }
+    }
+    drag.to = to;
+    const lb = list.getBoundingClientRect();
+    const at = to < rows.length ? rows[to].getBoundingClientRect().top : rows.length ? rows[rows.length - 1].getBoundingClientRect().bottom : lb.top;
+    drag.line.style.top = `${Math.round(at - lb.top - 1)}px`;
+    drag.line.hidden = to === drag.k;
+    drag.row.style.transform = `translateY(${Math.round(y - drag.startY)}px)`;
+  }
+  // Near the panel's top or bottom edge the list scrolls along.
+  function edgeScroll() {
+    if (!drag) return;
+    const s = drag.scroller.getBoundingClientRect();
+    const by = drag.y < s.top + 48 ? -8 : drag.y > s.bottom - 48 ? 8 : 0;
+    if (by && drag.moved) {
+      const before = drag.scroller.scrollTop;
+      drag.scroller.scrollTop += by;
+      drag.startY -= drag.scroller.scrollTop - before;
+      place(drag.y);
+    }
+    drag.raf = requestAnimationFrame(edgeScroll);
+  }
+  function end(save) {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    cancelAnimationFrame(d.raf);
+    d.line.remove();
+    d.row.classList.remove("dragging");
+    d.row.style.transform = "";
+    list.classList.remove("reordering");
+    plan.dragging = false;
+    if (save && d.moved && d.to !== d.k) {
+      // Rows are only the waypoints in sight: the one it lands before
+      // says where.
+      const before = [...list.children].filter((e) => e.classList.contains("wp-row") && e !== d.row)[d.to]?.dataset.id;
+      editRoute((c) => {
+        const k = c.waypoints.findIndex((v) => String(v.id) === d.id);
+        if (k < 0) return;
+        const [x] = c.waypoints.splice(k, 1);
+        const at = c.waypoints.findIndex((v) => String(v.id) === before);
+        c.waypoints.splice(at < 0 ? c.waypoints.length : at, 0, x);
+      });
+    } else render();
+  }
+  list.addEventListener("pointerdown", (e) => {
+    const grip = e.target.closest(".wp-grip");
+    if (!grip || drag || (e.pointerType === "mouse" && e.button !== 0)) return;
+    const row = grip.closest(".wp-row");
+    const id = row.dataset.id;
+    const k = [...list.children].filter((x) => x.classList.contains("wp-row")).indexOf(row);
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const line = el("li", { class: "wp-drop-line", "aria-hidden": "true", hidden: true });
+    list.append(line);
+    drag = { id, row, pointer: e.pointerId, startY: e.clientY, y: e.clientY, k, to: k, moved: false, line,
+      scroller: $("panel-content") };
+    plan.dragging = true;
+    drag.raf = requestAnimationFrame(edgeScroll);
+  });
+  list.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    drag.y = e.clientY;
+    if (!drag.moved && Math.abs(e.clientY - drag.startY) < 4) return;
+    if (!drag.moved) { drag.moved = true; drag.row.classList.add("dragging"); list.classList.add("reordering"); }
+    place(e.clientY);
+  });
+  list.addEventListener("pointerup", (e) => { if (drag && e.pointerId === drag.pointer) end(true); });
+  list.addEventListener("pointercancel", (e) => { if (drag && e.pointerId === drag.pointer) end(false); });
+  list.addEventListener("lostpointercapture", (e) => { if (drag && e.pointerId === drag.pointer) end(true); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drag) { e.preventDefault(); end(false); } });
+})();
+
+// Straight-line range is meaningful only with a live fix on the same map.
+function updateRanges(r, player) {
+  if (!r || $("pane-route").hidden || document.body.classList.contains("panel-closed")) return;
+  const byId = new Map(r.waypoints.map((w) => [String(w.id), w]));
+  for (const row of $("waypoints").children) {
+    const w = byId.get(row.dataset.id);
+    if (!w) continue;
+    const node = row.querySelector(".wp-distance");
+    const label = player?.live && !player.inside && mapOf(w) === player.name
+      ? fmtDistance(distance(player,w)) + " " + compass(bearing(player,w))
+      : MAP_TITLE[mapOf(w)] || mapOf(w);
+    if (node.textContent !== label) node.textContent = label;
+  }
+}
+
+$("fit-route").addEventListener("click", () => {
+  const r = activeRoute();
+  if (!r?.waypoints.length) return;
+  window.codexPanel.map();
+  followBox.checked = false;
+  const all = shownWaypoints(r);
+  if (!all.length) return;
+  if (!all.some(onShown)) pickMap(mapOf(r.waypoints[r.next] || all[0]));
+  const points = all.filter(onShown);
+  map.invalidateSize({pan:false});
+  map.fitBounds(points.map(w => ll(w.x,w.y)), {paddingTopLeft:[48,80], paddingBottomRight:[68,108],maxZoom:1});
+  if (points.length < all.length) toast("Showing waypoints on this map only.");
+});
+
+// A small tag naming the map of a waypoint or marker, when a list mixes
+// maps or it is not on the overworld.
+function mapTag(all, p) {
+  const mixed = all.some((q) => mapOf(q) !== mapOf(all[0]));
+  if (!mixed && mapOf(p) === "overworld") return [];
+  return [el("span", { class: "wp-map", textContent: MAP_SHORT[mapOf(p)] || mapOf(p),
+    title: `On the ${MAP_TITLE[mapOf(p)] || mapOf(p)} map` })];
+}
+
+function markerRow(mk) {
+  return el("li", { class: "marker-row", "data-id": mk.id },
+    el("span", { class: `pin pin-${mk.color}`, "aria-hidden": "true" }),
+    el("button", { class: "link", textContent: mk.label || "Marker",
+      onclick: () => { flyTo(mk); openMarkerEditor(mk, null); } }),
+    ...mapTag(plan.data.markers, mk),
+    el("button", { class: "small danger", textContent: "✕", "aria-label": `Delete marker ${mk.label}`,
+      onclick: () => deleteMarker(mk.id) }));
+}
+
+function flyTo(p) {
+  followBox.checked = false;
+  if (!onShown(p)) pickMap(mapOf(p));
+  map.setView(ll(p.x, p.y), Math.max(map.getZoom(), -1));
+}
+
+function focusWaypoint(id) {
+  showTab("route");
+  const row = document.querySelector(`.wp-row[data-id="${id}"]`);
+  if (row) {
+    row.scrollIntoView({ block: "nearest" });
+    row.classList.add("flash");
+    setTimeout(() => row.classList.remove("flash"), 900);
+  }
+}
+
+// Route list and its buttons.
+$("route-select").addEventListener("change", (e) => setActive(e.target.value || null));
+// New: a route named "Route N", ready for waypoints (click the map).
+$("route-new").addEventListener("click", () => enqueue(async () => {
+  const names = new Set(plan.data.routes.map((r) => r.name));
+  let n = plan.data.routes.length + 1;
+  while (names.has(`Route ${n}`)) n++;
+  await newRoute(`Route ${n}`);
+  showTab("route");
+  setMode("wp", true);
+  $("route-settings").open = true;
+  $("route-name").focus();
+  $("route-name").select();
+}));
+// "Keep as…": a quick route gets a name of its own.
+$("route-keep-open").addEventListener("click", () => {
+  $("route-keep-form").hidden = false;
+  $("route-keep-name").value = "";
+  $("route-keep-name").focus();
+});
+const keepRoute = () => {
+  const name = $("route-keep-name").value.trim();
+  if (!name) { $("route-keep-name").focus(); return; }
+  $("route-keep-form").hidden = true;
+  editRoute((c) => { c.name = name; }).then(() => toast(`Kept as “${name}”.`));
+};
+$("route-keep-save").addEventListener("click", keepRoute);
+$("route-keep-name").addEventListener("keydown", (e) => { if (e.key === "Enter") keepRoute(); });
+$("route-name").addEventListener("change", (e) => editRoute((c) => { c.name = e.target.value; }));
+$("route-name").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
+$("route-radius").addEventListener("change", (e) => {
+  const v = Number(e.target.value);
+  if (Number.isFinite(v)) editRoute((c) => { c.radius_m = v; });
+});
+$("route-reset").addEventListener("click", () => progress({ action: "reset" }));
+// "Walk again" for a walked route that is no longer followed.
+$("route-walked-again").addEventListener("click", () => enqueue(async () => {
+  const r = walkedRoute();
+  if (!r) return;
+  await api("POST", `/api/routes/${r.id}/progress`, { action: "reset" });
+  await fetchData();
+}));
+$("hud-close").addEventListener("click", () => { plan.barGone = plan.barFor; updateGuide(); });
+$("mode-wp").addEventListener("click", () => setMode("wp"));
+$("mode-marker").addEventListener("click", () => setMode("marker"));
+
+// Delete asks twice: the first press arms the button for a few seconds.
+$("route-delete").addEventListener("click", (e) => {
+  const b = e.currentTarget;
+  const label = b.querySelector("span");
+  if (!b.classList.contains("armed")) {
+    b.classList.add("armed");
+    label.textContent = "Really delete?";
+    clearTimeout(b.timer);
+    b.timer = setTimeout(() => { b.classList.remove("armed"); label.textContent = "Delete"; }, 4000);
+    return;
+  }
+  b.classList.remove("armed");
+  label.textContent = "Delete";
+  const r = activeRoute();
+  if (r) enqueue(async () => { await api("DELETE", `/api/routes/${r.id}`); await fetchData(); });
+});
+
+// Import: the server checks the file; the imported route becomes active.
+$("route-import").addEventListener("click", () => $("route-file").click());
+$("route-file").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  enqueue(async () => {
+    let parsed;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      throw new Error(`${file.name} is not a route file (not JSON)`);
+    }
+    const r = await api("POST", "/api/routes", parsed);
+    await api("POST", "/api/active", { route: r.id });
+    await fetchData();
+    toast(`Imported “${r.name}” with ${r.waypoints.length} waypoints.`);
+  });
+});
+
+// --- live progress -------------------------------------------------------------------
+
+// A small dungeon's name by its id (`m30_02`): the item list's, else its
+// mark's on the map.
+function dungeonName(id) {
+  const I = window.codexItems;
+  const dg = I && I.items && I.items.dungeonById ? I.items.dungeonById.get(id) : null;
+  if (dg && dg.d.name && dg.d.name !== id) return dg.d.name;
+  const P = window.codexPlaces;
+  const mark = P && P.dungeonPlace ? P.dungeonPlace(id) : null;
+  return mark && mark.name ? mark.name : "a dungeon";
+}
+
+// The walked route the bar speaks of, if it has one to speak of: the one
+// followed, or the one walked while this page looked. `goes`: walked
+// routes go from sight, so its bar does after a moment too.
+function doneRoute() {
+  const active = activeRoute();
+  if (active) {
+    plan.justWalked = null;
+    return isWalked(active) ? { route: active, goes: !!active.hidden?.length } : null;
+  }
+  const r = walkedRoute();
+  return r && r.id === plan.justWalked ? { route: r, goes: true } : null;
+}
+
+// The bar for a walked route: shown until dismissed, or for a moment when
+// walked routes go from sight; a new next waypoint brings the bar anew.
+function doneBar() {
+  const done = doneRoute();
+  const id = done ? done.route.id : null;
+  if (id !== plan.barFor) {
+    clearTimeout(plan.barTimer);
+    plan.barTimer = null;
+    plan.barFor = id;
+    plan.barGone = null;
+  }
+  if (done && done.goes && !plan.barTimer) {
+    plan.barTimer = setTimeout(() => { plan.barGone = id; updateGuide(); }, DONE_BAR_MS);
+  }
+  return done && plan.barGone !== id ? done.route : null;
+}
+
+function updateGuide() {
+  const r = activeRoute();
+  const hud = $("hud");
+  const done = doneBar();
+  $("hud-close").hidden = !done;
+  const next = r && r.next !== null && r.next !== undefined ? r.waypoints[r.next] : null;
+  const p = plan.player;
+  updateRanges(r, p);
+  $("hud-range").hidden = true;
+  $("hud-kicker").textContent = !next ? "Journey"
+    : next.death ? "Back to where you died" : `Next waypoint · ${wpNo(r, r.next)}/${wpCount(r)}`;
+  // "Fast travel to <grace> (120 m from it)" from the guide (guide.js).
+  const ft = typeof fastTravelText === "function" ? fastTravelText(r, next) : "";
+  $("hud-ft").textContent = ft;
+  $("hud-ft").hidden = !ft;
+  if (!next && !done) {
+    hud.hidden = true;
+    guideLine.setLatLngs([]);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
+  hud.hidden = false;
+  if (!next) {
+    $("hud-text").textContent = `${done.name}: route complete`;
+    $("hud").title = "";
+    $("hud-arrow").classList.remove("away");
+    $("hud-arrow").classList.add("done");
+    $("hud-arrow").style.transform = "";
+    guideLine.setLatLngs([]);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
+  const label = next.death ? wpTitle(r, r.next) : `${wpNo(r, r.next)}/${wpCount(r)} ${wpTitle(r, r.next)}`;
+  // The bar's heading gives "Next waypoint · 2/4" (stage 40): its text
+  // starts with the waypoint's name.
+  const name = wpTitle(r, r.next);
+  const arrow = $("hud-arrow");
+  arrow.classList.remove("done", "away");
+  // On another map than the player's (or than the shown one, with no
+  // player): its map's name, no distance across maps.
+  const elsewhere = p ? mapOf(next) !== p.name : !onShown(next);
+  // The walking path (paths.js): its length left, or why there is none.
+  const w = p && window.codexWalk ? window.codexWalk.guide(next, p) : null;
+  // Through connections between the maps (a lift, a sending gate, a way
+  // down): what to take and how far it is after it; the arrow points to
+  // the first connection.
+  if (w && w.found && w.via.length) {
+    const at = { x: w.via[0].from.at[0], y: w.via[0].from.at[1] };
+    $("hud-text").textContent = `${p.inside ? `In ${dungeonName(p.inside)} · ` : ""}${name} · ${window.codexWalk.crossText(w)}`
+      + (elsewhere ? ` · ${MAP_TITLE[mapOf(next)] || mapOf(next)}` : "")
+      + (p.live ? "" : " (from last known position)");
+    $("hud").title = "";
+    arrow.style.transform = `rotate(${bearing(p, at).toFixed(0)}deg)`;
+    guideLine.setLatLngs([]);
+    window.codexWalk.draw();
+    return;
+  }
+  if (!p || elsewhere) {
+    $("hud-text").textContent = `${name}${elsewhere ? ` · ${MAP_TITLE[mapOf(next)] || mapOf(next)}` : ""}`;
+    arrow.classList.add(elsewhere ? "away" : "done");
+    arrow.style.transform = "";
+    guideLine.setLatLngs([]);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
+  const dist = distance(p, next);
+  const deg = bearing(p, next);
+  // Inside a small dungeon: where, and how far on foot ("In Stormfoot
+  // Catacombs: 120 m to 1/3 Boss on foot"); a straight distance through
+  // the rock says nothing.
+  if (p.inside) {
+    const where = `In ${dungeonName(p.inside)}`;
+    let t = `${where} · ${name}`;
+    if (w && w.found && !w.off && w.entrance) {
+      t = `${where}: ${fmtDistance(w.rest)} on foot to the entrance of ${w.entrance.name || dungeonName(w.entrance.dungeon)}, the rest is inside`;
+    } else if (w && w.found && !w.off) {
+      t = `${where}: ${fmtDistance(w.rest)} to ${label} on foot`;
+      // The waypoint is outside: how far the way out is.
+      if (w.out) t += ` · ${fmtDistance(w.out.rest)} to the way out`;
+    }
+    else if (w && w.found === false) t += " · no walking path from in here";
+    else if (w && w.building !== undefined) t += ` · paths ${w.building}%`;
+    $("hud-text").textContent = t;
+    $("hud").title = w && w.found === false ? (window.codexWalk.REASON_TEXT[w.reason] || "") : "";
+    arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
+    guideLine.setLatLngs([]);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
+  let walkText = "";
+  let walkTitle = "";
+  if (w && w.found && !w.off && w.entrance) {
+    // Inside a small dungeon no way reaches from out here (stage 50): the
+    // path leads to its entrance, the rest is inside.
+    const e = w.entrance;
+    walkText = ` · ${fmtDistance(w.rest)} on foot to the entrance of ${e.name || dungeonName(e.dungeon)}, the rest is inside`;
+    walkTitle = window.codexWalk.entranceText(e);
+  } else if (w && w.found && !w.off) {
+    walkText = ` · ${fmtDistance(w.rest)} on foot`;
+    // The waypoint's own floor is not reached (no way known): the path
+    // ends on the ground over or under it.
+    if (Math.abs(w.endsOff) > 0) {
+      walkText += ` (ends ${Math.round(Math.abs(w.endsOff))} m ${w.endsOff > 0 ? "above" : "below"} it)`;
+      walkTitle = "No walking path is known to the waypoint's own floor from here: the path ends on the ground over or under it.";
+    }
+  } else if (w && w.found === false) {
+    walkText = " · no walking path";
+    walkTitle = window.codexWalk.REASON_TEXT[w.reason] || "";
+  } else if (w && w.building !== undefined) walkText = ` · paths ${w.building}%`;
+  $("hud-text").textContent = name + walkText + (p.live ? "" : " (from last known position)");
+  $("hud-range").hidden = false;
+  $("hud-range").textContent = fmtDistance(dist) + " " + compass(deg);
+  $("hud").title = walkTitle;
+  arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
+  // The straight line, unless the walking path is drawn instead.
+  const walking = w && w.found;
+  guideLine.setLatLngs(p.name === shownMap && !walking ? [ll(p.x, p.y), ll(next.x, next.y)] : []);
+  if (window.codexWalk) window.codexWalk.draw();
+}
+
+hooks.position.push((p, last) => {
+  // Inside a small dungeon (a cave, a catacomb) the paths go on from
+  // where the player really is, under the map; `inside` is its id
+  // (`m30_02`). The dot on the map stays at the last place outside.
+  const inside = p.inside && p.status === "tracking" && !(p.map && p.map.live) ? p.inside : null;
+  plan.player = inside
+    ? { name: inside.name, x: inside.x, y: inside.y, live: true, inside: String(p.block || "").slice(0, 6),
+      h: p.global ? p.global.y : undefined }
+    : last
+      ? { name: last.name, x: last.x, y: last.y, live: !!(p.map && p.map.live && p.status === "tracking") }
+      : null;
+  updateGuide();
+});
+hooks.shown.push(() => {
+  drawRoute();
+  drawMarkers();
+  // Redraws the add-mode hint for the map now shown.
+  if (plan.mode) setMode(plan.mode, true);
+});
+hooks.data.push(reload);
+hooks.open.push(reload);
+
+// For scripted page tests.
+window.codexPlan = plan;
+plan.addToRoute = addToRoute;
+plan.bestSlot = bestSlot;

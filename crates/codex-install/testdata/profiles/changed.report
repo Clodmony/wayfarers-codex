@@ -1,0 +1,9 @@
+savefile = "x.sl2"
+[[supports]]
+game = "eldenring"
+since_version = "2"
+[[natives]]
+path = 'wayfarers_codex.dll'
+enabled = false
+[settings]
+x = 1

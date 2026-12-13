@@ -1,0 +1,70 @@
+name: Bug report
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where in the game
+      description: The Site of Grace, dungeon or area, and if it is about a route, which waypoint. "Not about a place" is fine too.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Wayfarer’s Codex version
+      description: The version in the release zip's name, or in the log's first line ("Wayfarer’s Codex 0.5.5 loaded").
+      placeholder: "0.5.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux (Steam with Proton)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Game and me3 versions
+      description: The game's version (the title screen, or install.exe / install.sh say it) and `me3 --version`.
+      placeholder: "game 2.7.2.0, me3 0.13.0"
+  - type: dropdown
+    id: coop
+    attributes:
+      label: Seamless Co-op
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true
+  - type: textarea
+    id: mods
+    attributes:
+      label: Other mods
+      description: Other mods in the same me3 profile, if any (an overhaul such as ELDEN RING Reforged, for example).
+  - type: textarea
+    id: log
+    attributes:
+      label: The log
+      description: |
+        `wayfarers_codex.log`, next to `wayfarers_codex.dll`:
+        - Windows: in the folder you unpacked the zip to, or `%LOCALAPPDATA%\WayfarersCodex\wayfarers_codex.log` if you used `install.exe`.
+        - Linux: in the folder you unpacked the zip to, by default `~/.local/share/wayfarers-codex/wayfarers_codex.log`.
+        Drag the file here, or paste the lines around the problem. It names folders on your PC: remove what you do not want to share.
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: Drag a picture of the page or the game here.

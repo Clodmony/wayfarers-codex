@@ -1,0 +1,16 @@
+name: Feature request
+description: An idea for the map, the page or the in-game guide.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What you would like, and what you would use it for while playing.
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: How you get by today, a picture or a sketch, other mods or tools that do something like it.

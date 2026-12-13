@@ -1,0 +1,18 @@
+[package]
+name = "codex-install"
+description = "Wayfarer's Codex: the Windows installer (install.exe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "install"
+path = "src/main.rs"
+
+[dependencies]
+codex-core = { path = "../codex-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }

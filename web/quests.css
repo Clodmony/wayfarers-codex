@@ -1,0 +1,107 @@
+/* Wayfarer’s Codex page: the Quests tab and the NPC markers (stage 25).
+   Only classes of its own (`quest…`); the popup takes the page's shared
+   styles (`item-popup-body`, `item-title`, `route-buttons`). */
+
+/* On the map: a round mark with a figure, tinted by the line's state. */
+.quest-npc { cursor: pointer; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7)); }
+.quest-npc-disc { fill: var(--panel); stroke: var(--teal); stroke-width: 2; }
+.quest-npc-mark { fill: var(--teal); stroke: none; }
+.quest-npc.quest-active .quest-npc-disc { stroke: var(--accent); }
+.quest-npc.quest-active .quest-npc-mark { fill: var(--accent); }
+.quest-npc.quest-done .quest-npc-disc, .quest-npc.quest-failed .quest-npc-disc, .quest-npc.quest-locked .quest-npc-disc { stroke: var(--muted); }
+.quest-npc.quest-done .quest-npc-mark, .quest-npc.quest-failed .quest-npc-mark, .quest-npc.quest-locked .quest-npc-mark { fill: var(--muted); }
+
+/* The tab. */
+#quests-search { width: 100%; min-height: 44px; border-color: #677781; padding-left: 13px; margin: 12px 0 4px; background: #0c151b; }
+#quests-search:focus { border-color: var(--accent); }
+.quest-group { margin-top: 22px; padding-bottom: 8px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+.quest-group .count { margin-left: auto; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.quest-list, .quest-steps, .quest-ends, .quest-places { list-style: none; margin: 0; padding: 0; }
+.quest-line { padding: 8px 0; border-bottom: 1px solid #35444b80; }
+.quest-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; width: 100%; min-height: 34px;
+  padding: 2px 0; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; font: inherit;
+}
+.quest-head:hover .quest-name, .quest-head:focus-visible .quest-name { color: var(--accent); }
+.quest-name { font-weight: 600; overflow-wrap: anywhere; }
+.quest-line.quest-done .quest-name, .quest-line.quest-failed .quest-name, .quest-line.quest-locked .quest-name { color: var(--muted); }
+.quest-badge {
+  flex: none; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px;
+  font-size: 11px; white-space: nowrap; color: var(--muted);
+}
+.quest-badge.quest-active { color: var(--accent); border-color: var(--accent); }
+.quest-badge.quest-done { color: var(--ok); border-color: #a1cfad80; }
+.quest-badge.quest-failed, .quest-badge.quest-locked { color: var(--bad); border-color: #ffab9b80; }
+.quest-summary p { margin: 2px 0 0; overflow-wrap: anywhere; }
+.quest-current { color: var(--text); }
+
+.quest-detail { padding: 4px 0 6px; }
+.quest-detail h3 { margin: 12px 0 4px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.quest-places li { padding: 2px 0; overflow-wrap: anywhere; }
+.quest-place-npc { color: var(--muted); }
+.quest-step { display: flex; gap: 8px; padding: 7px 8px; border-left: 2px solid transparent; }
+.quest-step + .quest-step { border-top: 1px solid #35444b60; }
+.quest-tick { flex: none; width: 16px; text-align: center; color: var(--muted); }
+.quest-step.done .quest-tick { color: var(--ok); }
+.quest-step.done .quest-step-text { color: var(--muted); }
+.quest-step.current { background: #e5bb8d14; border-left-color: var(--accent); border-radius: 0 4px 4px 0; }
+.quest-step.current .quest-tick { color: var(--accent); }
+.quest-step.current .quest-step-text { color: var(--text); font-weight: 600; }
+.quest-step-body { min-width: 0; flex: 1; }
+.quest-step-body p { margin: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.quest-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px !important; }
+.quest-tag {
+  display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px;
+  font-size: 11px; line-height: 18px; color: var(--muted); white-space: nowrap;
+}
+.quest-tag.warn { color: var(--warn); border-color: #edc38080; }
+.quest-tag.ok { color: var(--ok); border-color: #a1cfad80; }
+.quest-tag.place { color: var(--teal); border-color: #9bd8d160; white-space: normal; }
+.quest-tag.dlc { color: var(--teal); border-color: #9bd8d160; }
+.quest-note { margin-top: 4px !important; }
+.quest-go { margin-top: 8px; flex-wrap: wrap; }
+.quest-end { padding: 4px 0; overflow-wrap: anywhere; }
+.quest-end.reached { color: var(--text); font-weight: 600; }
+.quest-reached { color: var(--muted); font-weight: normal; }
+.quest-dead { color: var(--bad); }
+.quest-wiki { margin: 8px 0 0; }
+
+/* The popup of an NPC's marker. */
+.quest-popup-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.quest-popup-body p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.quest-next-label { color: var(--muted); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* Rewards (stage 34): a row of chips under a closed line, groups by step
+   and end in an opened one. */
+.quest-rewards { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; }
+.quest-rewards.open { display: block; margin-top: 0; }
+.quest-rewards-label, .quest-reward-label {
+  font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin-right: 2px;
+}
+.quest-reward-group { padding: 6px 0; }
+.quest-reward-group + .quest-reward-group { border-top: 1px solid #35444b60; }
+.quest-reward-group > p { margin: 2px 0 0; overflow-wrap: anywhere; }
+.quest-reward-end { color: var(--text); }
+.quest-reward-locks .quest-tag { margin-right: 2px; }
+.quest-reward-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 4px; }
+.quest-reward {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 28px; padding: 2px 8px 2px 3px;
+  border: 1px solid var(--line); border-radius: 999px; background: #0c151b; color: var(--text);
+  font: inherit; font-size: 12px; line-height: 1.2; text-align: left; cursor: pointer;
+}
+.quest-reward:hover, .quest-reward:focus-visible { border-color: var(--accent); }
+.quest-reward .list-icon, .quest-reward .swatch { flex: none; width: 20px; height: 20px; border-radius: 50%; }
+.quest-reward .swatch { width: 10px; height: 10px; margin: 0 5px; }
+.quest-reward-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.quest-reward-how { flex: none; font-size: 10px; color: var(--teal); }
+.quest-reward-tick { flex: none; color: var(--ok); }
+.quest-reward.got { border-color: #a1cfad80; }
+.quest-reward.got .quest-reward-name { color: var(--muted); }
+.quest-reward.locked { opacity: 0.55; }
+.quest-reward.locked .quest-reward-name { text-decoration: line-through; }
+.quest-rewards-more { padding: 0 2px; }
+.quest-rewards-hidden { margin: 4px 0 0; }
+@media (max-width: 600px) {
+  .quest-reward { min-height: 32px; font-size: 13px; }
+}

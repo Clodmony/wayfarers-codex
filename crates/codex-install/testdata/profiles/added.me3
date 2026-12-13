@@ -1,0 +1,23 @@
+profileVersion = "v1"
+
+# Ours.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'wayfarers_codex.dll'
+
+# My UI mod
+[[packages]]
+id = "ui-mod"
+path = 'ui-mod'   # beside the profile
+
+[[natives]]
+path = "C:\\mods\\second.dll"
+load_after = [
+  # ours first
+  { id = "wayfarers_codex.dll", optional = true },
+]
+[natives.initializer]
+delay = { ms = 1000 }

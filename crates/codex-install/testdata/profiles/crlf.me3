@@ -1,0 +1,13 @@
+﻿profileVersion = "v1"
+
+# Ours.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'wayfarers_codex.dll'
+
+# mine
+[[packages]]
+path = "mod"

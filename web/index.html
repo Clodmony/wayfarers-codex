@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wayfarer’s Codex</title>
+  <link rel="stylesheet" href="/vendor/leaflet.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/places.css">
+  <link rel="stylesheet" href="/quests.css">
+  <link rel="stylesheet" href="/details.css">
+  <link rel="stylesheet" href="/merchants.css">
+  <link rel="stylesheet" href="/logbook.css">
+  <link rel="stylesheet" href="/pad.css">
+</head>
+<body>
+          <svg style="position:absolute;width:0;height:0" viewBox="0 0 340 140" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+            <defs>
+              <linearGradient id="sky" x2="0" y2="1">
+                <stop stop-color="#613338"/><stop offset=".34" stop-color="#d56941"/><stop offset=".6" stop-color="#ffa955"/><stop offset="1" stop-color="#502f38"/>
+              </linearGradient>
+              <linearGradient id="sun" x2="0" y2="1">
+                <stop stop-color="#ffe1a1"/><stop offset="1" stop-color="#ff9853"/>
+              </linearGradient>
+              <linearGradient id="fade">
+                <stop stop-color="#241f24"/><stop offset=".3" stop-color="#251f24" stop-opacity=".94"/><stop offset=".57" stop-color="#221d23" stop-opacity=".52"/><stop offset=".76" stop-color="#241f24" stop-opacity="0"/>
+              </linearGradient>
+              <linearGradient id="mist" x2="0" y2="1">
+                <stop offset=".3" stop-color="#1b191d" stop-opacity="0"/><stop offset=".93" stop-color="#1b191d" stop-opacity=".75"/>
+              </linearGradient>
+              <g id="spire">
+                <path d="M-3 0h6v-27l1-2H3l-3-17-3 17h-1l1 2Z"/>
+                <path d="M-2-24h.8v4H-2ZM0-24h.8v4H0Z" fill="#ed9155"/>
+              </g>
+              <path id="pine" d="m0 0-2-1 1-1-5 1 3-3-2 .4 3-4-2 1 3-5-2 1 3-10 2 9-1-.5 3 6-2-1 3 4-2-1 3 4-4-1 1 1Z"/>
+              <filter id="grain"><feTurbulence baseFrequency=".73" numOctaves="3" stitchTiles="stitch"/></filter>
+
+            <g id="vista">
+              <path fill="url(#sky)" d="M0 0h340v140H0z"/>
+              <circle cx="245" cy="53" r="34" fill="url(#sun)"/>
+              <path fill="#ffbb76" opacity=".65" d="M153 28h63l-17 2h-48Zm45 5h34l-29 1Zm58 3 37-4 17 3 30-2v3Zm-66 15 20-2 31 3h-61Zm15 4h51l-44 2Zm63-41h34l-43 1Z"/>
+              <path fill="#874340" d="m110 59 17-9 23 6 32-8 9 4 8-2 21 18 11-4 17 3 35-17 15 3 10-4 15 5 17-14v100H110Z"/>
+              <path fill="#bc5a39" d="m113 50 31 18 19-3 22 6 6-6 13 2 8 6 17 2 11-6 23 6 38-9 17 4 22-11v81H119Z"/>
+              <path fill="#723a36" d="m105 67 32-7 13 5 9-2 10 6 14-3 7 1 14 11 8 1 12 6 26-6 30-2 24-9 36-2v74H105Z"/>
+              <path fill="#613234" d="M180 55q4 0 6 3 1-3 6-3l-6 5Zm25-15 5 2 4-2-4 4Zm-12 4q3 0 4 2l4-2-4 4Zm30-14 4 1 3-2-3 4Zm-41 4 3 1 3-1-3 3Z"/>
+              <g fill="#37232a">
+                <path d="M230 87v-9l6-2v-8h7v-4h5V52h7V41h5v6h6V31h6v9h5v5h8v-4h4v13l6-3v12h8v6l10 2 9-5 18-1v75H220Z"/>
+                <use href="#spire" transform="translate(269 63) scale(1.18)"/>
+                <use href="#spire" transform="translate(257 60) scale(.87)"/>
+                <use href="#spire" transform="translate(277 64) scale(.94)"/>
+                <use href="#spire" transform="translate(252 70) scale(.72)"/>
+                <use href="#spire" transform="translate(246 74) scale(.56)"/>
+                <use href="#spire" transform="translate(288 57) scale(.69)"/>
+                <use href="#spire" transform="translate(295 73) scale(.68)"/>
+                <use href="#spire" transform="translate(283 55) scale(.83)"/>
+                <use href="#spire" transform="translate(239 79) scale(.43)"/>
+                <path d="M263 33h1v-9h-1Zm6-21V3h.6v2l9 1-9 1v5Zm-13 11v-9h.5v2l7 1-7 1v5Z"/>
+                <path fill="#1d1b22" d="M257 68V53h4v-4l4-6 5 5v5h4v-3h3v3h3V42l3-8 3 8v19h4v-3h3v6l8 3 15 1 24-12v84H185l17-36 13-3 5-10 6-3 2-9 10-1 3-4h4l2-4Z"/>
+                <path fill="#f78749" d="M263 54h1v5h-1Zm3 0h1v5h-1Zm-13 6h1v4h-1Zm29-16h1v4h-1Zm0 8h1v4h-1Zm-10 6h1v3h-1Zm-26 10h1v2h-1Z"/>
+              </g>
+              <path fill="#39262d" d="M51 58 110 52 166 80l9-2 23 12 12-3 8 5 27-9 13-5 9 2 9-6 20 2 20 12 26 6v46H51Z"/>
+              <g fill="#17171d">
+                <path d="m160 140 13-28 38-5 2-4 15-4 9-7 13 1 19-5 39-9 31-21 6 82Z"/>
+                <use href="#pine" transform="translate(330 77) scale(2.6)"/><use href="#pine" transform="translate(338 84) scale(2.2)"/>
+                <use href="#pine" transform="translate(319 87) scale(1.7)"/><use href="#pine" transform="translate(310 87) scale(1.4)"/>
+                <use href="#pine" transform="translate(305 85) scale(.7)"/><use href="#pine" transform="translate(291 89) scale(.9)"/>
+                <use href="#pine" transform="translate(259 98) scale(.8)"/><use href="#pine" transform="translate(250 96) scale(.56)"/>
+                <use href="#pine" transform="translate(192 123) scale(2.5)"/><use href="#pine" transform="translate(177 110) scale(2.2)"/>
+                <use href="#pine" transform="translate(202 110) scale(1.3)"/>
+              </g>
+              <path d="M0 0h340v140H0z" filter="url(#grain)" opacity=".12"/>
+              <path fill="url(#fade)" d="M0 0h340v140H0z"/>
+              <path fill="url(#mist)" d="M0 0h340v140H0z"/>
+            </g>
+            </defs>
+          </svg>
+  <header class="app-header">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 44 40" width="42" height="40" aria-hidden="true" fill="currentColor">
+        <path d="M2 35 21 2l12 21-8-4-4-7-9 16 11-6-2-4 13 6 8 11-17-8-15 8Z"/>
+        <path d="m15 36 10-6 10 6-10-2Z"/>
+      </svg>
+      <h1>Wayfarer’s <span>Codex</span></h1>
+    </div>
+    <nav id="maptabs" class="maptabs" role="tablist" aria-label="Maps">
+      <button role="tab" id="maptab-overworld" aria-selected="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 19 10 5l5 9 3-5 5 10H2ZM7 11l3 2 2-2"/></svg>Overworld<span class="badge"></span></button>
+      <button role="tab" id="maptab-underground" aria-selected="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 19h6l1-5 3-4 3 4 1 5h6L19 8l-7-5-7 5-3 11Z"/></svg>Underground<span class="badge"></span></button>
+      <button role="tab" id="maptab-dlc" aria-selected="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.7 14.3A9 9 0 0 1 9.7 3.2a9 9 0 1 0 11 11.1ZM17 3v6m-3-3h6"/></svg>Realm of Shadow<span class="badge"></span></button>
+    </nav>
+    <span id="status" class="pill pill-wait" role="status">Connecting…</span>
+    <button id="logbook-open" class="logbook-open" aria-expanded="false" aria-controls="logbook" aria-label="Logbook"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M4 4.5C6.5 3.5 9.5 3.5 12 5.5v15c-2.5-2-5.5-2-8-1Z M20 4.5c-2.5-1-5.5-1-8 1v15c2.5-2 5.5-2 8-1Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span class="logbook-open-text">Logbook</span></button>
+    <button id="lb-split-toggle" class="lb-split-toggle" aria-pressed="false" aria-controls="logbook" aria-label="Logbook beside the map" title="Logbook beside the map (split view)"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M3 5h18v14H3Zm11 0v14M17 9h1m-1 3h1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></button>
+  </header>
+  <main>
+    <div id="mapwrap">
+      <div id="map" aria-label="World map with the player's position"></div>
+      <div id="map-extras" hidden>
+        <label class="layers-row"><input type="checkbox" id="paths-on" checked> Guidance path</label>
+        <label class="layers-row"><input type="checkbox" id="grid"> Block grid</label>
+      </div>
+      <div class="map-tools">
+        <label class="toggle"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 18-8-8 18-2-8-8-2Z"/></svg>Follow player<input type="checkbox" id="follow" role="switch" checked></label>
+        <label class="toggle" id="keep-awake-label" hidden><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Keep screen on<input type="checkbox" id="keep-awake" role="switch"></label>
+      </div>
+      <div class="map-caption">
+        <svg class="north" viewBox="0 0 64 80" width="60" height="75" aria-hidden="true">
+          <text x="32" y="12" text-anchor="middle" font-size="13" font-weight="700" fill="white">N</text>
+          <circle cx="32" cy="46" r="22" stroke="#ffffffa0" fill="#11131870"/>
+          <path d="M3 46h58M32 18v56M15 29l34 34m0-34L15 63" stroke="#ffffffa0"/>
+          <path d="M32 18 23 52l9-5 9 5Z" fill="#ff844d"/><path d="M32 74 23 52l9-5 9 5Z" fill="white"/>
+        </svg>
+        <span id="scale"></span><span id="mapstate" class="mapstate"></span>
+      </div>
+      <div id="hud" hidden>
+        <span id="hud-arrow" class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 2 L20 21 L12 16 L4 21 Z" fill="currentColor"/></svg><span class="check">✓</span><span class="away">⇵</span></span>
+        <div class="guidance"><span class="eyebrow" id="hud-kicker">Next waypoint</span><span id="hud-text"></span></div>
+        <div id="hud-range" hidden></div>
+        <span id="hud-ft" class="ft" hidden></span>
+        <button id="hud-close" type="button" aria-label="Dismiss" hidden>✕</button>
+      </div>
+      <figure id="inside-map" hidden>
+        <figcaption id="inside-map-title"></figcaption>
+        <svg id="inside-map-svg" viewBox="0 0 200 130" role="img" aria-label="The walking path inside the dungeon"></svg>
+        <p id="inside-map-note"></p>
+      </figure>
+      <div id="dungeon-bar" hidden role="group" aria-label="Dungeon map">
+        <span id="dungeon-name" class="dungeon-name"></span>
+        <span id="dungeon-floors" class="dungeon-floors">
+          <span id="dungeon-floor-label" class="dungeon-floor-label"></span>
+          <span id="dungeon-floor-list" class="dungeon-floor-list" role="group" aria-label="Floors, 1 is the highest"></span>
+          <button id="dungeon-follow" class="small" type="button" hidden title="Show the floor you are on, and follow it">Your floor</button>
+        </span>
+        <button id="dungeon-add-all" class="small" type="button" title="Add everything here still to do to a route, in its best order">Add all</button>
+        <button id="dungeon-close" class="small" type="button" title="Back to the map of the land">Land map</button>
+      </div>
+      <div id="where" hidden>
+        <span id="where-text"></span>
+        <button id="where-show" class="small">Show</button>
+      </div>
+      <div id="modehint" hidden><span id="modehint-text"></span> <button id="modehint-view" class="small" hidden>Everything in view</button> <button id="modehint-done" class="small">Done</button></div>
+      <!-- Stage 53 (select.js): what "Add all" would add, before it is added. -->
+      <div id="select-box" role="dialog" aria-labelledby="select-title" hidden></div>
+      <div id="toast" role="status" aria-live="polite" hidden></div>
+      <div id="cutoff" role="alert" hidden></div>
+      <div id="notice" role="alert" hidden>
+        <div id="notice-text"></div>
+        <button id="notice-close" class="small" aria-label="Hide this message">Hide</button>
+      </div>
+    </div>
+    <aside id="panel" aria-label="Codex explorer">
+      <nav class="tabs" role="tablist" aria-label="Codex tools" aria-orientation="vertical">
+        <button role="tab" id="tab-route" aria-controls="pane-route" aria-selected="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 12a4 4 0 1 1 4-4v8a4 4 0 1 0 4-4M6 8h.01M18 16h.01"/></svg>Route</button>
+        <button role="tab" id="tab-markers" aria-controls="pane-markers" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Zm-5 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></svg>Markers</button>
+        <button role="tab" id="tab-items" aria-controls="pane-items" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/></svg>Items</button>
+        <button role="tab" id="tab-places" aria-controls="pane-places" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5l6-2 8 3 6-2v15l-6 2-8-3-6 2ZM8 3v15m8-12v15"/></svg>Places</button>
+        <button role="tab" id="tab-quests" aria-controls="pane-quests" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18V5a3 3 0 0 1 3-3h10a2 2 0 0 1 2 2v3h-4m0-3v15a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3v-2h10v2a2 2 0 0 0 2 3M9 8h5m-5 4h4"/></svg>Quests</button>
+        <button role="tab" id="tab-guide" aria-controls="pane-guide" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 21l8-4 8 4Z"/></svg>Guide</button>
+        <button role="tab" id="tab-position" aria-controls="pane-position" aria-selected="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 1v5m0 12v5M1 12h5m12 0h5m-9 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>Position</button>
+        <button role="tab" id="tab-devices" aria-controls="pane-devices" aria-selected="false" hidden><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17H2V4h18v3M5 21h6m-3-4v4M15 10h7v11h-7Zm3 8h1"/></svg>Devices</button>
+      </nav>
+      <div class="drawer">
+        <button id="panel-toggle" aria-label="Collapse panel" aria-expanded="true" aria-controls="panel-content"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3ZM9 4v16m7-11-3 3 3 3"/></svg></button>
+        <div class="panel-content" id="panel-content">
+      <section id="pane-route" role="tabpanel" aria-labelledby="tab-route">
+        <div class="pane-heading"><h2>Route planner</h2></div>
+        <div class="route-banner">
+          <svg class="landscape" viewBox="0 0 340 140" preserveAspectRatio="xMaxYMid slice" aria-hidden="true"><use href="#vista"/></svg>
+
+          <span id="route-kind" class="eyebrow">Active route</span>
+          <div class="choose-route">
+            <select id="route-select" aria-label="Route to follow"></select><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </div>
+          <div class="route-stats">
+            <span id="route-progress"></span><button id="route-reset" class="link small" hidden>Reset</button>
+          </div>
+          <progress id="route-meter" aria-label="Waypoints reached" max="1" value="0"></progress>
+        </div>
+        <div class="route-commands">
+          <button id="route-new"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New route</button>
+          <button id="route-import"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v13m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Import</button>
+          <a id="route-export" class="button" download hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3M7 8l5-5 5 5M4 15v5h16v-5"/></svg>Export</a>
+          <button id="route-delete" class="danger" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><span>Delete</span></button>
+          <input type="file" id="route-file" accept=".json,application/json" hidden>
+        </div>
+        <div id="route-ask" hidden></div>
+        <div id="route-walked" class="route-keep" hidden>
+          <p id="route-walked-name" class="muted small"></p>
+          <button id="route-walked-again">Walk again</button>
+        </div>
+        <div id="route-keep" class="route-keep" hidden>
+          <p class="muted small">A quick route: kept until you delete it. Give it a name to keep it apart.</p>
+          <button id="route-keep-open">Keep as…</button>
+          <div id="route-keep-form" class="row" hidden>
+            <input id="route-keep-name" maxlength="80" autocomplete="off" placeholder="Name of the route" aria-label="Name of the route">
+            <button id="route-keep-save">Keep</button>
+          </div>
+        </div>
+        <div id="route-body" hidden>
+          <div class="waypoint-heading"><h2>Waypoints <span id="wp-count"></span></h2>
+            <span class="waypoint-tools">
+              <button id="route-best" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm14-10a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM7 17c5 0 3-10 10-10"/></svg>Best order</button>
+              <button id="route-best-undo" class="link small" hidden>Undo</button>
+              <button id="fit-route"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M9 20H4v-5m11 5h5v-5"/></svg>Fit route</button>
+            </span>
+          </div>
+          <ol id="waypoints"></ol>
+          <p id="wp-empty" class="muted">Add your first waypoint to start planning.</p>
+        </div>
+        <div class="mode-row">
+          <button id="mode-wp" class="mode" aria-pressed="false">Add waypoint</button>
+          <button id="mode-select" class="mode mode-select" aria-pressed="false">Select many</button>
+        </div>
+        <p id="route-none" class="muted">Select a route above or add a waypoint to start a quick route. You can also right-click or long-press the map to choose a destination.</p>
+        <div id="route-options" hidden>
+          <label class="toggle legs"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0Zm10-10a3 3 0 1 0 6 0 3 3 0 1 0-6 0ZM7 14V9a2 2 0 0 1 2-2h1m7 3v5a2 2 0 0 1-2 2h-1"/></svg>Walking paths<input type="checkbox" id="route-legs" role="switch"></label>
+          <p id="route-walk" class="muted small" hidden></p>
+          <details id="route-settings"><summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3M8 4v6m8 4v6"/></svg>Route settings</summary>
+            <label class="field">Name <input id="route-name" maxlength="80" autocomplete="off"></label>
+            <label class="field">Reached within <input id="route-radius" type="number" min="5" max="500" step="5"> m</label>
+          </details>
+        </div>
+      </section>
+
+      <section id="pane-markers" role="tabpanel" aria-labelledby="tab-markers" hidden>
+        <div class="pane-heading"><h2>Personal markers</h2><p>Keep the places you want to come back to.</p></div>
+        <button id="mode-marker" class="mode" aria-pressed="false">Add markers</button>
+        <ul id="markers"></ul>
+        <p id="markers-empty" class="muted">No markers yet. Press “Add markers” and click the map.</p>
+      </section>
+
+      <section id="pane-items" role="tabpanel" aria-labelledby="tab-items" hidden>
+        <div class="pane-heading"><h2>Items & discoveries</h2><p>Search your world and track what you have found.</p></div>
+        <p id="items-state" class="muted">No item list yet.</p>
+        <label class="switch"><input type="checkbox" id="items-show"> Show items on the map</label>
+        <div id="items-body" hidden>
+          <label class="switch"><input type="checkbox" id="items-spoiler"> Spoiler-free mode (hide undiscovered names and icons)</label>
+          <!-- Finding (stage 14a): search and the one switch for picked-up items. -->
+          <div id="items-find" class="items-find">
+            <input type="search" id="items-search" placeholder="Search all maps" aria-label="Search all maps by item, boss, NPC, merchant or place name" autocomplete="off">
+            <label class="switch" id="items-hide-found-label"><input type="checkbox" id="items-hide-found"> Hide picked up</label>
+            <button id="items-add-shown" class="small add-all" type="button" hidden>Add all shown to a route</button>
+            <label class="switch" id="items-regrow-label"><input type="checkbox" id="items-regrow"> Show plants and materials that grow back</label>
+          </div>
+          <p id="items-results-note" class="muted small" hidden></p>
+          <ul id="items-results" class="items-list items-results" hidden></ul>
+          <h2>Picked up per map</h2>
+          <ul id="items-maps" class="items-list counts"></ul>
+          <h2>Sources on this map <button id="items-srcs-all" class="small link">all / none</button></h2>
+          <ul id="items-srcs" class="items-list counts cats"></ul>
+          <h2 id="items-cats-title">Categories on this map</h2>
+          <div class="all-none"><button id="items-cats-all" class="small">Show all</button>
+            <button id="items-cats-none" class="small">Hide all</button></div>
+          <p id="items-cats-note" class="muted small">Picked up / on this map. Hidden categories are off the map but still
+            counted and found by the search; the choice is saved for every device.</p>
+          <div id="items-cats"></div>
+          <h2 id="items-dungeons-title">Caves, catacombs and other dungeons</h2>
+          <ul id="items-dungeons" class="items-list counts"></ul>
+          <p id="items-loose" class="muted small" hidden></p>
+          <!-- Areas and merchants (stage 24a): web/merchants.js, web/merchants.css -->
+          <h2 id="items-areas-title">Legacy dungeons and other areas</h2>
+          <ul id="items-areas" class="items-list counts"></ul>
+          <h2 id="items-merchants-title">Merchants on this map</h2>
+          <div id="items-merchants-box">
+            <label class="switch" id="items-merchants-label"><input type="checkbox" id="items-merchants-show" checked> Show merchants on the map</label>
+            <ul id="items-merchants" class="items-list counts"></ul>
+          </div>
+          <!-- Mods (stage 22): one switch, used at the next game start. -->
+          <label class="switch" id="items-mods-label"><input type="checkbox" id="items-mods" checked> Follow mods: names and
+            texts as the running game shows them, map layouts and icons from loaded mods' files</label>
+          <p id="items-mods-note" class="muted small"></p>
+          <h2 id="items-noplace-title">Quest rewards without a place</h2>
+          <p id="items-noplace-note" class="muted small">Your game files do not tell where these are given (most
+            come from an NPC after a talk), so they have no marker. They count with the map whose events give them.</p>
+          <ul id="items-noplace" class="items-list counts noplace-list"></ul>
+          <p class="muted small">Items in chests, on corpses and on the ground, one-time enemy drops, boss rewards,
+            NPC gifts, map fragments and quest rewards, and the merchants with what they sell, read from your game
+            files. Mods that move items are not seen.</p>
+        </div>
+      </section>
+      <!-- Places (stage 14b): web/places.js, web/places.css -->
+      <section id="pane-places" role="tabpanel" aria-labelledby="tab-places" hidden>
+        <div class="pane-heading"><h2>Places & landmarks</h2><p>Graces, dungeons and bosses, with the game's own map symbols.</p></div>
+        <p id="places-state" class="muted">No places yet.</p>
+        <label class="switch"><input type="checkbox" id="places-show"> Show places on the map</label>
+        <div id="places-body" hidden>
+          <label class="switch"><input type="checkbox" id="places-hide-found"> Hide places already discovered
+            (graces lit, bosses defeated)</label>
+          <label class="switch"><input type="checkbox" id="places-spoiler"> Spoiler-free mode (hide undiscovered place names)</label>
+          <label class="switch"><input type="checkbox" id="travel-button"> Show “Travel here” on lit Sites of Grace
+            (travels in the game, by the rules of its map)</label>
+          <p id="travel-note" class="muted small" hidden></p>
+          <input type="search" id="places-search" placeholder="Search by place or boss name" aria-label="Search by place or boss name" autocomplete="off">
+          <p id="places-results-note" class="muted small" hidden></p>
+          <ul id="places-results" class="items-list places-list"></ul>
+          <h2>Discovered per map</h2>
+          <ul id="places-maps" class="items-list counts places-list"></ul>
+          <h2>Kinds on this map</h2>
+          <div class="all-none"><button id="places-all" class="small">Show all</button>
+            <button id="places-none" class="small">Hide all</button></div>
+          <ul id="places-kinds" class="items-list counts cats places-list"></ul>
+          <p class="muted small">Sites of Grace, dungeons, landmarks and bosses, read from your game files and
+            drawn with the game's own map symbols. Grey: not discovered yet. Zoomed out, only the larger
+            kinds are drawn. A boss in a cave or catacomb is shown at its entrance.</p>
+        </div>
+      </section>
+
+      <!-- Quests (stage 25): web/quests.js, web/quests.css -->
+      <section id="pane-quests" role="tabpanel" aria-labelledby="tab-quests" hidden>
+        <div class="pane-heading"><h2>Quests & NPCs</h2><p>Where each NPC is now, and what comes next.</p></div>
+        <p id="quests-state" class="muted">No quests yet.</p>
+        <label class="switch"><input type="checkbox" id="quests-show"> Show quest NPCs on the map</label>
+        <div id="quests-body" hidden>
+          <label class="switch"><input type="checkbox" id="quests-spoiler"> Spoiler-free mode (met NPCs and next steps only)</label>
+          <input type="search" id="quests-search" placeholder="Search by NPC name" aria-label="Search by NPC name" autocomplete="off">
+          <p id="quests-note" class="muted small" hidden></p>
+          <div id="quests-lists"></div>
+          <p class="muted small">The NPCs' places and the flags behind every step are read from your game files and
+            your save as you play; the order and the wording of the steps are the Codex's own. A step that says it
+            is not sure may tick a little early or late.</p>
+        </div>
+      </section>
+      <section id="pane-guide" role="tabpanel" aria-labelledby="tab-guide" hidden>
+        <div class="pane-heading"><h2>In-game guide</h2><p>Choose how the next waypoint calls you onward.</p></div>
+        <label class="switch"><input type="checkbox" id="guide-on"> Show the way to the next waypoint in the game</label>
+        <p class="muted small">Seen only by you. It shows while the next waypoint is on the map you are on, and
+          hides in menus and loading screens.</p>
+        <fieldset class="guide-parts" id="guide-style">
+          <legend>Style</legend>
+          <label class="switch"><input type="radio" name="guide-style" id="guide-style-drawn" value="drawn">
+            <span><b>Drawn guide</b><br><span class="muted small">A pillar at the waypoint, arrows and a trail on
+              the ground, in the colour you pick: plain shapes that are easy to see.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-style" id="guide-style-grace" value="grace">
+            <span><b>Grace light</b> (experimental)<br><span class="muted small">A golden line on the ground
+              along the way, in the game's own light. Quieter than the drawn guide: its shape and how
+              bright it is, you choose below.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-style" id="guide-style-both" value="both">
+            <span><b>Both</b><br><span class="muted small">The drawn guide with the golden light along
+              it.</span></span></label>
+          <p id="guide-style-note" class="muted small" hidden></p>
+        </fieldset>
+        <fieldset class="guide-parts" id="guide-shape">
+          <legend>The grace light is drawn as</legend>
+          <label class="switch"><input type="radio" name="guide-shape" id="guide-shape-flow" value="flow">
+            <span><b>Flow</b><br><span class="muted small">Golden light that runs along the way ahead of you and
+              leaves ribbons and sparkles behind it, like the guidance that leaves a Site of Grace: it shows
+              the direction as well as the way.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-shape" id="guide-shape-line" value="line">
+            <span><b>Line</b><br><span class="muted small">Points of gold every few metres whose light runs
+              together into one band on the ground, from where you stand along the way and on along the route: a
+              line to follow.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-shape" id="guide-shape-rays" value="rays">
+            <span><b>Rays</b><br><span class="muted small">Rays that stand along the way every few metres and
+              reach into the sky: to be seen from further away (the look until 0.3.2).</span></span></label>
+        </fieldset>
+        <fieldset class="guide-parts" id="guide-bright">
+          <legend>The grace light is</legend>
+          <label class="switch"><input type="radio" name="guide-bright" id="guide-bright-day" value="day">
+            <span><b>Brighter by day</b><br><span class="muted small">Clear while it is day in the game, subtle
+              at night. It changes over dawn and dusk, little by little.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-bright" id="guide-bright-clear" value="clear">
+            <span><b>Clear</b><br><span class="muted small">A light every 3 m, a strong band (as rays: six in
+              one at each place), day and night: bright enough for daylight, and still the game's own light.</span></span></label>
+          <label class="switch"><input type="radio" name="guide-bright" id="guide-bright-subtle" value="subtle">
+            <span><b>Subtle</b><br><span class="muted small">A light every 6 m, pools of gold (as rays: one thin
+              ray every few metres), day and night: plenty at night, gentle in bright daylight.</span></span></label>
+        </fieldset>
+        <fieldset class="guide-parts" id="guide-drawn-parts">
+          <legend>The drawn guide shows</legend>
+          <label class="switch"><input type="checkbox" id="guide-pillar"> Pillar of light at the waypoint</label>
+          <label class="switch"><input type="checkbox" id="guide-arrow"> Arrows on the ground ahead</label>
+          <label class="switch"><input type="checkbox" id="guide-trail"> Trail toward the waypoint</label>
+          <label class="field">Colour <input type="color" id="guide-color"></label>
+        </fieldset>
+        <label class="field">Suggest fast travel from
+          <input id="guide-far" type="number" min="100" max="5000" step="50"> m</label>
+        <p class="muted small">When the next waypoint is farther than this and a Site of Grace you discovered is
+          much closer to it, the bar over the map says where to fast travel.</p>
+        <fieldset class="guide-parts" id="guide-routes">
+          <legend>Routes</legend>
+          <label class="switch"><input type="checkbox" id="guide-death"> Lead back to where I died</label>
+          <p class="muted small">The place your runes lie becomes the next waypoint; it goes once you are there.</p>
+          <label class="switch"><input type="checkbox" id="guide-hide"> Hide passed waypoints and finished routes</label>
+          <p class="muted small">The last waypoint you passed stays until you pass the next. Off: everything stays.</p>
+          <label class="switch"><input type="checkbox" id="guide-insert"> Put a new waypoint where it adds the least walking</label>
+          <p class="muted small">Among the waypoints still ahead, on foot. Off: always at the end of the route.</p>
+        </fieldset>
+        <p id="guide-where" class="muted"></p>
+        <p id="guide-graces" class="muted small"></p>
+        <p id="guide-problems" class="bad" hidden></p>
+      </section>
+
+      <section id="pane-position" role="tabpanel" aria-labelledby="tab-position" hidden>
+        <div class="pane-heading"><h2>Live position</h2><p>Coordinates read from your current game.</p></div>
+        <dl>
+          <dt>Global (m)</dt><dd id="global">–</dd>
+          <dt>Map</dt><dd id="mapname">–</dd>
+          <dt>Map (px)</dt><dd id="mappx">–</dd>
+          <dt>Layer</dt><dd id="layer">–</dd>
+          <dt>Block</dt><dd id="block">–</dd>
+          <dt>Frame</dt><dd id="frame">–</dd>
+          <dt>Local (m)</dt><dd id="local">–</dd>
+          <dt>Updates/s</dt><dd id="rate">–</dd>
+        </dl>
+        <h2 class="explored-title">The explored map</h2>
+        <p id="explored-state" class="muted">Where your character has been, per character, kept on this PC.</p>
+        <label class="switch"><input type="checkbox" id="explored-record"> Record where I go (map cells of 64 m
+          around your way)</label>
+        <p class="muted small">The map is slightly darker where this character has not been; switch it with
+          Explored on the map. New characters start dark.</p>
+        <button id="explored-forget" class="danger" disabled>Forget explored</button>
+        <!-- Stage 54: web/pad.js, web/pad.css -->
+        <h2 class="explored-title" id="pad-title">Controller</h2>
+        <label class="switch"><input type="checkbox" id="pad-on"> Control this page with a controller</label>
+        <p class="muted small"><b>To test it</b> (for example in Steam's overlay browser): press D-pad left, then
+          D-pad right, then □ (X). These lines should change from “none”. Move with the D-pad, left stick or
+          arrow keys, select with ✕ (A) or Enter, go back with ○ (B) or Escape; the bar at the bottom names the
+          other buttons.</p>
+        <dl id="pad-test">
+          <dt>Gamepad</dt><dd id="pad-seen">none</dd>
+          <dt>Last button</dt><dd id="pad-button">none</dd>
+          <dt>Last keys</dt><dd id="pad-keys">none</dd>
+          <dt>Page focused</dt><dd id="pad-focus">–</dd>
+        </dl>
+        <p id="pad-state" class="small" role="status"></p>
+        <details>
+          <summary>Debug</summary>
+          <pre id="debug"></pre>
+        </details>
+      </section>
+      <section id="pane-devices" role="tabpanel" aria-labelledby="tab-devices" hidden>
+        <div class="pane-heading"><h2>Phones & tablets</h2><p>Your journey, on another screen.</p></div>
+        <label class="switch"><input type="checkbox" id="lan-on"> Phones and tablets on the home network (LAN access)</label>
+        <p id="lan-error" class="bad" hidden></p>
+        <p id="lan-off-text" class="muted">Only this PC can open the map. Paired devices stay paired and
+          reconnect when LAN access is switched on again.</p>
+        <div id="lan-pair" hidden>
+          <h2>Pair a phone or tablet</h2>
+          <p class="muted">Scan the QR code with its camera, or open the address on it and type the code.</p>
+          <img id="lan-qr" alt="QR code with this PC's address and the pairing code" width="196" height="196" hidden>
+          <ul id="lan-addrs"></ul>
+          <div class="code-row">
+            <span id="lan-code" class="code" aria-label="Pairing code"></span>
+            <span id="lan-expiry" class="muted"></span>
+          </div>
+          <p id="lan-paused" class="bad" hidden></p>
+          <p id="lan-tries" class="muted" hidden></p>
+          <button id="lan-new-code">New code</button>
+          <p id="lan-firewall" class="muted small">Phone cannot connect? This PC's firewall may block TCP
+            port 47811 from the home network. Allowing it is your choice; the manual (MANUAL.md) shows how for ufw,
+            firewalld and nftables.</p>
+          <p id="lan-firewall-windows" class="muted small" hidden>Phone cannot connect? The first time LAN
+            access is switched on, Windows asks whether ELDEN RING (eldenring.exe) may communicate on
+            networks: allow it for private networks only. If that was declined or missed, the manual's
+            section “Windows Defender Firewall” shows how to allow it. Your home network should be set to
+            “Private” in Windows.</p>
+        </div>
+        <h2 class="devices-title">Paired devices</h2>
+        <ul id="devices"></ul>
+        <p id="devices-empty" class="muted">No paired devices.</p>
+        <button id="devices-remove-all" class="danger" hidden>Remove all</button>
+        <div id="lan-problems" class="problems" hidden></div>
+        <p class="muted small">Plain HTTP, no encryption: someone who can listen on the home network could
+          copy a paired device's access. Remove devices you no longer use.</p>
+      </section>
+      <div id="problems" class="problems" hidden></div>
+      </div>
+      </div>
+    </aside>
+    <!-- The logbook (stage 33b): web/logbook.js (data), web/logbook-view.js (drawing), web/logbook.css -->
+    <section id="logbook" class="logbook" aria-labelledby="logbook-title" hidden>
+      <div class="logbook-inner">
+        <div class="lb-page-head">
+          <div><span class="eyebrow">PLAYTHROUGH</span><h2 id="logbook-title" tabindex="-1">Logbook</h2></div>
+          <div class="lb-head-actions">
+            <button id="lb-customize" aria-expanded="false" aria-controls="lb-customizer">Sections</button>
+            <button id="lb-settings-jump">Settings</button>
+            <button id="lb-full" title="The whole logbook over the map">Full view</button>
+            <button id="lb-swap" title="Put the panel on the other side of the map">Switch side</button>
+            <button id="lb-window" title="The logbook in a window of its own, for a second screen">Open in a new window</button>
+            <button id="logbook-close">Back to map</button>
+          </div>
+        </div>
+        <section id="lb-customizer" class="lb-customizer" aria-label="Choose visible logbook sections" hidden></section>
+        <nav id="lb-section-nav" class="lb-section-nav" aria-label="Logbook sections"></nav>
+        <div id="lb-note" class="lb-note" role="status"></div>
+        <div id="logbook-body"></div>
+        <footer class="lb-footer"><span><i class="local-dot"></i> Kept on this PC · Per character</span><span>Only your discoveries. No unexplored secrets.</span></footer>
+      </div>
+      <dialog id="lb-forget-dialog" aria-labelledby="lb-forget-title" aria-describedby="lb-forget-description">
+        <form method="dialog"><span class="eyebrow">THIS CHARACTER ONLY</span><h2 id="lb-forget-title">Forget this record?</h2>
+          <p id="lb-forget-description"></p><p class="muted">This cannot be undone.</p>
+          <div class="lb-dialog-actions"><button value="cancel" id="lb-forget-keep" autofocus>Keep it</button><button id="lb-forget-confirm" value="confirm" class="danger">Forget</button></div></form>
+      </dialog>
+      <dialog id="lb-item-dialog" class="lb-item-dialog" aria-labelledby="lb-item-title">
+        <form method="dialog" class="lb-item-close-row"><button value="close" id="lb-item-back" class="link small detail-back">‹ Back to the logbook</button></form>
+        <div id="lb-item-body" class="item-popup-body detail-body"></div>
+      </dialog>
+    </section>
+    <!-- The split view's divider (stage 52), between the map and the logbook's panel. -->
+    <div id="lb-divider" class="lb-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Width of the logbook panel" title="Drag, or use the arrow keys, to resize the logbook panel" hidden></div>
+  </main>
+  <script src="/vendor/leaflet.js"></script>
+  <script src="/app.js"></script>
+  <script src="/plan.js"></script>
+  <script src="/paths.js"></script>
+  <script src="/dungeon.js"></script>
+  <script src="/details.js"></script>
+  <script src="/items.js"></script>
+  <script src="/merchants.js"></script>
+  <script src="/travel.js"></script>
+  <script src="/places.js"></script>
+  <script src="/springs.js"></script>
+  <script src="/quests.js"></script>
+  <script src="/select.js"></script>
+  <script src="/guide.js"></script>
+  <script src="/devices.js"></script>
+  <script src="/ui.js"></script>
+  <script src="/explored.js"></script>
+  <script src="/logbook.js"></script>
+  <script src="/logbook-view.js"></script>
+  <script src="/layers.js"></script>
+  <script src="/tips.js"></script>
+  <script src="/awake.js"></script>
+  <script src="/pad.js"></script>
+</body>
+</html>

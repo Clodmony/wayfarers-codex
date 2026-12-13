@@ -1,0 +1,13 @@
+profileVersion = 'v1' # v
+
+  [[ packages ]]  # indented
+path = 'a]#b'
+load_after = [ { id = "x[", optional = true } ]
+# trailing note
+
+# detached
+
+[[natives]]
+path = '/opt/x.dll'
+[[natives.load_before]]
+id = "y"

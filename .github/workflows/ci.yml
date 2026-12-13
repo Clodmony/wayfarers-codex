@@ -1,0 +1,70 @@
+# Format, lints, unit tests and the Windows build on every push and pull
+# request. The same commands as `QUICK=1 scripts/verify.sh`, minus the page
+# tests (they need maps built from the game). No game tests run here.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain the release zips are built with; bump it on purpose.
+  RUST_TOOLCHAIN: "1.100.1"
+  WIN: x86_64-pc-windows-gnu
+  CARGO_TERM_COLOR: always
+  CODEX_SCRATCH: ${{ github.workspace }}/../scratch
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component clippy,rustfmt --target "$WIN"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: MinGW (linker and windres for the Windows target)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy (Linux)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --locked -p codex-core -p codex-map -p codex-items -p codex-install
+
+      - name: Clippy (Windows)
+        run: cargo clippy --locked -p codex-dll -p codex-map -p codex-items -p codex-core -p codex-install --all-targets --target "$WIN" -- -D warnings
+
+      - name: Build (Windows)
+        run: cargo build --locked -p codex-dll -p codex-install --release --target "$WIN"
+
+      - name: Game versions agree
+        run: cargo metadata --locked --format-version 1 --filter-platform "$WIN" | python3 -I scripts/check-versions.py .
+
+      - name: "Harness: the player's game (made-up processes and save folders)"
+        run: scripts/harness-test.sh
+
+      - name: Script syntax
+        run: |
+          for f in dist/install.sh dist/steam-launch.sh scripts/*.sh; do bash -n "$f"; done
+          for f in web/*.js; do node --check "$f"; done
+          for f in scripts/*.py scripts/redesign-kit/*.py; do python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f"; done

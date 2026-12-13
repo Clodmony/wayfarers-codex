@@ -1,0 +1,10 @@
+
+  [[ packages ]]  # indented
+path = 'a]#b'
+load_after = [ { id = "x[", optional = true } ]
+# trailing note
+
+[[natives]]
+path = '/opt/x.dll'
+[[natives.load_before]]
+id = "y"

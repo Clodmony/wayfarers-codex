@@ -1,0 +1,10 @@
+profileVersion = "v1"
+packages = [
+  {path = 'mod'},
+]
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'wayfarers_codex.dll'

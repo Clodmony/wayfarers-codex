@@ -1,0 +1,12 @@
+profileVersion = "v1"
+
+# Wayfarer’s Codex: the live map of Elden Ring in your browser.
+# Start the game with this profile:
+#   me3 launch --auto-detect -p wayfarers-codex.me3
+# then open http://localhost:47811 in a browser.
+
+[[supports]]
+game = "eldenring"
+
+[[natives]]
+path = 'wayfarers_codex.dll'
