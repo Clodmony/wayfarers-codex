@@ -900,9 +900,9 @@ steps below follow the loaders' rules.
   path = '<install folder>\wayfarers_codex.dll'
   ```
 
-  (the full path of `wayfarers_codex.dll`: on Windows in the
-  `WayfarersCodex` folder under `%LOCALAPPDATA%`, on Linux under
-  `~/.local/share/wayfarers-codex/`). The overhaul's own files stay as
+  (the full path of `wayfarers_codex.dll` in the folder you unpacked, such as
+  `C:\Games\wayfarers-codex` or, on Linux,
+  `<your home folder>/.local/share/wayfarers-codex`). The overhaul's own files stay as
   they are.
 - **An overhaul that uses Mod Engine 2** (The Convergence, older ELDEN
   RING Reforged): its launcher (`launchmod_eldenring.bat` or the mod's own

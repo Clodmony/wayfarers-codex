@@ -11,9 +11,9 @@ yet.
 
 ## How it works
 
-1. **Install:** unpack the release zip into a folder of your own
-   ([Install](#install)).
-2. **Play:** start Elden Ring with me3 and the mod’s profile ([Play](#play)).
+1. **Install** me3 and unpack the mod: [step by step](#install) for Windows,
+   Linux and Steam Deck.
+2. **Play:** start Elden Ring by opening the mod’s file `wayfarers-codex.me3`.
 3. **Open** <http://localhost:47811> on any screen of that PC; for a phone or
    tablet, switch on [LAN access](MANUAL.md#phones-and-tablets-lan-access).
    It also opens in the Steam overlay’s browser (Shift+Tab or the Steam
@@ -144,24 +144,93 @@ from the game’s data and can be wrong in places, so look where you go.
 
 ## Install
 
-You need Steam with Elden Ring, and **me3**, the mod loader. The download
-holds no installer and no script: the mod is one DLL, started by a small me3
-profile (a text file) beside it. It is the same zip for Windows and Linux.
+You need **Elden Ring on Steam** and **me3**, a free program that starts the
+game with mods. Follow the steps for your system from top to bottom.
 
-1. **Get me3** and install it as its documentation describes:
-   <https://me3.help/>.
-2. **Download** `wayfarers-codex-<version>.zip` from the
-   [releases page](https://github.com/Clodmony/wayfarers-codex/releases) (see
-   [Checking the download](#checking-the-download)).
-3. **Unpack** it into a folder of your own. It holds one folder,
-   `wayfarers-codex`.
-   - **Windows:** right-click > Extract All…, for example to `C:\Games`, so
-     you get `C:\Games\wayfarers-codex`. Not the game's folder, not under
-     `Program Files` (the mod could not write its data there), and better not
-     in a folder OneDrive syncs (often Desktop and Documents).
-   - **Linux:** for example `unzip wayfarers-codex-<version>.zip -d ~/.local/share/`,
-     where the rest of this page expects it.
-4. **Start** the game, see [Play](#play), and open **<http://localhost:47811>**.
+**Play offline only.** me3 starts the game without Easy Anti-Cheat; never use
+mods online.
+
+### Windows
+
+1. **Install me3.** Open [me3's download page](https://github.com/garyttierney/me3/releases/latest),
+   download `me3_installer.exe` (under "Assets") and run it. You do this only
+   once.
+2. **Download the mod:** `wayfarers-codex-<version>.zip` from
+   [our releases page](https://github.com/Clodmony/wayfarers-codex/releases/latest)
+   (under "Assets"; not "Source code") or from Nexus Mods ("Manual download").
+3. **Unpack it.** Right-click the zip > **Extract All…**, type `C:\Games` and
+   click Extract. You now have the folder `C:\Games\wayfarers-codex`.
+   Another folder is fine too, but not the game's folder, not `Program Files`
+   and not one that OneDrive syncs (often Desktop and Documents).
+4. **Start Steam**, if it is not running.
+5. **Start the game:** in `C:\Games\wayfarers-codex`, double-click
+   **`wayfarers-codex.me3`** (Windows may show it as `wayfarers-codex`, next
+   to `wayfarers-codex-coop`, which is only for Seamless Co-op).
+   If Windows asks which program should open it, me3 is not installed: go back
+   to step 1.
+6. **Open the map:** type **<http://localhost:47811>** into a browser on the
+   same PC and load your character. That is it.
+
+### Linux and Steam Deck
+
+On a Steam Deck, switch to Desktop Mode first. Type the commands into a
+terminal (Konsole on the Deck).
+
+1. **Install me3** (only once) with the command from
+   [its install guide](https://github.com/garyttierney/me3/blob/main/docs/user-guide/installation.md):
+
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSfL https://github.com/garyttierney/me3/releases/latest/download/installer.sh | sh
+   ```
+
+   Then type `me3 info`. If the command is not found, add `~/.local/bin` to
+   your `PATH`, or write `~/.local/bin/me3` instead of `me3` below.
+2. **Download the mod:** `wayfarers-codex-<version>.zip` from
+   [our releases page](https://github.com/Clodmony/wayfarers-codex/releases/latest)
+   (under "Assets"; not "Source code") or from Nexus Mods ("Manual download").
+3. **Unpack it** in the folder you downloaded it to. This makes the folder
+   `~/.local/share/wayfarers-codex`:
+
+   ```sh
+   unzip wayfarers-codex-*.zip -d ~/.local/share/
+   ```
+
+4. **Start Steam**, if it is not running.
+5. **Start the game:**
+
+   ```sh
+   me3 launch --auto-detect -p ~/.local/share/wayfarers-codex/wayfarers-codex.me3
+   ```
+
+6. **Open the map:** type **<http://localhost:47811>** into a browser on the
+   same PC and load your character. That is it.
+
+### Did it work?
+
+The page says **Tracking** at the top and shows your position once your
+character is loaded. On the first start it needs a moment to build the maps
+from your game files.
+
+| What you see | What to do |
+|---|---|
+| The page does not open | The game was started without the mod. Close it and start it with step 5: Steam's own **Play** button does not load the mod. |
+| The game does not start | Is Steam running? On Linux, see also [Proton](#the-game-does-not-start-proton). |
+| "Your routes and markers cannot be saved" | The mod is in a protected folder: move it, for example to `C:\Games`. |
+| Windows or the virus scanner warns | See [SmartScreen and Defender](#windows-smartscreen-and-defender). |
+
+More under [Troubleshooting](#troubleshooting).
+
+**You already play with other me3 mods?** Then add ours to your own profile
+(your `.me3` file, open it with a text editor) and start that one as usual:
+
+```toml
+[[natives]]
+path = 'C:\Games\wayfarers-codex\wayfarers_codex.dll'
+```
+
+(on Linux the full path, such as
+`<your home folder>/.local/share/wayfarers-codex/wayfarers_codex.dll`). More under
+[Mods](MANUAL.md#mods) in the manual.
 
 ### Update
 
@@ -216,30 +285,23 @@ sha256sum -c wayfarers-codex-<version>.zip.sha256
 
 ## Play
 
-Steam must be running; play offline.
+Every time you play, offline and with Steam running:
 
-### Windows
+1. Start the game with the mod: double-click **`wayfarers-codex.me3`** in your
+   mod folder (Windows), or run
 
-In the folder with the mod, double-click **`wayfarers-codex.me3`** (me3 opens
-`.me3` files), or your co-op profile with Seamless Co-op. Or from a command
-prompt:
+   ```sh
+   me3 launch --auto-detect -p ~/.local/share/wayfarers-codex/wayfarers-codex.me3
+   ```
 
-```bat
-me3 launch --auto-detect -p C:\Games\wayfarers-codex\wayfarers-codex.me3
-```
+   (Linux; double-clicking the file may work there too).
+2. Open **<http://localhost:47811>** in a browser on the same PC, or in the
+   Steam overlay.
 
-Then open **<http://localhost:47811>** in a browser on the same PC.
+With Seamless Co-op, start your co-op profile instead. To play without the
+mod, start the game from Steam as usual.
 
-### Linux
-
-```sh
-me3 launch --auto-detect -p ~/.local/share/wayfarers-codex/wayfarers-codex.me3
-```
-
-(or your co-op profile, and your folder if it is another one. If me3
-registered itself for `.me3` files, double-clicking a profile works too.) Then
-open **<http://localhost:47811>** in a browser on the same PC. If the game does
-not start, see [Proton](#the-game-does-not-start-proton).
+### Steam's Play button on Linux
 
 **With a controller, or to use Steam's Play button:** Steam Input (which turns
 a PlayStation or other controller into one the game understands) only works
@@ -320,11 +382,11 @@ version, restart the game once; if it stays, please report it with
 ### The game does not start (Proton)
 
 me3 starts the game with the Proton that Steam uses for Elden Ring. If you
-never chose one for the game, me3 uses Proton 8.0 and fails if that is not
-installed. Fix: in Steam, Elden Ring > Properties > Compatibility, tick
-"Force the use of a specific Steam Play compatibility tool" and choose
-Proton Experimental (or another installed Proton). Close Steam once so it
-saves the choice, and start it again.
+never chose one for the game, me3 before 0.14.0 uses Proton 8.0 and fails if
+that is not installed. Fix: update me3, or choose one: in Steam, Elden Ring >
+Properties > Compatibility, tick "Force the use of a specific Steam Play
+compatibility tool" and choose Proton Experimental (or another installed
+Proton). Close Steam once so it saves the choice, and start it again.
 
 ### "The map could not be built from your game files"
 
