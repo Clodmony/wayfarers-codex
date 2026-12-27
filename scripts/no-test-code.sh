@@ -7,6 +7,9 @@ WIN=x86_64-pc-windows-gnu
 T=${CARGO_TARGET_DIR:-$ROOT/target}/no-test-code
 cd "$ROOT"
 DLL=$T/$WIN/release/wayfarers_codex.dll
+# As package.sh builds it: symbol names go, and with them the folder's own name
+# (".../wayfarers-codex/target/no-test-code" reads like a test's file).
+export RUSTFLAGS="-C strip=symbols"
 check() { python3 -I scripts/check-release.py --dll "$DLL"; }
 cargo build -q --locked --release -p codex-dll --target $WIN --target-dir "$T" --features game-tests
 if check; then
