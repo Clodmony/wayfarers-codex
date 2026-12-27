@@ -35,7 +35,7 @@
 //! rows they were built from, so they are rebuilt only after a game
 //! update.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -43,10 +43,11 @@ use codex_core::coords::{
     BlockId, DUNGEON_AREAS, Layer, LegacyConv, MAP_ORIGIN_TILE, MapName, TILE_SIZE, WorldMapper,
 };
 use codex_core::fall::{self, Fall};
-use codex_core::navigate::{CLIMBS_FILE, FALLS_FILE, LINKS_FILE};
+use codex_core::navigate::{CLIMBS_FILE, FALLS_FILE, LEAPS_FILE, LINKS_FILE};
 use codex_core::paths::{Graph, GraphBuilder, Link, SPRINGS_FILE, Spring};
-use codex_core::ways::{Gate, GateTable};
+use codex_core::ways::{Gate, GateKind, GateTable};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::archive::{Archive, Entry, find_pem_keys, path_hash};
 use crate::game::decompress_dcx;
@@ -70,29 +71,21 @@ pub const PATHS_FORMAT: u32 = 1;
 /// drops onto ground nothing else leads to: 19. Stage 50e: the gap rules
 /// in the open world's castles: 20. Stage 57: the world state's gates
 /// and the Ashen Capital: 21. Stage 61: no deadly drops, the hurting ones
-/// in `falls.json`, the ladders and lifts in `climbs.json`: 22.)
-pub const PATHS_PLAN: u32 = 22;
-/// A way down that hurts or kills (stage 61, [`codex_core::fall`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FallWay {
-    /// The nodes it joins (top, bottom).
-    pub from: u32,
-    pub to: u32,
-    /// How far it falls (metres).
-    pub depth_m: f32,
-    /// The ledge: map pixel x, y and height.
-    pub at: [f32; 3],
-    /// What made it: `navmesh` (a user edge of the game's navmesh),
-    /// `drop` or `long_drop` (a gap between meshes, `crate::inside`),
-    /// `hand` (a way listed by hand), `staged` (one listed by hand that
-    /// says how it is gone down: no single fall, kept at no cost).
-    pub kind: String,
-    /// The block it lies in, when known (`m10_00_00_00`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub block: String,
-    /// Deadly: left out of the graph.
-    pub cut: bool,
-}
+/// in `falls.json`, the ladders and lifts in `climbs.json`: 22. Stage
+/// 57b: the bosses' fog walls, the flooded ground, the connections'
+/// gates: 23.)
+// Directed interactions, paired collision surveys and overlapping well stops.
+// Stage 67: the small dungeons' lifts and what switches a lift on: 29.
+// Stage 71: bind gate crossings to the floor at the threshold: 31. The
+// jumps and ladders of the Academy of Raya Lucaria, by hand: 32. The
+// links up a ledge only enemies leap and the drops found shut, at a cost,
+// in `leaps.json`: 33.
+// Stage 72: ways between floors found in the stock collision: 34.
+// Field ledges, walls, shortcut doors and lift shafts: 35.
+// The ladders, doors and fog walls of the 512 m and 1 km blocks, which
+// stood 128 m too far east and north: 36.
+pub const PATHS_PLAN: u32 = 36;
+pub use codex_core::fall::FallWay;
 
 /// A ladder or lift the graph climbs (stage 61): the guide names it on a
 /// path that takes it, in place of a sheer line up or down.
@@ -105,6 +98,16 @@ pub struct ClimbWay {
     /// The passage: map pixel x, y and height.
     pub at: [f32; 3],
 }
+
+/// The highest ledge a user edge leads up for a player on foot, in metres.
+/// The navmesh links higher ones for enemies that leap. (The game's jump
+/// was measured at about 1.15 m; the rest is what a step up onto the
+/// ledge and the mesh's own error give.)
+pub const MAX_CLIMB_M: f32 = 1.5;
+
+/// Allow for a mounted double jump on open land. This is a generous
+/// estimate, not a measured limit. Castles use the on-foot limit.
+const MOUNTED_CLIMB_M: f32 = 5.5;
 
 /// Edge of a node's cell in metres.
 pub const CELL_M: f32 = 8.0;
@@ -392,6 +395,10 @@ pub struct MapStats {
     /// game's scripts land): kept, in `falls.json` as `staged`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub falls_staged: usize,
+    /// Links that only lead up a ledge the player cannot climb
+    /// ([`MAX_CLIMB_M`]): kept at a cost, in `leaps.json`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub leaps: usize,
     /// The game's navmesh links walked both ways that span a deadly
     /// height (kept: a way the game's own AI climbs, not a fall).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -404,6 +411,8 @@ pub struct MapStats {
     pub gate_edges: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gates_unplaced: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unplaced_actions: Vec<String>,
     /// Size of the graph file.
     pub bytes: usize,
     /// The nodes of each legacy block (first, one past the last), by
@@ -478,9 +487,28 @@ impl PassageKind {
 /// metres (x east, y up, z north).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Passage {
+    pub entity: u32,
+    pub activation_flag: Option<u32>,
     pub map: MapName,
     pub kind: PassageKind,
     pub at: [f32; 3],
+    /// Nothing ever closes it (stage 67).
+    pub free: bool,
+    /// What a hand table knows of it, where the readers find nothing.
+    pub hand: Option<&'static HandState>,
+}
+
+/// The state of a passage, read from the scripts by hand (stage 67).
+#[derive(Debug, PartialEq)]
+pub struct HandState {
+    pub entity: u32,
+    pub kind: GateKind,
+    /// Open once it is on.
+    pub flag: u32,
+    /// The line for the player.
+    pub text: &'static str,
+    /// Where it was read.
+    pub source: &'static str,
 }
 
 /// A way on foot inside one map that the navmeshes leave open, listed by
@@ -495,7 +523,10 @@ pub struct Join {
     /// Walked both ways; else only from `from` to `to` (a drop).
     pub two_way: bool,
     /// What the dungeon plans draw it as (`stairs`, `drop`, `lift`,
-    /// `ladder`, `warp`); empty: stairs both ways, else a drop.
+    /// `ladder`, `warp`); empty: stairs both ways, else a drop. A way
+    /// down or across that needs a word of its own (`via`) is one of
+    /// [`codex_core::fall::JUMP`], [`codex_core::fall::LEDGE`] (checked)
+    /// and [`codex_core::fall::GAP`] (not checked), drawn as a drop.
     pub kind: &'static str,
     /// What the player uses there, for the plans (a lowered pipe, a
     /// raising statue); empty for a plain way on foot.
@@ -621,6 +652,7 @@ pub struct MapGraphBuilder {
     /// ends (map pixels and height), when asked for
     /// ([`Self::keep_faces`]): for looking into gaps.
     keep_faces: bool,
+    regions: crate::regions::Index,
     faces: Vec<(u32, [f32; 3])>,
     borders: Vec<(u32, [f32; 3], [f32; 3])>,
     blocks: u32,
@@ -629,6 +661,16 @@ pub struct MapGraphBuilder {
     falls: Vec<FallWay>,
     /// The ladders and lifts joined (stage 61).
     climbs: Vec<ClimbWay>,
+    /// The links up a ledge only enemies leap (`leaps.json`).
+    leaps: Vec<(u32, u32)>,
+    /// Grid climbs whose actual takeoff lies in a fort or castle.
+    castle_climbs: HashSet<(u32, u32)>,
+    /// Discontinuous navmesh links and inferred steps, never normal
+    /// walkable face adjacency. Survey them alongside the drops.
+    field_links: Vec<(u32, u32)>,
+    lift_shafts: Vec<[[f32; 3]; 2]>,
+    transitions: Vec<(u32, u32, Gate, bool)>,
+    lift_gates: HashMap<u32, Gate>,
 }
 
 /// A cut in a mesh: the nodes on its two sides, and where it is (map
@@ -677,18 +719,30 @@ impl MapGraphBuilder {
             areas: Vec::new(),
             gaps: crate::inside::Gaps::default(),
             keep_faces: false,
+            regions: Default::default(),
             faces: Vec::new(),
             borders: Vec::new(),
             blocks: 0,
             stats: MapStats::default(),
             falls: Vec::new(),
             climbs: Vec::new(),
+            leaps: Vec::new(),
+            castle_climbs: HashSet::new(),
+            field_links: Vec::new(),
+            lift_shafts: Vec::new(),
+            transitions: vec![],
+            lift_gates: HashMap::new(),
         }
     }
 
     /// The ways down weighed so far (after [`Self::finish`]: all).
     pub fn falls(&self) -> &[FallWay] {
         &self.falls
+    }
+
+    /// The links up a ledge only enemies leap.
+    pub fn leaps(&self) -> &[(u32, u32)] {
+        &self.leaps
     }
 
     /// The ladders and lifts joined (after [`Self::join_passages`]).
@@ -739,7 +793,7 @@ impl MapGraphBuilder {
         self.gates = all.iter().filter(|g| g.map == self.map).cloned().collect();
         self.gate_cells.clear();
         for (i, g) in self.gates.iter().enumerate() {
-            if g.block.is_some() {
+            if g.block.is_some() || g.zone.is_some() {
                 continue;
             }
             let r = g.half_width + GATE_SIDE_M + self.cell;
@@ -867,10 +921,7 @@ impl MapGraphBuilder {
     /// Whether a point (map pixel x, y and height) lies in one of the open
     /// areas.
     fn in_open_area_at(&self, p: &[f32; 3]) -> bool {
-        self.areas.iter().any(|a| {
-            (p[0] - a.at[0]).hypot(p[1] - a.at[1]) <= a.radius_m
-                && (p[2] - a.at[2]).abs() <= a.height_m
-        })
+        self.areas.iter().any(|area| area.contains(p))
     }
 
     /// The ways listed by hand to join when the graph is finished (those
@@ -966,9 +1017,10 @@ impl MapGraphBuilder {
             let j = &joins[i];
             let depth = j.from[2] - j.to[2];
             let class = fall::classify(depth);
-            if !two_way && matches!(j.kind, "" | "drop") && class != Fall::Safe {
+            let single = matches!(j.kind, fall::JUMP | fall::LEDGE | fall::GAP);
+            if !two_way && (single || matches!(j.kind, "" | "drop")) && class != Fall::Safe {
                 let block = self.block_of(a);
-                if !j.via.is_empty() {
+                if !j.via.is_empty() && !single {
                     self.stats.falls_staged += 1;
                     self.falls.push(FallWay {
                         from: a,
@@ -976,6 +1028,8 @@ impl MapGraphBuilder {
                         depth_m: depth,
                         at: j.from,
                         kind: "staged".into(),
+                        via: j.via.to_owned(),
+                        landing: Some(j.to),
                         block,
                         cut: false,
                     });
@@ -986,6 +1040,48 @@ impl MapGraphBuilder {
                         continue;
                     }
                 }
+            }
+            if matches!(j.kind, "ladder" | "lift" | "warp") {
+                let kind = match j.kind {
+                    "ladder" => GateKind::Ladder,
+                    "lift" => GateKind::Lift,
+                    _ => GateKind::Scripted,
+                };
+                let mut gate = Gate::transition(
+                    kind,
+                    0,
+                    j.from,
+                    format!("hand join {i} {} {:?}", j.kind, j.from),
+                );
+                gate.text = j.via.to_string();
+                gate.hand = true;
+                self.transitions.push((a, b, gate, two_way));
+                // Named on a path, and no fall however tall it is.
+                if j.kind == "ladder" {
+                    let (from, to) = if depth > 0. { (b, a) } else { (a, b) };
+                    self.climbs.push(ClimbWay {
+                        from,
+                        to,
+                        kind: codex_core::paths::NoteKind::Ladder,
+                        at: j.from,
+                    });
+                }
+            } else if !two_way && class == Fall::Safe {
+                self.falls.push(FallWay {
+                    from: a,
+                    to: b,
+                    depth_m: depth,
+                    at: j.from,
+                    kind: match j.kind {
+                        own @ (fall::JUMP | fall::LEDGE | fall::GAP) => own,
+                        _ => "hand",
+                    }
+                    .into(),
+                    via: j.via.into(),
+                    landing: Some(j.to),
+                    block: self.block_of(a),
+                    cut: false,
+                });
             }
             self.g.add_edge(a, b);
             if two_way {
@@ -1012,7 +1108,18 @@ impl MapGraphBuilder {
         self.passage_cells.clear();
         self.join_at(&passages, &faces);
         // The dungeons' gaps last: only between pieces still apart.
-        let joined = self.gaps.join(&mut self.g);
+        let first = self.g.edges().len();
+        let joined = self.gaps.join_with(&mut self.g, |gap| {
+            let p = to_point(gap.at);
+            !self.lift_shafts.iter().any(|&[a, b]| {
+                // The gap midpoint can be on an outer wall, a full
+                // navmesh cell beyond the platform's edge.
+                p[2] > a[2].min(b[2])
+                    && p[2] < a[2].max(b[2])
+                    && (p[0] - a[0]).hypot(p[1] - a[1]) < 12.
+            })
+        });
+        self.field_links.extend_from_slice(&self.g.edges()[first..]);
         self.stats.steps += joined.steps + joined.doorways + joined.mouths;
         self.stats.drops += joined.drops + joined.long_drops;
         // The gaps' drops that hurt (stage 61; none of them kills).
@@ -1162,6 +1269,53 @@ impl MapGraphBuilder {
                     }
                 }
             }
+            if links.len() == first {
+                self.stats.unplaced_actions.push(format!(
+                    "{} {} at {at:?}: no distinct pieces or cuts in reach",
+                    p.kind.as_str(),
+                    p.entity
+                ));
+            }
+            let source = format!("{} asset {} at {at:?}", p.kind.as_str(), p.entity);
+            let existing = self
+                .gates
+                .iter()
+                .find(|g| g.gate.id == p.entity && p.entity != 0);
+            for &(a, b) in &links[first..] {
+                let mut gate = if let Some(g) = existing {
+                    g.gate.clone()
+                } else {
+                    let kind = match p.kind {
+                        PassageKind::Lift if p.activation_flag.is_none() => GateKind::Lift,
+                        PassageKind::Ladder | PassageKind::Lift | PassageKind::ScriptLadder => {
+                            GateKind::Ladder
+                        }
+                        PassageKind::Door => GateKind::Door,
+                        _ => GateKind::Scripted,
+                    };
+                    Gate::transition(kind, p.entity, at, source.clone())
+                };
+                if matches!(gate.kind, GateKind::Ladder | GateKind::Door) {
+                    gate.flags.extend(p.activation_flag);
+                }
+                if existing.is_none() && gate.flags.is_empty() {
+                    if let Some(h) = p.hand {
+                        gate.kind = h.kind;
+                        gate.flags = vec![h.flag];
+                        gate.text = h.text.into();
+                        gate.source = format!("{source}: {}", h.source);
+                        gate.hand = true;
+                    } else {
+                        gate.free = p.free && gate.kind != GateKind::Lift;
+                    }
+                }
+                if gate.kind == GateKind::Lift
+                    && let Some(g) = self.lift_gates.get(&p.entity)
+                {
+                    gate = g.clone();
+                }
+                self.transitions.push((a, b, gate, true));
+            }
             report.push(PassageLinks {
                 kind: p.kind,
                 at,
@@ -1189,14 +1343,16 @@ impl MapGraphBuilder {
     /// blocks only those on the block's edge.
     pub fn add_block(&mut self, at: &Placement, meshes: &[NavMesh]) {
         let first = self.g.node_count() as u32;
-        self.add_block_nodes(at, meshes);
+        let nodes = self.add_block_nodes(at, meshes);
+        self.regions
+            .record(at, meshes, [first, self.g.node_count() as u32], &nodes);
         if !at.grid {
             let last = self.g.node_count() as u32;
             self.stats.legacy.insert(at.block.name(), [first, last]);
         }
     }
 
-    fn add_block_nodes(&mut self, at: &Placement, meshes: &[NavMesh]) {
+    fn add_block_nodes(&mut self, at: &Placement, meshes: &[NavMesh]) -> Vec<u32> {
         self.blocks += 1;
         let owner = self.blocks;
         let first_node = self.g.node_count() as u32;
@@ -1246,7 +1402,11 @@ impl MapGraphBuilder {
                                     &to_point(centre[a as usize]),
                                     &to_point(centre[b as usize])
                                 ),
-                                Ok(Some(_))
+                                // A hidden wall lets every search through,
+                                // so it needs no ground of its own: without
+                                // it the ground stays the surveyed one
+                                // (stage 67).
+                                Ok(Some(g)) if self.gates[g as usize].gate.kind != GateKind::Wall
                             )
                         {
                             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
@@ -1303,6 +1463,8 @@ impl MapGraphBuilder {
         // nodes, and where it starts (stage 61).
         let mut falls_here: HashMap<(u32, u32), (f32, [f32; 3])> = HashMap::new();
         let mut deep_two_way = 0;
+        let mut leaps = Vec::new();
+        let mut field = Vec::new();
         let mut segs: Vec<Seg> = Vec::new();
         let mut cut_index = SeamIndex::default();
         let mut cut_found = Vec::new();
@@ -1379,11 +1541,40 @@ impl MapGraphBuilder {
                     if let Some(o) = e.opposite()
                         && e.flags & USER_EDGE_BLOCKED == 0
                     {
-                        let b = node[(base[mi] + o) as usize];
+                        let fo = (base[mi] + o) as usize;
+                        let b = node[fo];
+                        if a == b {
+                            continue;
+                        }
+                        // The representatives of two cells can miss the door
+                        // by metres. Its two linked faces cross the threshold.
+                        let fa = (base[mi] + f as u32) as usize;
+                        if let Ok(Some(gi)) =
+                            self.gate_between(&to_point(centre[fa]), &to_point(centre[fo]))
+                            && self.gates[gi as usize].gate.kind == GateKind::OneWay
+                        {
+                            self.gate_crossing.insert((a, b), gi);
+                        }
                         // Stage 61: a one-way link down that hurts or
                         // kills is weighed below, once the block's other
                         // edges are known.
                         match m.user_edge_fall(f, e) {
+                            Some(u) if -u.depth > MAX_CLIMB_M => {
+                                let p = to_point(global(&u.start));
+                                let built = at.grid && self.in_open_area_at(&p);
+                                if !at.grid || built || -u.depth > MOUNTED_CLIMB_M {
+                                    // A ruin can allow riding. Only enforce
+                                    // the foot limit inside a castle or fort.
+                                    let castle = built
+                                        && self
+                                            .areas
+                                            .iter()
+                                            .any(|area| !area.ruin && area.contains(&p));
+                                    leaps.push(((a, b), castle));
+                                } else {
+                                    field.push((a, b));
+                                }
+                            }
                             Some(u) if !u.two_way && fall::classify(u.depth) != Fall::Safe => {
                                 let slot = falls_here
                                     .entry((a, b))
@@ -1396,6 +1587,7 @@ impl MapGraphBuilder {
                                 deep_two_way += 1;
                                 edges.push((a, b));
                             }
+                            _ if at.grid => field.push((a, b)),
                             _ => edges.push((a, b)),
                         }
                     }
@@ -1504,6 +1696,14 @@ impl MapGraphBuilder {
         }
         edges.sort_unstable();
         edges.dedup();
+        // A continuous walk sharing a coarse pair wins over a possible
+        // obstruction on a user link, just as it does for a leap.
+        field.sort_unstable();
+        field.dedup();
+        field.retain(|l| edges.binary_search(l).is_err());
+        self.field_links.extend_from_slice(&field);
+        edges.extend(field);
+        edges.sort_unstable();
         // The falls of the navmesh's one-way links (stage 61): none where
         // the two nodes are joined anyway; a deadly one is no edge, one
         // that hurts is kept and noted.
@@ -1529,9 +1729,23 @@ impl MapGraphBuilder {
             );
         }
         self.stats.deep_two_way += deep_two_way;
+        // A ledge only where nothing else joins the two nodes. Where
+        // several jumps share a pair, keep the least restrictive one.
+        leaps.sort_unstable();
+        leaps.dedup_by_key(|l| l.0);
+        leaps.retain(|(l, _)| edges.binary_search(l).is_err() && !more.contains(l));
+        self.stats.leaps += leaps.len();
         for (a, b) in edges.into_iter().chain(more) {
             self.g.add_edge(a, b);
         }
+        for ((a, b), castle) in leaps {
+            self.g.add_edge(a, b);
+            self.leaps.push((a, b));
+            if castle {
+                self.castle_climbs.insert((a, b));
+            }
+        }
+        node
     }
 
     /// A way down that hurts or kills (stage 61).
@@ -1557,6 +1771,8 @@ impl MapGraphBuilder {
             depth_m,
             at,
             kind: kind.to_string(),
+            via: String::new(),
+            landing: None,
             block,
             cut,
         });
@@ -1573,12 +1789,33 @@ impl MapGraphBuilder {
             .unwrap_or_default()
     }
 
+    /// Finish with the face membership index for a single local rebuild.
+    pub fn finish_indexed(mut self) -> (Graph, MapStats, crate::regions::Index) {
+        let regions = std::mem::take(&mut self.regions);
+        let (graph, stats) = self.finish();
+        (graph, stats, regions)
+    }
+
     pub fn finish(mut self) -> (Graph, MapStats) {
         self.join_passages();
         let table = self.gate_table();
         self.stats.gates = table.gates.len();
         self.stats.gate_edges = table.edges.len();
-        self.stats.gates_unplaced = self.gates.len() - table.gates.len();
+        for spec in &self.gates {
+            if !table.gates.contains(&spec.gate) {
+                self.stats.gates_unplaced += 1;
+                self.stats.unplaced_actions.push(format!(
+                    "gate {} ({}): {}",
+                    spec.gate.id,
+                    spec.gate.source,
+                    if spec.block.is_some() {
+                        "empty block range"
+                    } else {
+                        "no directed crossing in the gate footprint"
+                    }
+                ));
+            }
+        }
         self.g.set_gates(table);
         let mut stats = self.stats;
         let graph = self.g.finish(self.map);
@@ -1599,16 +1836,35 @@ impl MapGraphBuilder {
     fn gate_table(&self) -> GateTable {
         let mut per: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.gates.len()];
         let pos = self.g.positions();
+        let floods: Vec<u16> = (0..self.gates.len())
+            .filter(|&i| self.gates[i].zone.is_some())
+            .map(|i| i as u16)
+            .collect();
         for &(a, b) in self.g.edges() {
             let gi = match self.gate_crossing.get(&(a, b)) {
-                Some(&gi) if !self.gate_free.contains(&(a, b)) => Some(gi),
-                Some(_) => None,
-                None if self.gate_free.contains(&(a, b)) => None,
+                // A free alternative sharing a coarse pair cannot
+                // erase evidence of a crossing.
+                Some(&gi) => Some(gi),
+                // A hidden wall's two sides can share a cell, whose steps
+                // then all look free. Its steps are marked by where the
+                // nodes lie; whether a route gets to the other side is
+                // judged on the whole route (`Graph::standing_wall`).
                 None => self
                     .gate_between(&pos[a as usize], &pos[b as usize])
                     .ok()
-                    .flatten(),
+                    .flatten()
+                    .filter(|&i| {
+                        self.gates[i as usize].gate.kind == GateKind::Wall
+                            || !self.gate_free.contains(&(a, b))
+                    }),
             };
+            // Flooded ground: every edge to or from it.
+            let gi = gi.or_else(|| {
+                floods.iter().copied().find(|&i| {
+                    let g = &self.gates[i as usize];
+                    g.floods_map(&pos[a as usize]) || g.floods_map(&pos[b as usize])
+                })
+            });
             if let Some(gi) = gi {
                 per[gi as usize].push((a, b));
             }
@@ -1629,6 +1885,21 @@ impl MapGraphBuilder {
                 t.nodes.push((r[0], r[1], k));
             }
         }
+        for (a, b, gate, both) in &self.transitions {
+            if a == b {
+                continue;
+            }
+            let k = t.gates.iter().position(|g| g == gate).unwrap_or_else(|| {
+                t.gates.push(gate.clone());
+                t.gates.len() - 1
+            }) as u16;
+            t.edges.push((*a, *b, k));
+            if *both {
+                t.edges.push((*b, *a, k));
+            }
+        }
+        t.edges.sort_unstable();
+        t.edges.dedup();
         t
     }
 }
@@ -1647,6 +1918,8 @@ const GATE_CELL: f32 = 16.0;
 /// Describes a finished build (`paths/paths.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PathManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unplaced: Vec<String>,
     pub format: u32,
     /// The game files and conversion rows the graphs were built from.
     pub fingerprint: String,
@@ -1695,6 +1968,7 @@ pub fn fingerprint(game_dir: &Path, mapper: &WorldMapper) -> Result<String> {
         format!("p{PATHS_FORMAT}"),
         format!("v{PATHS_PLAN}"),
         format!("c{CELL_M}"),
+        "r1_d1".to_string(),
     ];
     if look_into_cuts() > 0 {
         parts.push(format!("cuts{}", look_into_cuts()));
@@ -1705,6 +1979,11 @@ pub fn fingerprint(game_dir: &Path, mapper: &WorldMapper) -> Result<String> {
         "Data2.bhd",
         "Data3.bhd",
         "DLC.bhd",
+        "Data0.bdt",
+        "Data1.bdt",
+        "Data2.bdt",
+        "Data3.bdt",
+        "DLC.bdt",
     ] {
         match std::fs::metadata(game_dir.join(name)) {
             Ok(meta) => {
@@ -1712,10 +1991,10 @@ pub fn fingerprint(game_dir: &Path, mapper: &WorldMapper) -> Result<String> {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
+                    .map_or(0, |d| d.as_nanos());
                 parts.push(format!("{}-{}", meta.len(), mtime));
             }
-            Err(_) if name == "DLC.bhd" => parts.push("nodlc".into()),
+            Err(_) if name.starts_with("DLC.") => parts.push("nodlc".into()),
             Err(e) => return Err(format!("{name}: {e}")),
         }
     }
@@ -1729,16 +2008,101 @@ pub fn graph_path(dir: &Path, map: MapName) -> PathBuf {
     dir.join(format!("{}.bin", map.as_str()))
 }
 
-/// The finished build in `dir` if it was made from these files.
+const GENERATION: &str = "paths.sha256";
+
+/// The manifest and every file that can change a route belong to a
+/// single generation. Read only expected names, never paths from disk.
+fn generation(
+    dir: &Path,
+    text: &[u8],
+    maps: &BTreeMap<String, MapStats>,
+    fingerprint: &str,
+) -> Result<[u8; 32]> {
+    if maps.is_empty() {
+        return Err("no walking maps built".into());
+    }
+    let mut h = Sha256::new();
+    h.update(Sha256::digest(text));
+    let mut include = |path: PathBuf| -> Result<()> {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        h.update(Sha256::digest(bytes));
+        Ok(())
+    };
+    for name in maps.keys() {
+        let map = MapName::parse(name).ok_or("invalid path map")?;
+        include(graph_path(dir, map))?;
+        include(dir.join(format!("{}.regions.bin", map.as_str())))?;
+        if fingerprint.split('_').any(|p| p == "d1") {
+            include(dir.join(format!("{}.drops.bin", map.as_str())))?;
+        }
+    }
+    for name in [
+        LINKS_FILE,
+        SPRINGS_FILE,
+        FALLS_FILE,
+        CLIMBS_FILE,
+        LEAPS_FILE,
+    ] {
+        include(dir.join(name))?;
+    }
+    Ok(h.finalize().into())
+}
+
+/// An old fingerprint can still read a pre-region cache. A current
+/// fingerprint must never downgrade to that reader on a missing file.
 pub fn load_ready(dir: &Path, fingerprint: &str) -> Option<PathManifest> {
-    let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
-    let m: PathManifest = serde_json::from_str(&text).ok()?;
-    let all_there = m
-        .maps
-        .keys()
-        .all(|name| MapName::parse(name).is_some_and(|map| graph_path(dir, map).is_file()));
-    let links = dir.join(LINKS_FILE).is_file();
-    (m.format == PATHS_FORMAT && m.fingerprint == fingerprint && all_there && links).then_some(m)
+    let text = std::fs::read(dir.join(MANIFEST)).ok()?;
+    let m: PathManifest = serde_json::from_slice(&text).ok()?;
+    if m.format != PATHS_FORMAT || m.fingerprint != fingerprint {
+        return None;
+    }
+    if fingerprint.split('_').any(|part| part == "r1") {
+        if !m.skipped.is_empty()
+            || m.passage_error.is_some()
+            || std::fs::read(dir.join(GENERATION)).ok()?
+                != generation(dir, &text, &m.maps, fingerprint).ok()?
+        {
+            return None;
+        }
+    } else if !dir.join(LINKS_FILE).is_file()
+        || !m
+            .maps
+            .keys()
+            .all(|name| MapName::parse(name).is_some_and(|map| graph_path(dir, map).is_file()))
+    {
+        return None;
+    }
+    Some(m)
+}
+
+fn previous_dir(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!("{PATHS_DIR}.previous"))
+}
+
+/// A crash between the two renames leaves the previous generation
+/// recoverable on the next start. Never delete the only valid cache.
+fn recover(dir: &Path) -> Result<()> {
+    let previous = previous_dir(dir);
+    if !dir.exists() && previous.join(MANIFEST).is_file() {
+        std::fs::rename(previous, dir).map_err(|e| format!("restore paths: {e}"))?;
+    }
+    Ok(())
+}
+
+fn publish(partial: &Path, dir: &Path, fp: &str) -> Result<()> {
+    load_ready(partial, fp).ok_or("new walking graphs did not verify")?;
+    let previous = previous_dir(dir);
+    if dir.exists() {
+        if previous.join(MANIFEST).is_file() {
+            std::fs::remove_dir_all(&previous).map_err(|e| format!("retire old paths: {e}"))?;
+        }
+        std::fs::rename(dir, &previous).map_err(|e| format!("keep old paths: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(partial, dir) {
+        recover(dir)?;
+        return Err(format!("publish paths: {e}"));
+    }
+    Ok(())
 }
 
 /// Blocks left out although the game places them: the Roundtable Hold
@@ -1821,6 +2185,15 @@ pub struct OpenArea {
     pub at: [f32; 3],
     pub radius_m: f32,
     pub height_m: f32,
+    /// Ruins get the same gap rules as castles, but can allow riding.
+    pub ruin: bool,
+}
+
+impl OpenArea {
+    fn contains(&self, p: &[f32; 3]) -> bool {
+        (p[0] - self.at[0]).hypot(p[1] - self.at[1]) <= self.radius_m
+            && (p[2] - self.at[2]).abs() <= self.height_m
+    }
 }
 
 /// A way the world state opens and closes, as the build places it
@@ -1832,21 +2205,42 @@ pub struct GateSpec {
     /// As the graph keeps it (`at`, `front`, `lever` in map pixels).
     pub gate: Gate,
     /// The door's foot (global metres: x, height, z), the unit normal of
-    /// its plane (global x, z), half its width and its height.
+    /// its plane (global x, z), and half its width.
     pub centre: [f32; 3],
     pub normal: [f32; 2],
     pub half_width: f32,
+    /// Model height, which can be infinite for invisible fog assets.
+    /// This is not the range of floors the gate can close.
     pub height: f32,
     /// A city state: the legacy block whose nodes are there only in it.
     pub block: Option<BlockId>,
+    /// Flooded ground (stage 57b): the gate holds every edge with an end
+    /// in this box under the water, not the edges through a plane.
+    pub zone: Option<Zone>,
 }
+
+/// Ground under water (stage 57b): a box turned like the gate
+/// ([`GateSpec::normal`] is its local z), `half` its half extents along
+/// local x and z (metres), `top` the water's surface (global height).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    pub half: [f32; 2],
+    pub top: f32,
+}
+
+/// How deep ground may lie under water and still be walked (metres), and
+/// how far under the surface the flooded ground is looked for.
+const WADE_M: f32 = 1.0;
+const FLOOD_DEPTH_M: f32 = 30.0;
 
 /// How far beside a door's edge, and above and below it, a way through
 /// still counts as through the door (metres): the nodes stand on cells of
 /// [`CELL_M`].
 const GATE_SIDE_M: f32 = 1.5;
 const GATE_BELOW_M: f32 = 2.5;
-const GATE_ABOVE_M: f32 = 2.0;
+// The same floor allowance as hidden walls (2 m plus 2 m of slack).
+// A tall asset can extend through several unrelated storeys.
+const GATE_ABOVE_M: f32 = 4.0;
 
 impl GateSpec {
     /// [`Self::crosses`] for map points (pixel x, y, height).
@@ -1854,11 +2248,28 @@ impl GateSpec {
         self.crosses(&from_point(p), &from_point(q))
     }
 
+    /// Whether a map point (pixel x, y, height) is ground under the water
+    /// of a flooded zone.
+    pub fn floods_map(&self, p: &[f32; 3]) -> bool {
+        let Some(z) = self.zone else {
+            return false;
+        };
+        let v = from_point(p);
+        let (dx, dz) = (v[0] - self.centre[0], v[2] - self.centre[2]);
+        // Local z along the normal, local x across it.
+        let along = dx * self.normal[0] + dz * self.normal[1];
+        let across = dx * self.normal[1] - dz * self.normal[0];
+        across.abs() <= z.half[0]
+            && along.abs() <= z.half[1]
+            && v[1] < z.top - WADE_M
+            && v[1] > z.top - FLOOD_DEPTH_M
+    }
+
     /// Whether the straight way from `p` to `q` (global metres) passes
     /// through the door: its ends on the two sides of the door's plane,
-    /// where it crosses within the door's width and height.
+    /// where it crosses within the door's width on the threshold floor.
     pub fn crosses(&self, p: &[f32; 3], q: &[f32; 3]) -> bool {
-        if self.block.is_some() {
+        if self.block.is_some() || self.zone.is_some() {
             return false;
         }
         let side = |v: &[f32; 3]| {
@@ -1878,14 +2289,18 @@ impl GateSpec {
             (at[0] - self.centre[0]) * self.normal[1] - (at[2] - self.centre[2]) * self.normal[0];
         along.abs() <= self.half_width + GATE_SIDE_M
             && at[1] >= self.centre[1] - GATE_BELOW_M
-            && at[1] <= self.centre[1] + self.height.max(2.0) + GATE_ABOVE_M
+            && at[1] <= self.centre[1] + GATE_ABOVE_M
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layouts {
+    pub unplaced: Vec<String>,
     pub passages: Vec<Passage>,
     pub links: Vec<Link>,
+    /// The lifts the scripts name, for the graphs' own lift edges (stage
+    /// 67).
+    pub lifts: Vec<(MapName, Gate)>,
     /// Ways on foot inside a map, listed by hand.
     pub joins: Vec<Join>,
     /// The spiritsprings of the layouts; the build finds the ground above
@@ -1901,6 +2316,52 @@ pub struct Layouts {
 /// the graphs are built).
 pub type ReadPassages<'a> = dyn Fn() -> Result<Layouts> + 'a;
 
+/// Inputs used by both the layout reader and the graph builder.
+/// Keep the effective loose-file lookup and the sampled parameters
+/// fixed for the duration of one build.
+pub struct PathInputs<'a> {
+    pub mapper: &'a WorldMapper,
+    pub mods: &'a crate::mods::ModFiles,
+    pub actions: &'a [u8],
+}
+
+impl PathInputs<'_> {
+    fn fingerprint(&self, game_dir: &Path) -> Result<String> {
+        let mut fp = fingerprint(game_dir, self.mapper)?;
+        if !self.actions.is_empty() || !self.mods.is_empty() {
+            fp.push('_');
+            fp.push_str(&self.effective_stamp()?);
+        }
+        Ok(fp)
+    }
+
+    fn effective_stamp(&self) -> Result<String> {
+        let mut h = Sha256::new();
+        h.update(Sha256::digest(self.actions));
+        for folder in ["/map", "/event", "/asset"] {
+            for (name, file) in self.mods.below(folder) {
+                if ![
+                    ".msb.dcx",
+                    ".emevd.dcx",
+                    ".nvmhktbnd.dcx",
+                    ".hkxbhd",
+                    ".hkxbdt",
+                    ".geombnd.dcx",
+                ]
+                .iter()
+                .any(|ext| name.ends_with(ext))
+                {
+                    continue;
+                }
+                h.update(Sha256::digest(name.as_bytes()));
+                h.update(Sha256::digest(crate::mods::read_file(file)?));
+            }
+        }
+        let bytes: [u8; 32] = h.finalize().into();
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 /// Makes sure the path graphs in `<data_dir>/paths` were built from these
 /// game files and conversion rows, building them if not, with the
 /// passages `passages` reads.
@@ -1912,15 +2373,45 @@ pub fn ensure_paths(
     passages: &ReadPassages,
     on: &mut dyn FnMut(PathEvent),
 ) {
+    ensure_paths_from(
+        game_dir,
+        data_dir,
+        oodle,
+        PathInputs {
+            mapper,
+            mods: &crate::mods::ModFiles::none(),
+            actions: &[],
+        },
+        passages,
+        on,
+    )
+}
+
+/// Build or reuse a generation for the actual mod and parameter inputs.
+pub fn ensure_paths_from(
+    game_dir: &Path,
+    data_dir: &Path,
+    oodle: &dyn Decompress,
+    inputs: PathInputs<'_>,
+    passages: &ReadPassages,
+    on: &mut dyn FnMut(PathEvent),
+) {
     let result = (|| -> Result<PathManifest> {
-        let fp = fingerprint(game_dir, mapper)?;
+        let fp = inputs.fingerprint(game_dir)?;
         let dir = data_dir.join(PATHS_DIR);
+        recover(&dir)?;
         if let Some(m) = load_ready(&dir, &fp) {
             return Ok(m);
         }
-        build(game_dir, &dir, oodle, mapper, passages, &fp, &mut |d, t| {
-            on(PathEvent::Building(d, t))
-        })
+        build(
+            game_dir,
+            &dir,
+            oodle,
+            &inputs,
+            passages,
+            &fp,
+            &mut |d, t| on(PathEvent::Building(d, t)),
+        )
     })();
     on(match result {
         Ok(m) => PathEvent::Ready(m),
@@ -1933,6 +2424,7 @@ pub struct Navmeshes {
     archives: Vec<Archive>,
     /// By the index of the path asked for: its archive and entry.
     found: HashMap<usize, (usize, Entry)>,
+    loose: HashMap<usize, crate::mods::ModFile>,
 }
 
 impl Navmeshes {
@@ -1964,21 +2456,39 @@ impl Navmeshes {
             }
             archives.push(ar);
         }
-        Ok(Navmeshes { archives, found })
+        Ok(Navmeshes {
+            archives,
+            found,
+            loose: HashMap::new(),
+        })
+    }
+
+    /// A failed override read must not fall back to a different stock mesh.
+    pub fn with_mods(mut self, paths: &[String], mods: &crate::mods::ModFiles) -> Self {
+        for (i, path) in paths.iter().enumerate() {
+            if let Some(file) = mods.find(path) {
+                self.found.remove(&i);
+                self.loose.insert(i, file.clone());
+            }
+        }
+        self
     }
 
     /// How many of the paths were found.
     pub fn found(&self) -> usize {
-        self.found.len()
+        self.found.len() + self.loose.len()
     }
 
     /// The navmeshes of the `i`th path asked for, if it was found.
     pub fn read(&mut self, i: usize, oodle: &dyn Decompress) -> Option<Result<Vec<NavMesh>>> {
-        let (ai, entry) = self.found.get(&i)?.clone();
+        let data = if let Some(file) = self.loose.get(&i) {
+            crate::mods::read_file(file)
+        } else {
+            let (ai, entry) = self.found.get(&i)?.clone();
+            self.archives[ai].read_at(&entry, 0, entry.size as usize)
+        };
         Some(
-            self.archives[ai]
-                .read_at(&entry, 0, entry.size as usize)
-                .and_then(|b| decompress_dcx(oodle, &b))
+            data.and_then(|b| decompress_dcx(oodle, &b))
                 .and_then(|bnd| read_binder(&bnd))
                 .map(|m| m.into_iter().map(|(_, m)| m).collect()),
         )
@@ -1989,7 +2499,7 @@ fn build(
     game_dir: &Path,
     dir: &Path,
     oodle: &dyn Decompress,
-    mapper: &WorldMapper,
+    inputs: &PathInputs<'_>,
     passages: &ReadPassages,
     fp: &str,
     progress: &mut dyn FnMut(usize, usize),
@@ -1997,29 +2507,27 @@ fn build(
     let started = Instant::now();
     let dlc = crate::dlc_installed(game_dir);
     // Every block that has a navmesh, and the archive holding it.
+    let mapper = inputs.mapper;
     let plan = plan(mapper, dlc);
     let paths: Vec<String> = plan.iter().map(|p| p.1.clone()).collect();
-    let mut source = Navmeshes::open(game_dir, &paths, dlc)?;
+    let mut source = Navmeshes::open(game_dir, &paths, dlc)?.with_mods(&paths, inputs.mods);
     if source.found() == 0 {
         return Err("no navmeshes found in the game files".into());
     }
-    let total = source.found();
+    // One pass over navmeshes and at most one over their collision blocks.
+    let total = source.found() * 2;
     let mut done = 0;
     progress(0, total);
-    let (
-        Layouts {
-            passages,
-            mut links,
-            joins,
-            mut springs,
-            areas,
-            gates,
-        },
-        passage_error,
-    ) = match passages() {
-        Ok(p) => (p, None),
-        Err(e) => (Layouts::default(), Some(e)),
-    };
+    let Layouts {
+        mut unplaced,
+        passages,
+        mut links,
+        lifts,
+        joins,
+        mut springs,
+        areas,
+        gates,
+    } = passages().map_err(|e| format!("read walking passages: {e}"))?;
     let mut builders: Vec<MapGraphBuilder> = Vec::new();
     let mut skipped = Vec::new();
     for (i, (map, _, at)) in plan.iter().enumerate() {
@@ -2033,10 +2541,39 @@ fn build(
             b.keep_faces(look_into_cuts() > 0);
             // The Realm of Shadow's halls are wide: see `passages_by_face`.
             b.passages_by_face(*map == MapName::Dlc);
+            for g in links
+                .iter()
+                .filter(|l| l.from.map == *map)
+                .filter_map(|l| l.gate.as_ref())
+            {
+                if let Some(l) = &g.lift {
+                    b.lift_gates.insert(l.platform, g.clone());
+                    b.lift_gates.insert(g.id, g.clone());
+                }
+            }
+            for (_, g) in lifts.iter().filter(|(m, _)| m == map) {
+                if let Some(l) = &g.lift {
+                    b.lift_gates.entry(l.platform).or_insert_with(|| g.clone());
+                    b.lift_gates.entry(g.id).or_insert_with(|| g.clone());
+                }
+            }
             b.add_gates(&gates);
             b.add_passages(&passages);
             b.add_joins(&joins);
             b.add_open_areas(&areas);
+            b.lift_shafts.extend(
+                links
+                    .iter()
+                    .filter(|l| {
+                        l.from.map == *map
+                            && l.to.map == *map
+                            && l.kind == codex_core::paths::LinkKind::Lift
+                            && l.gate.as_ref().is_some_and(|g| g.lift.is_some())
+                            && (l.from.at[2] - l.to.at[2]).abs() > 20.
+                            && (l.from.at[0] - l.to.at[0]).hypot(l.from.at[1] - l.to.at[1]) < 2.
+                    })
+                    .map(|l| [l.from.at, l.to.at]),
+            );
         }
         match meshes {
             Ok(meshes) => {
@@ -2048,6 +2585,13 @@ fn build(
         progress(done, total);
     }
     drop(source);
+    if !skipped.is_empty() {
+        return Err(format!(
+            "{} unreadable navigation blocks, first failure {}",
+            skipped.len(),
+            skipped[0]
+        ));
+    }
     // Write next to the old graphs, then swap.
     let partial = dir.with_file_name(format!("{PATHS_DIR}.partial"));
     if partial.exists() {
@@ -2058,12 +2602,46 @@ fn build(
     let mut maps = BTreeMap::new();
     let mut falls = BTreeMap::new();
     let mut climbs = BTreeMap::new();
+    let mut leaps = BTreeMap::new();
+    // The collision reader currently decodes stock archives only. Never
+    // issue stock cues for an installation overriding the geometry.
+    let loose_geometry = ["/map", "/asset"].into_iter().any(|folder| {
+        inputs.mods.below(folder).any(|(name, _)| {
+            [
+                ".msb.dcx",
+                ".nvmhktbnd.dcx",
+                ".hkxbhd",
+                ".hkxbdt",
+                ".geombnd.dcx",
+            ]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        })
+    });
+    let mut catalog = crate::collision::Catalog::open(game_dir, oodle)?;
     for b in builders {
         let mut b = b;
         let map = b.map;
         b.join_passages();
-        falls.insert(map.as_str().to_string(), b.falls().to_vec());
+        let mut ways = b.falls().to_vec();
+        if loose_geometry {
+            ways = ways.into_iter().map(FallWay::unverified).collect();
+        }
+        falls.insert(map.as_str().to_string(), ways);
         climbs.insert(map.as_str().to_string(), b.climbs().to_vec());
+        use codex_core::paths::{LEAP_COST_M, OBSTRUCTION_COST_M, SHUT_COST_M};
+        let mut penalties: Vec<_> = b
+            .leaps()
+            .iter()
+            .map(|&(from, to)| {
+                let cost = if b.castle_climbs.contains(&(from, to)) {
+                    OBSTRUCTION_COST_M
+                } else {
+                    LEAP_COST_M
+                };
+                (from, to, cost)
+            })
+            .collect();
         if look_into_cuts() > 0 {
             let json = serde_json::to_string(b.cuts()).map_err(|e| e.to_string())?;
             std::fs::write(partial.join(format!("{}.cuts.json", map.as_str())), json)
@@ -2086,8 +2664,19 @@ fn build(
                     .map_err(|e| format!("write faces: {e}"))?;
             }
         }
-        let (graph, mut stats) = b.finish();
+        let field = if loose_geometry {
+            Vec::new()
+        } else {
+            std::mem::take(&mut b.field_links)
+        };
+        let (graph, mut stats, regions) = b.finish_indexed();
         let bytes = graph.to_bytes();
+        let region_bytes = regions.finish(&bytes);
+        std::fs::write(
+            partial.join(format!("{}.regions.bin", map.as_str())),
+            &region_bytes,
+        )
+        .map_err(|e| format!("write {} regions: {e}", map.as_str()))?;
         stats.bytes = bytes.len();
         std::fs::write(graph_path(&partial, map), &bytes)
             .map_err(|e| format!("write {} graph: {e}", map.as_str()))?;
@@ -2095,6 +2684,108 @@ fn build(
         // back (its positions are rounded in the file), and not a cave's
         // under the land.
         let mut graph = Graph::from_bytes(&bytes)?;
+        let regions =
+            crate::regions::Regions::read(&region_bytes, &bytes, graph.node_count() as u32)
+                .ok_or("invalid drop region index")?;
+        use crate::collision::drops::{Evidence, survey_links};
+        let rows = survey_links(
+            &mut catalog,
+            mapper,
+            &graph,
+            &regions,
+            &field,
+            // The segment between cell centres can cut a corner
+            // even when the way around it is open.
+            |a, b| penalties.push((a, b, LEAP_COST_M)),
+            || {
+                done += 1;
+                progress(done, total);
+            },
+        )?;
+        for row in &rows {
+            let [a, b] = row.nodes;
+            let shut = row.families.contains(&Evidence::Blocked);
+            let supported = row.families.contains(&Evidence::Supported);
+            if row.blocks.iter().all(|id| id.is_grid()) {
+                if loose_geometry || supported {
+                    continue;
+                }
+                let p = graph.position(a);
+                let built = areas
+                    .iter()
+                    .any(|area| area.map == map && area.contains(&p));
+                // Even in a fort a cliff slope can look shut. Prefer
+                // another way, but never stop on this evidence alone.
+                if shut || built {
+                    penalties.push((
+                        a,
+                        b,
+                        if shut && built {
+                            LEAP_COST_M
+                        } else {
+                            SHUT_COST_M
+                        },
+                    ));
+                }
+            } else if row.decision() == codex_core::paths::DROP_BLOCKED
+                && row.blocks.iter().all(|id| !id.is_grid())
+            {
+                penalties.push((a, b, SHUT_COST_M));
+            }
+        }
+        // Confirmed walls at Caria Manor. Match the surveyed cells
+        // exactly so a changed mesh cannot close a neighbouring walk.
+        if map == MapName::Overworld && !loose_geometry {
+            for (p, q) in [
+                ([2014.25, 3653.75, 408.], [2019.75, 3645., 407.75]),
+                ([2010.75, 3646., 414.5], [2010.5, 3641., 414.5]),
+                // The bookshelves in the crystal room are a confirmed
+                // wall too. Here the false link is one way, down.
+                ([1806.25, 3730.75, 357.25], [1805.5, 3735., 352.]),
+            ] {
+                if let [Some(a), Some(b)] = [p, q].map(|p| graph.node_near(p, 0.1, 0.1)) {
+                    for (from, to) in [(a, b), (b, a)] {
+                        if graph.edges(from).contains(&to) {
+                            penalties.push((from, to, OBSTRUCTION_COST_M));
+                        }
+                    }
+                }
+            }
+        }
+        // The collision includes closed doors. The gate table, including
+        // its opening side, is authoritative for these crossings.
+        let gates = graph.gates();
+        let doors: HashSet<_> = gates
+            .edges
+            .iter()
+            .filter(|&&(_, _, i)| gates.gates[i as usize].kind == GateKind::OneWay)
+            .map(|&(a, b, _)| (a, b))
+            .collect();
+        penalties.retain(|&(a, b, _)| !doors.contains(&(a, b)));
+        penalties.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.total_cmp(&a.2)));
+        penalties.dedup_by_key(|p| (p.0, p.1));
+        leaps.insert(map.as_str().to_string(), penalties);
+        let decisions: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let result = row.decision();
+                if loose_geometry
+                    && matches!(
+                        result,
+                        codex_core::paths::DROP_SUPPORTED | codex_core::paths::DROP_TRIAL
+                    )
+                {
+                    codex_core::paths::DROP_MODIFIED
+                } else {
+                    result
+                }
+            })
+            .collect();
+        std::fs::write(
+            partial.join(format!("{}.drops.bin", map.as_str())),
+            Graph::drop_cache(&bytes, &decisions),
+        )
+        .map_err(|e| format!("write {} drops: {e}", map.as_str()))?;
         graph.set_inside(
             stats
                 .legacy
@@ -2108,7 +2799,17 @@ fn build(
         graph.place_springs(&mut springs);
         maps.insert(map.as_str().to_string(), stats);
     }
+    for s in &springs {
+        if s.tops.is_empty() {
+            unplaced.push(format!(
+                "spiritspring {} at {:?}: no landing",
+                s.map.as_str(),
+                s.at
+            ));
+        }
+    }
     links.extend(springs.iter().flat_map(Spring::links));
+    codex_core::ways::actions::deduplicate(&mut links);
     let json = serde_json::to_string_pretty(&links).map_err(|e| e.to_string())?;
     std::fs::write(partial.join(LINKS_FILE), json).map_err(|e| format!("write links: {e}"))?;
     let json = serde_json::to_string(&springs).map_err(|e| e.to_string())?;
@@ -2117,11 +2818,15 @@ fn build(
     std::fs::write(partial.join(FALLS_FILE), json).map_err(|e| format!("write falls: {e}"))?;
     let json = serde_json::to_string(&climbs).map_err(|e| e.to_string())?;
     std::fs::write(partial.join(CLIMBS_FILE), json).map_err(|e| format!("write climbs: {e}"))?;
+    let json = serde_json::to_string(&leaps).map_err(|e| e.to_string())?;
+    std::fs::write(partial.join(LEAPS_FILE), json).map_err(|e| format!("write leaps: {e}"))?;
     let mut link_kinds = BTreeMap::new();
     for l in &links {
         *link_kinds.entry(l.kind.as_str().to_string()).or_default() += 1;
     }
+    progress(total, total);
     let manifest = PathManifest {
+        unplaced,
         format: PATHS_FORMAT,
         fingerprint: fp.to_string(),
         cell_m: CELL_M,
@@ -2129,23 +2834,203 @@ fn build(
         conversions: mapper.rows().to_vec(),
         skipped,
         passages: passages.len(),
-        passage_error,
+        passage_error: None,
         links: link_kinds,
         build_seconds: started.elapsed().as_secs_f32(),
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    let digest = generation(&partial, json.as_bytes(), &manifest.maps, fp)?;
     std::fs::write(partial.join(MANIFEST), json).map_err(|e| format!("write manifest: {e}"))?;
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| format!("replace {}: {e}", dir.display()))?;
+    std::fs::write(partial.join(GENERATION), digest)
+        .map_err(|e| format!("write path checksum: {e}"))?;
+    if inputs.fingerprint(game_dir)? != fp {
+        return Err("walking inputs changed during build".into());
     }
-    std::fs::rename(&partial, dir).map_err(|e| format!("rename paths folder: {e}"))?;
+    publish(&partial, dir, fp)?;
     Ok(manifest)
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn flooded_ground_is_the_boxes_ground_under_the_water() {
+        // A box 40 m across (local x) and 20 m deep (local z), turned a
+        // quarter (local z runs east), its surface at 474.
+        let centre = [12600.0, 460.0, 12000.0];
+        let g = GateSpec {
+            map: MapName::Dlc,
+            gate: Gate {
+                every: false,
+                unless: Vec::new(),
+                during: Vec::new(),
+                id: 1,
+                kind: codex_core::ways::GateKind::Flood,
+                flags: vec![21000500],
+                item: None,
+                also: Vec::new(),
+                at: to_point(centre),
+                front: None,
+                lever: None,
+                boss: None,
+                area: None,
+                text: String::new(),
+                source: "test".into(),
+                hand: true,
+                free: false,
+                lift: None,
+            },
+            centre,
+            normal: [1.0, 0.0],
+            half_width: 2.0,
+            height: 3.0,
+            block: None,
+            zone: Some(Zone {
+                half: [20.0, 10.0],
+                top: 474.0,
+            }),
+        };
+        let at = |x: f32, z: f32, h: f32| g.floods_map(&to_point([x, h, z]));
+        assert!(at(12600.0, 12000.0, 458.5));
+        // 9 m east (local z: inside), 18 m north (local x: inside).
+        assert!(at(12609.0, 12018.0, 460.0));
+        // 12 m east: outside the box's depth.
+        assert!(!at(12612.0, 12000.0, 460.0));
+        // Just under the surface: waded; far under it: another floor.
+        assert!(!at(12600.0, 12000.0, 473.5));
+        assert!(!at(12600.0, 12000.0, 420.0));
+        // Not a plane: no way crosses it.
+        assert!(!g.crosses(&[12590.0, 460.0, 12000.0], &[12610.0, 460.0, 12000.0]));
+    }
     use super::*;
     use crate::navmesh::tests::{TestFace, navmesh_hkx, two_squares};
+
+    #[test]
+    fn effective_inputs_follow_the_winning_override_and_its_contents() {
+        use std::fs;
+        let root = crate::tests::test_dir("path-overrides");
+        let file = "map/m10/fixture.nvmhktbnd.dcx";
+        let first = root.join("first");
+        let last = root.join("last");
+        for dir in [&first, &last] {
+            fs::create_dir_all(dir.join("map/m10")).unwrap();
+            fs::write(dir.join(file), b"abc").unwrap();
+        }
+        let mods = crate::mods::ModFiles::scan(&[first.clone(), last.clone()]);
+        let mapper = WorldMapper::new(vec![]);
+        let stamp = |actions: &[u8]| {
+            PathInputs {
+                mapper: &mapper,
+                mods: &mods,
+                actions,
+            }
+            .effective_stamp()
+        };
+        let before = stamp(&[0]).unwrap();
+        assert_ne!(before, stamp(&[1]).unwrap());
+        fs::write(first.join(file), b"xyz").unwrap();
+        assert_eq!(before, stamp(&[0]).unwrap());
+        fs::write(last.join(file), b"xyz").unwrap();
+        assert_ne!(before, stamp(&[0]).unwrap());
+        let mut source = Navmeshes {
+            archives: vec![],
+            found: HashMap::new(),
+            loose: HashMap::new(),
+        }
+        .with_mods(&[file.to_string()], &mods);
+        assert_eq!(source.found(), 1);
+        fs::remove_file(last.join(file)).unwrap();
+        assert!(stamp(&[0]).is_err());
+        assert!(source.read(0, &crate::tests::NoOodle).unwrap().is_err());
+    }
+
+    #[test]
+    fn cache_rejects_mixed_generations_and_recovers_interrupted_swap() {
+        use std::fs;
+        let root = crate::tests::test_dir("path-generation");
+        let dir = root.join(PATHS_DIR);
+        let partial = root.join("paths.partial");
+        let map = MapName::Overworld;
+        let fp = "p1_v26_c8_r1_d1_files";
+        let save = |path: &Path, id: u8| {
+            fs::create_dir_all(path).unwrap();
+            let mut b = GraphBuilder::default();
+            b.add_node([0., 0., id as f32]);
+            let graph = b.finish(map).to_bytes();
+            fs::write(graph_path(path, map), &graph).unwrap();
+            fs::write(
+                path.join("overworld.drops.bin"),
+                Graph::drop_cache(&graph, &[]),
+            )
+            .unwrap();
+            fs::write(
+                path.join("overworld.regions.bin"),
+                crate::regions::Index::default().finish(&graph),
+            )
+            .unwrap();
+            for name in [
+                LINKS_FILE,
+                SPRINGS_FILE,
+                FALLS_FILE,
+                CLIMBS_FILE,
+                LEAPS_FILE,
+            ] {
+                fs::write(path.join(name), b"[]").unwrap();
+            }
+            let maps = BTreeMap::from([(map.as_str().to_owned(), MapStats::default())]);
+            let text = serde_json::to_vec(&serde_json::json!({
+                "fingerprint":fp,"format":PATHS_FORMAT,"cell_m":8.,"maps":maps,
+                "skipped":[],"conversions":[],"build_seconds":id
+            }))
+            .unwrap();
+            fs::write(path.join(MANIFEST), &text).unwrap();
+            fs::write(
+                path.join(GENERATION),
+                generation(path, &text, &maps, fp).unwrap(),
+            )
+            .unwrap();
+        };
+        save(&dir, 1);
+        assert_eq!(load_ready(&dir, fp).unwrap().build_seconds, 1.);
+        for name in [
+            "overworld.bin",
+            "overworld.regions.bin",
+            "overworld.drops.bin",
+            LINKS_FILE,
+            SPRINGS_FILE,
+            FALLS_FILE,
+            CLIMBS_FILE,
+            LEAPS_FILE,
+            GENERATION,
+            MANIFEST,
+        ] {
+            save(&partial, 2);
+            fs::write(partial.join(name), b"{}").unwrap();
+            assert!(publish(&partial, &dir, fp).is_err(), "{name}");
+            assert_eq!(load_ready(&dir, fp).unwrap().build_seconds, 1.);
+        }
+        save(&partial, 2);
+        fs::remove_file(partial.join(GENERATION)).unwrap();
+        assert!(load_ready(&partial, fp).is_none());
+        fs::rename(&dir, previous_dir(&dir)).unwrap();
+        recover(&dir).unwrap();
+        assert_eq!(load_ready(&dir, fp).unwrap().build_seconds, 1.);
+        save(&partial, 2);
+        publish(&partial, &dir, fp).unwrap();
+        assert_eq!(load_ready(&dir, fp).unwrap().build_seconds, 2.);
+        assert_eq!(
+            load_ready(&previous_dir(&dir), fp).unwrap().build_seconds,
+            1.
+        );
+        let old = fs::read_to_string(dir.join(MANIFEST))
+            .unwrap()
+            .replace(fp, "p1_v21_files");
+        fs::write(dir.join(MANIFEST), old).unwrap();
+        fs::remove_file(dir.join(GENERATION)).unwrap();
+        fs::remove_file(dir.join("overworld.regions.bin")).unwrap();
+        assert!(load_ready(&dir, "p1_v21_files").is_some());
+        assert!(load_ready(&dir, fp).is_none());
+    }
 
     fn mesh(hkx: &[u8]) -> NavMesh {
         NavMesh::read(hkx).unwrap()
@@ -2188,6 +3073,40 @@ mod tests {
     }
 
     #[test]
+    fn gate_cuts_only_its_own_floor_even_with_unbounded_model_height() {
+        let block = grid_block(42, 36);
+        let centre = [block.offset[0] + 2., 217., block.offset[2] + 1.];
+        let gate = GateSpec {
+            map: MapName::Overworld,
+            gate: Gate::transition(GateKind::Boss, 1, to_point(centre), "fog".into()),
+            centre,
+            normal: [1., 0.],
+            half_width: 2.,
+            height: f32::INFINITY,
+            block: None,
+            zone: None,
+        };
+        // Judge a sloping path where it passes the threshold.
+        let at = |x: f32, h: f32| [centre[0] + x, h, centre[2]];
+        assert!(gate.crosses(&at(-1., 215.), &at(2., 224.)));
+        assert!(!gate.crosses(&at(-1., 224.), &at(2., 217.)));
+        assert!(!gate.crosses(&at(-1., 212.), &at(1., 212.)));
+        // With small cells the upstairs edges still exist and must be
+        // free. With large cells the fog must not split that floor at all.
+        for cell in [1., 8.] {
+            let mut b = MapGraphBuilder::new(MapName::Overworld, cell);
+            b.add_gates(std::slice::from_ref(&gate));
+            b.add_block(
+                &block,
+                &[strip(0., 0., 2, 2., 218.), strip(0., 0., 2, 2., 340.)],
+            );
+            let (g, _) = b.finish();
+            assert_eq!(g.node_count(), if cell == 1. { 4 } else { 3 });
+            assert_eq!(g.gates().edges, [(0, 1, 0), (1, 0, 0)]);
+        }
+    }
+
+    #[test]
     fn an_open_castles_ledges_join_like_a_legacy_blocks() {
         // The land's strip and, 1 m past its end and 1.5 m lower, a
         // castle's ledge on the same tile: no seam, no passage.
@@ -2222,6 +3141,7 @@ mod tests {
             at: to_point([40.0 * 256.0, 50.0, 40.0 * 256.0]),
             radius_m,
             height_m: 80.0,
+            ruin: false,
         };
         // Outside any castle the land's gaps are not looked at.
         assert!(!reaches(&build(&[])));
@@ -2320,6 +3240,8 @@ mod tests {
             },
         ];
         let (g, stats, falls) = build(&joins);
+        assert_eq!(falls[2].via, joins[2].via);
+        assert_eq!(falls[2].landing, Some(joins[2].to));
         // The hurting one and the staged one are edges, the deadly one not.
         assert_eq!(g.edge_count(), plain.edge_count() + 2);
         assert_eq!(
@@ -2345,6 +3267,41 @@ mod tests {
         assert!(to(44.0, 33.0).is_ok());
         assert!(to(84.0, 25.0).is_err());
         assert!(to(124.0, 25.0).is_ok());
+    }
+
+    #[test]
+    fn a_jump_listed_by_hand_keeps_its_kind_and_a_tall_ladder_is_no_fall() {
+        let px = |x: f32, z: f32, h: f32| to_point([40.0 * 256.0 + x, h, 40.0 * 256.0 + z]);
+        let top = px(-44.0, 4.0, 50.0);
+        let by = |kind, to, two_way| Join {
+            kind,
+            via: "over the rail",
+            ..Join::plain(MapName::Overworld, top, to, two_way)
+        };
+        let mut b = MapGraphBuilder::new(MapName::Overworld, 8.0);
+        b.add_block(
+            &grid_block(40, 40),
+            &[
+                strip(-48.0, 0.0, 4, 8.0, 50.0),
+                strip(-48.0, 40.0, 2, 8.0, 44.0),
+                strip(-48.0, 80.0, 2, 8.0, 25.0),
+                strip(-48.0, 120.0, 2, 8.0, 5.0),
+            ],
+        );
+        b.add_joins(&[
+            by(fall::JUMP, px(-44.0, 44.0, 44.0), false),
+            by(fall::LEDGE, px(-44.0, 84.0, 25.0), false),
+            by("ladder", px(-44.0, 124.0, 5.0), true),
+        ]);
+        b.join_passages();
+        // A deadly one is cut whatever it says.
+        let falls: Vec<_> = b.falls().iter().map(|f| (f.kind.clone(), f.cut)).collect();
+        assert_eq!(falls, [("jump".to_string(), false), ("hand".into(), true)]);
+        assert!(b.falls()[0].checked() && !b.falls()[1].checked());
+        let (foot, head) = (b.climbs()[0].from, b.climbs()[0].to);
+        let g = b.finish().0;
+        assert_eq!((g.position(foot)[2], g.position(head)[2]), (5.0, 50.0));
+        assert!(g.edges(foot).contains(&head) && g.edges(head).contains(&foot));
     }
 
     #[test]
@@ -2380,6 +3337,66 @@ mod tests {
             None,
         );
         assert!(f.is_ok());
+    }
+
+    #[test]
+    fn a_ledge_only_enemies_leap_is_told_from_a_step() {
+        // Two squares `rise` metres apart in height, joined by user edges
+        // both ways.
+        let edges = |rise: f32, grid: bool, castle: bool, ruin: bool| {
+            let square = |x: f32, y: f32| {
+                [
+                    [x, y, 0.0],
+                    [x + 4.0, y, 0.0],
+                    [x + 4.0, y, 4.0],
+                    [x, y, 4.0],
+                ]
+            };
+            let verts = [square(0.0, 0.0), square(5.0, rise)].concat();
+            let face = |v: u32, to: u32| TestFace {
+                verts: vec![v, v + 1, v + 2, v + 3],
+                across: vec![None; 4],
+                user: vec![(to, 4)],
+            };
+            let m = mesh(&navmesh_hkx(&verts, &[face(0, 1), face(4, 0)]));
+            let at = Placement {
+                grid,
+                ..grid_block(42, 36)
+            };
+            let mut b = MapGraphBuilder::new(MapName::Overworld, 1.0);
+            if castle || ruin {
+                b.add_open_areas(&[OpenArea {
+                    map: MapName::Overworld,
+                    at: to_point(at.offset),
+                    radius_m: 30.,
+                    height_m: 30.,
+                    ruin,
+                }]);
+            }
+            b.add_block(&at, &[m]);
+            let leaps = b.leaps().to_vec();
+            let built = b.castle_climbs.clone();
+            let (g, _) = b.finish();
+            let high = (0..2).find(|&n| g.position(n)[2] > 0.5).unwrap();
+            let low = 1 - high;
+            if grid && castle && rise > MAX_CLIMB_M {
+                assert_eq!(built, HashSet::from([(low, high)]));
+            } else {
+                assert!(built.is_empty());
+            }
+            (
+                g.edges(low).contains(&high),
+                g.edges(high).contains(&low),
+                leaps == [(low, high)],
+            )
+        };
+        assert_eq!(edges(1.0, false, false, false), (true, true, false));
+        assert_eq!(edges(2.6, false, false, false), (true, true, true));
+        assert_eq!(edges(2.6, true, false, false), (true, true, false));
+        assert_eq!(edges(6.0, true, false, false), (true, true, true));
+        assert_eq!(edges(3.0, true, true, false), (true, true, true));
+        assert_eq!(edges(6.0, true, true, false), (true, true, true));
+        assert_eq!(edges(3.0, true, false, true), (true, true, true));
     }
 
     #[test]
@@ -2473,9 +3490,13 @@ mod tests {
                 .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
         };
         let fog = |x: f32, y: f32| Passage {
+            entity: 0,
+            activation_flag: None,
             map: MapName::Overworld,
             kind: PassageKind::Fog,
             at: at(x, y),
+            free: false,
+            hand: None,
         };
         assert!(!reaches(&build(0.0, 20, &[])));
         // A fog gate in the gap joins them, once.
@@ -2500,6 +3521,41 @@ mod tests {
         };
         assert!(reaches(&build(10.0, 20, &[ladder])));
         assert!(!reaches(&build(10.0, 20, &[fog(42.0, 0.0)])));
+        // What is known of a passage goes into its gate (stage 67).
+        static KNOWN: HandState = HandState {
+            entity: 7,
+            kind: GateKind::Boss,
+            flag: 70,
+            text: "closed",
+            source: "event 1",
+        };
+        let gate = |p: Passage| build(0.0, 20, &[p]).0.gates().gates[0].clone();
+        let plain = gate(fog(42.0, 0.0));
+        assert!(!plain.free && plain.flags.is_empty() && plain.kind == GateKind::Scripted);
+        assert!(
+            gate(Passage {
+                free: true,
+                ..fog(42.0, 0.0)
+            })
+            .free
+        );
+        let hand = gate(Passage {
+            hand: Some(&KNOWN),
+            ..fog(42.0, 0.0)
+        });
+        assert!(hand.hand && !hand.free && hand.kind == GateKind::Boss);
+        assert_eq!(
+            (hand.flags.as_slice(), hand.text.as_str()),
+            (&[70][..], "closed")
+        );
+        // A flag found by the readers goes before "always open".
+        let door = gate(Passage {
+            kind: PassageKind::Door,
+            activation_flag: Some(9),
+            free: true,
+            ..fog(42.0, 0.0)
+        });
+        assert!(!door.free && door.flags == [9]);
         // A ladder up to a ledge of a few nodes (a tower's top): left out
         // on the land, kept in an open world's castle (stage 50e).
         let ladder = [ladder];
@@ -2510,6 +3566,7 @@ mod tests {
                 at: to_point(at(x, 0.0)),
                 radius_m: 60.0,
                 height_m: 80.0,
+                ruin: false,
             }]);
             b.add_block(
                 &grid_block(42, 36),
@@ -2575,9 +3632,13 @@ mod tests {
                 .is_ok_and(|f| (f.points.last().unwrap()[0] - east[0]).abs() < 1.0)
         };
         let fog = [Passage {
+            entity: 0,
+            activation_flag: None,
             map: MapName::Dlc,
             kind: PassageKind::Fog,
             at: at(32.0),
+            free: false,
+            hand: None,
         }];
         assert!(!reaches(&build(true, &[], &[])));
         assert!(!reaches(&build(false, &fog, &[])));
@@ -2685,7 +3746,7 @@ mod tests {
         assert!(go(hall, yard).is_ok());
         let up = |a: u32, b: u32| g.position(a)[2] < 1.0 && g.position(b)[2] > 4.0;
         let edges = |up_: &dyn Fn(u32, u32) -> bool| {
-            (0..g.node_count() as u32).any(|a| g.edges(a).iter().any(|&b| up_(a, b)))
+            (0..g.node_count() as u32).any(|a| g.edges(a).any(|b| up_(a, b)))
         };
         assert!(edges(&|a, b| up(b, a)));
         assert!(!edges(&up));
@@ -2710,18 +3771,19 @@ mod tests {
                 ],
             );
             b.add_passages(&[Passage {
+                entity: 0,
+                activation_flag: None,
                 map: MapName::Overworld,
                 kind,
                 at: [42.0 * 256.0 + 1.0, 0.0, 36.0 * 256.0 + 1.0],
+                free: false,
+                hand: None,
             }]);
             b.finish().0
         };
         let joined = |g: &Graph, low: f32| {
             (0..g.node_count() as u32).any(|a| {
-                g.position(a)[2] > -1.0
-                    && g.edges(a)
-                        .iter()
-                        .any(|&b| (g.position(b)[2] - low).abs() < 1.0)
+                g.position(a)[2] > -1.0 && g.edges(a).any(|b| (g.position(b)[2] - low).abs() < 1.0)
             })
         };
         let g = build(PassageKind::ScriptLadder);

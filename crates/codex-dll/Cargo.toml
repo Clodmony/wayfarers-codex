@@ -7,6 +7,21 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The scripted game tests' code: flag files next to the DLL, key presses,
+# warps, kills. Never in a release: off by default, scripts/run-test.sh turns
+# it on, and scripts/check-release.py refuses a zip with it.
+game-tests = []
+# Experimental overlay for visual comparison with Grace / Flow.
+ground-ribbon = []
+# Test-only steps, timers and counters for the ribbon's in-game checks.
+ribbon-test = ["game-tests"]
+# Developer builds only: route fixes from live-fixes.json while the game
+# runs. Never in a release.
+live-fixes = ["codex-core/live-fixes"]
+# Only the offline, isolated WALK test script opts in.
+walk-trial-guard = ["game-tests"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 name = "wayfarers_codex"

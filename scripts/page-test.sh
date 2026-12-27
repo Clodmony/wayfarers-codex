@@ -4,7 +4,8 @@
 # Starts `page-preview` (made-up walk around the Church of Elleh) on an empty
 # data folder in scratch, drives the page in a headless browser
 # (scripts/page-test.mjs main), restarts the preview on the same folder and
-# checks everything came back (persist). Then LAN access (lan): a fresh data
+# checks everything came back (persist). Then the mod's version and the note
+# after an update (version). Then LAN access (lan): a fresh data
 # folder with LAN access off; the PC page switches it on and a second
 # browser context opens the page through this PC's LAN address, as a phone
 # would. Then as on Windows with a data folder that cannot be written
@@ -19,6 +20,7 @@
 # and a game without the grace light (guidenone), then quick routes and
 # the explored map (quick), the death waypoint, passed and walked routes
 # (waypoints), many places in their best order (bestorder, stage 53),
+# route stops that wait on a quest (queststops, stage 72),
 # then stage 20's polish (polish: the bar and the
 # layers box, the phone's drawer handle, a waypoint on a place, the
 # details as a sheet on phones; POLISH_SHOTS=<folder> takes JPEG
@@ -36,13 +38,15 @@
 #
 # Needs: the built maps (scripts/run-test.sh builds them into
 # $CODEX_SCRATCH/run-test/wayfarers_codex/map, map-underground, map-dlc), node
-# and brave.
+# and a browser (scripts/page-browser.sh).
 #
 #   scripts/page-test.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
+. "$ROOT/scripts/browser-sweep.sh"
+. "$ROOT/scripts/page-browser.sh"
 OUT=$S/page-test
 MAP=${MAP_DIR:-$S/run-test/wayfarers_codex/map}
 PORT=${PAGE_TEST_PORT:-$([[ -n ${CODEX_SLOT:-} ]] && echo $((SLOT_PAGE_PORT_BASE + CODEX_SLOT)) || echo 47813)}
@@ -55,7 +59,7 @@ for m in map-underground map-dlc; do
   [[ -f $(dirname "$MAP")/$m/map.json ]] || die "no built $m next to $MAP (run scripts/run-test.sh once)"
 done
 command -v node > /dev/null || die "node is not installed"
-command -v brave > /dev/null || die "brave is not installed"
+[[ -n $PAGE_BROWSER ]] || die "$NO_PAGE_BROWSER"
 if curl -s -m 1 "http://127.0.0.1:$PORT/" > /dev/null; then
   die "port $PORT is in use"
 fi
@@ -90,15 +94,20 @@ stop_all_previews() {
     kill "$pid" 2> /dev/null && wait "$pid" 2> /dev/null || true
   done
 }
-trap stop_all_previews EXIT
+trap 'browser_sweep "$OUT/brave-profile" "$OUT"/brave-profile-*; stop_all_previews' EXIT
 trap 'exit 130' INT TERM HUP
 
+# Each phase has a browser profile of its own: the watcher of the phase before
+# stops every process of its profile, and on a busy machine that was already
+# the next phase's browser ("ended by itself (SIGKILL)").
+PHASES_RUN=0
 run() {  # <phase> [data folder]
   if [[ -n ${PAGE_PHASES:-} && " $PAGE_PHASES " != *" $1 "* ]]; then
     echo "page-test $1: skipped (PAGE_PHASES)"
     return 0
   fi
-  node "$ROOT/scripts/page-test.mjs" brave "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" "$@"
+  PHASES_RUN=$((PHASES_RUN + 1))
+  node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$OUT/brave-profile-$PHASES_RUN-$1" "http://localhost:$PORT" "$OUT" "$@"
 }
 
 status=0
@@ -115,7 +124,7 @@ if [[ -n ${DETAILS_SHOTS:-} ]]; then
   echo "${DETAILS_PICKED:-}" > "$OUT/shots-picked.txt"
   PREVIEW_ITEMS=$DETAILS_DATA/items.json PREVIEW_ICONS=$DETAILS_DATA/icons PREVIEW_DETAILS=$DETAILS_DATA/details.json \
     PREVIEW_PLACES=$OUT/shots-places PREVIEW_PICKED_FILE=$OUT/shots-picked.txt start_preview "$OUT/shots-data"
-  node "$ROOT/scripts/page-test.mjs" brave "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" detailshots "$DETAILS_SHOTS" || status=1
+  node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" detailshots "$DETAILS_SHOTS" || status=1
   stop_preview
   echo "screenshots: $DETAILS_SHOTS"
   exit $status
@@ -133,7 +142,7 @@ if [[ -n ${QUESTS_SHOTS:-} ]]; then
   echo "${QUESTS_PICKED:-}" > "$OUT/qshots-picked.txt"
   PREVIEW_PLACES=$OUT/qshots-places PREVIEW_QUESTS=$QUESTS_DATA/quests.json PREVIEW_PICKED_FILE=$OUT/qshots-picked.txt \
     start_preview "$OUT/qshots-data"
-  node "$ROOT/scripts/page-test.mjs" brave "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" questshots "$QUESTS_SHOTS" || status=1
+  node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" questshots "$QUESTS_SHOTS" || status=1
   stop_preview
   echo "screenshots: $QUESTS_SHOTS"
   exit $status
@@ -153,7 +162,7 @@ if [[ -n ${QUEST_REWARD_SHOTS:-} ]]; then
   PREVIEW_ITEMS=$QUESTS_DATA/items.json PREVIEW_ICONS=$QUESTS_DATA/icons PREVIEW_DETAILS=$QUESTS_DATA/details.json \
     PREVIEW_PLACES=$OUT/qrshots-places PREVIEW_QUESTS=$QUESTS_DATA/quests.json PREVIEW_PICKED_FILE=$OUT/qrshots-picked.txt \
     start_preview "$OUT/qrshots-data"
-  node "$ROOT/scripts/page-test.mjs" brave "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" questrewardshots "$QUEST_REWARD_SHOTS" || status=1
+  node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" questrewardshots "$QUEST_REWARD_SHOTS" || status=1
   stop_preview
   echo "screenshots: $QUEST_REWARD_SHOTS"
   exit $status
@@ -170,7 +179,7 @@ if [[ -n ${MERCHANT_SHOTS:-} ]]; then
   echo "${MERCHANT_PICKED:-}" > "$OUT/shots-picked.txt"
   PREVIEW_ITEMS=$MERCHANT_DATA/items.json PREVIEW_ICONS=$MERCHANT_DATA/icons PREVIEW_DETAILS=$MERCHANT_DATA/details.json \
     PREVIEW_PLACES=$OUT/shots-places PREVIEW_PICKED_FILE=$OUT/shots-picked.txt start_preview "$OUT/shots-data"
-  node "$ROOT/scripts/page-test.mjs" brave "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" merchantshots "$MERCHANT_SHOTS" || status=1
+  node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$OUT/brave-profile" "http://localhost:$PORT" "$OUT" merchantshots "$MERCHANT_SHOTS" || status=1
   stop_preview
   echo "screenshots: $MERCHANT_SHOTS"
   exit $status
@@ -180,8 +189,9 @@ fi
 # (stage 51). The waypoints phase covers the new one.
 old_way() { printf '[guide]\nhide_passed = false\n' > "$1/config.toml"; }
 old_way "$OUT/data"
-start_preview
-run main || status=1
+PREVIEW_HOLD_FILE=$OUT/hold start_preview
+run main "$OUT/hold" || status=1
+rm -f "$OUT/hold"
 stop_preview
 start_preview
 run persist || status=1
@@ -191,8 +201,14 @@ mkdir -p "$OUT/awake-data"
 start_preview "$OUT/awake-data"
 run awake || status=1
 stop_preview
+# The mod's version on the page and the note after an update.
+mkdir -p "$OUT/version-data"
+start_preview "$OUT/version-data"
+run version || status=1
+stop_preview
 mkdir -p "$OUT/lan-data"
-printf '[lan]\nenabled = false\n' > "$OUT/lan-data/config.toml"
+# (The walk passes the route's waypoints: they stay in the list, as below.)
+printf '[lan]\nenabled = false\n[guide]\nhide_passed = false\n' > "$OUT/lan-data/config.toml"
 start_preview "$OUT/lan-data"
 run lan "$OUT/lan-data" || status=1
 stop_preview
@@ -213,7 +229,7 @@ chmod 755 "$OUT/ro-data"
 mkdir -p "$OUT/maps-data"
 old_way "$OUT/maps-data"
 echo overworld > "$OUT/place.txt"
-PREVIEW_PLACE_FILE=$OUT/place.txt start_preview "$OUT/maps-data"
+PREVIEW_PLACE_FILE=$OUT/place.txt PREVIEW_HOLD_FILE=$OUT/place.txt-hold start_preview "$OUT/maps-data"
 run maps "$OUT/place.txt" || status=1
 stop_preview
 mkdir -p "$OUT/nodlc-data"
@@ -428,9 +444,23 @@ stop_preview
 # travels (PREVIEW_TRAVEL: refuse.txt is why it says no, asked.txt the
 # graces travelled to).
 rm -rf "$OUT/travel" "$OUT/travel-data"
-mkdir -p "$OUT/travel" "$OUT/travel-data"
-echo "9001 9003 9008" > "$OUT/travel-picked.txt"
-PREVIEW_TRAVEL=$OUT/travel PREVIEW_NO_CAVE=1 PREVIEW_PLACES=$OUT/places PREVIEW_PICKED_FILE=$OUT/travel-picked.txt start_preview "$OUT/travel-data"
+mkdir -p "$OUT/travel" "$OUT/travel-data" "$OUT/travel-places"
+# Two of the preview's made-up graces, which the guide suggests, are places
+# too (finding 44: its hint is a button).
+rm -rf "$OUT/travel-places/symbols"
+cp -r "$OUT/places/symbols" "$OUT/travel-places/symbols"
+python3 -I - "$OUT" << 'PY'
+import json, sys
+out = sys.argv[1]
+places = json.load(open(f"{out}/places/places.json"))
+places["build"] = "ptravel1"
+places["places"] += [
+    {"id": "g61433100", "kind": "grace", "name": "Preview grace south", "map": "overworld", "x": 4072, "y": 8579, "icon": 1, "flags": [9101]},
+    {"id": "g61454100", "kind": "grace", "name": "Preview grace shadow", "map": "dlc", "x": 4480, "y": 5880, "icon": 1, "flags": [9102]}]
+json.dump(places, open(f"{out}/travel-places/places.json", "w"), indent=1)
+PY
+echo "9001 9003 9008 9101 9102" > "$OUT/travel-picked.txt"
+PREVIEW_TRAVEL=$OUT/travel PREVIEW_NO_CAVE=1 PREVIEW_PLACES=$OUT/travel-places PREVIEW_PICKED_FILE=$OUT/travel-picked.txt start_preview "$OUT/travel-data"
 run travel "$OUT/travel" || status=1
 stop_preview
 # The spiritsprings (stage 39): the made-up springs of the preview's
@@ -877,8 +907,8 @@ def place(pid, kind, name, x, y, flags, **more):
     p.update(more)
     return p
 places = [
-    place("g531", "grace", "Lit Grace", 3600, 7300, [9001]),
-    place("g532", "grace", "East Grace", 3900, 7300, [9532]),
+    place("g531", "grace", "Lit Grace", 3600, 7300, [9001], region="Test Vale"),
+    place("g532", "grace", "East Grace", 3900, 7300, [9532], region="Test Shore"),
     place("b533", "boss", "East Boss", 3850, 7200, [9533]),
     place("d534", "cave", "Test Hollow", 3640, 7248, [9534], dungeon="m31_07"),
     place("g535", "grace", "Hollow Grace", 3640, 7248, [9535], dungeon="m31_07", inner=[3760.0, 7248.0, 60.0], **{"in": "Test Hollow"}),
@@ -898,6 +928,131 @@ PY53
   stop_preview
 else
   echo "page-test bestorder: skipped (PAGE_PHASES)"
+fi
+# Route stops that wait on a quest (stage 72): the questlines above with
+# rewards on made-up item flags, on the walking paths' land.
+if [[ -z ${PAGE_PHASES:-} || " $PAGE_PHASES " == *" queststops "* ]]; then
+  rm -rf "$OUT/qstops-data"
+  mkdir -p "$OUT/qstops-data"
+  python3 -I - "$OUT/quests.json" "$OUT/qstops-quests.json" << 'PY72'
+import json, sys
+q = json.load(open(sys.argv[1]))
+def item(name, id):
+    return {"name": name, "n": 1, "id": id, "t": 1, "cat": "key_items", "ic": 228}
+line = {l["id"]: l for l in q["lines"]}
+line["witch"]["rewards"] = [
+    {"how": "gift", "flag": 5402, "items": [item("Gift Crown", 8102)], "step": 3},
+    {"how": "gift", "flag": 5407, "items": [item("New Crown", 8107)], "step": 3},
+    {"how": "pickup", "flag": 5405, "items": [item("Ready Seed", 8105)], "step": 1},
+    {"how": "shop", "flag": 5401, "items": [item("Free Stone", 8101)], "step": 3, "who": "Test Merchant", "runes": 100},
+]
+# Dies at either end (as Thops, stage 72): locked by neither.
+line["witch"]["ends"].append({"text": "The witch fell in her tower.", "kind": "failed", "when": [[9157]]})
+line["witch"]["rewards"].append({"how": "body", "flag": 5409, "items": [item("Witch Bell", 8109)], "end": 0})
+# A chest opened with the key of the step before (the Dark Moon Ring's).
+line["witch"]["rewards"] += [
+    {"how": "pickup", "flag": 5411, "items": [item("Test Blade", 8111)], "step": 2},
+    {"how": "pickup", "flag": 5410, "items": [item("Vault Ring", 8110)], "step": 3},
+]
+# A step done by nothing but the pickup itself (Thops's Barrier): the
+# scarab is there once the witch has left her tower (9158).
+line["witch"]["steps"].append({"text": "A scarab drops the Scarab Ash.", "kind": "optional", "done": [[5412]]})
+line["witch"]["rewards"].append({"how": "body", "flag": 5412, "items": [item("Scarab Ash", 8112)], "step": 4, "from": [[9158]]})
+line["hermit"]["rewards"] = [{"how": "gift", "flag": 5408, "items": [item("Hermit Gift", 8108)], "step": 1}]
+line["wolf"]["rewards"] = [
+    {"how": "body", "flag": 5403, "items": [item("Body Bell", 8103)], "dead": True},
+    {"how": "pickup", "flag": 5404, "items": [item("Wolf Fang", 8104)], "step": 1},
+    # Only on his body at the road (9168): killed elsewhere, it is lost.
+    {"how": "body", "flag": 5450, "items": [item("Road Bow", 8150)], "dead": True, "from": [[9169, 9168]]},
+]
+q["format"] = 2
+q["build"] = "qtest72"
+json.dump(q, open(sys.argv[2], "w"), indent=1)
+PY72
+  echo "9150 9151 9160 9111 9165" > "$OUT/qstops-picked.txt"
+  PREVIEW_PATHS=1 PREVIEW_NO_CAVE=1 PREVIEW_ITEMS=$OUT/items.json PREVIEW_ICONS=$OUT/icons PREVIEW_PLACES=$OUT/places \
+    PREVIEW_QUESTS=$OUT/qstops-quests.json PREVIEW_PICKED_FILE=$OUT/qstops-picked.txt start_preview "$OUT/qstops-data"
+  run queststops "$OUT/qstops-picked.txt" || status=1
+  stop_preview
+else
+  echo "page-test queststops: skipped (PAGE_PHASES)"
+fi
+# What blocks the items (web/gates.js, codex-core's itemgates.rs): made-up
+# gates and items on the walking paths' land; the phase writes the file the
+# gates are read from (<picked file>.gates), absent at first: not read.
+if [[ -z ${PAGE_PHASES:-} || " $PAGE_PHASES " == *" itemgates "* ]]; then
+  rm -rf "$OUT/gates-data"
+  mkdir -p "$OUT/gates-data/routes"
+  python3 -I - "$OUT/items.json" "$OUT/gates-items.json" "$OUT/gates-data/routes/old-route.json" << 'PYGATES'
+import json, sys
+f = json.load(open(sys.argv[1]))
+lock = lambda id, says, **k: dict(id=id, kind="lock", says=says, how=k.pop("how", says + "."), **k)
+f["gates"] = [
+    lock("area", "In a far land, not open yet", how="In a far land, which opens late.", flags=[[7001]], far=True),
+    lock("key", "Sealed: needs a Test Key", flags=[[7002]], items=[[8901, 1]]),
+    lock("manor", "Locked: beat the boss of Test Manor first", says_named="Locked: beat Sir Test in Test Manor", flags=[[7003]]),
+    lock("tower", "Sealed: a quest nearby opens it", says_named="Sealed: serve the Test Witch", met=[7005], flags=[[7004]]),
+    dict(id="door", kind="door", says="The door opens from inside: come in from the roof", how="Come in from the roof.", flags=[[7006]]),
+    dict(id="drop", kind="drop", says="Dropped by an enemy here", how="Dropped by an enemy here: kill it.", tag_only=True),
+    dict(id="scarab", kind="drop", says="Kill the Test Scarab (it flees, back after a rest)", how="Carried by a Test Scarab: kill it."),
+    dict(id="boss", kind="boss", says="Reward for beating the boss here", how="Reward for beating the boss here.", tag_only=True),
+    dict(id="night", kind="night", says="Comes at night", how="Comes only at night.", tag_only=True),
+]
+def entry(flag, name, x, y, *gates):
+    return dict(flag=flag, kind="chest", source="treasure", lot=flag, gates=list(gates),
+                items=[dict(name=name, n=1, id=flag, t=1, cat="key_items", ic=228)],
+                places=[dict(map="overworld", x=x, y=y, h=100.0, block="m60_44_36")])
+f["entries"] += [
+    entry(5501, "Free Stone", 3700, 7100), entry(5502, "Locked Crown", 3850, 7100, "area", "key", "drop"),
+    entry(5503, "Dropped Ash", 3760, 7380, "drop"), entry(5504, "Far Rune", 3850, 7380, "area"),
+    entry(5505, "Tower Stone", 3720, 7150, "manor", "tower"), entry(5506, "Old Blade", 3700, 7300, "key"),
+    entry(5507, "Roof Sword", 3740, 7250, "door"), entry(5508, "Night Charm", 3770, 7200, "night"),
+    entry(5509, "New Crown", 3810, 7210, "key"), entry(5510, "New Ash", 3800, 7200, "drop"),
+    entry(5511, "Unnamed Seed", 3790, 7350, "key"), entry(5512, "Cave Staff", 3810, 7310, "key"),
+    entry(5513, "Twin Hood", 3830, 7330, "key"), entry(5514, "Twin Robe", 3830, 7330, "key"),
+    entry(5515, "Scarab Ash", 3750, 7300, "scarab"),
+]
+# Inside a small dungeon: no spot on the map, only the one in there.
+f["entries"][-4]["places"] = [dict(block="m31_03", dungeon="m31_03", inner=[3810.0, 7310.0, 100.0])]
+# A long route: many drops and boss rewards among a few of the others.
+LONG = ["drop", "drop", "boss", "drop", "scarab", "drop", "drop", "key", "drop", "boss", "drop", "drop", None, "drop", "door", "drop",
+        "boss", "drop", "drop", "manor"]
+NAMES = ["Smithing Stone [3]", "Golden Rune [5]", "Bear Talisman", "Arteria Leaf", "Ash of War: Test Step", "Broadsword", "Kukri",
+         "Imbued Test Key", "Warped Axe", "Remembrance of the Test Lord", "Beast Blood", "Knight Helm", "Stonesword Key", "Rune Arc",
+         "Sword of Night and Test", "Glintstone Kris", "Great Rune", "Larval Tear", "Somber Smithing Stone [7]", "Test Snow Hat"]
+f["entries"] += [entry(5520 + i, n, 3600 + 25 * (i % 6), 7080 + 60 * (i // 6), *([g] if g else [])) for i, (n, g) in enumerate(zip(NAMES, LONG))]
+# An enemy on a perch 12 m over the walker's round: no walk leads up there.
+f["entries"].append(entry(5516, "Perch Stone", 3731, 7217, "drop"))
+f["entries"][-1]["places"][0]["h"] = 112.0
+# Another on the round itself, at the player's height.
+f["entries"].append(entry(5517, "Yard Stone", 3731, 7217, "drop"))
+f["build"] = "gatestest"
+json.dump(f, open(sys.argv[2], "w"))
+# A route as 0.5.6 wrote it: its stops do not name their items' flags.
+w = [dict(id=1, name="Old Blade", x=3700, y=7300, map="overworld", h=100.0), dict(id=2, name="Spot", x=3720, y=7320, map="overworld"),
+     # Unnamed in spoiler-free mode; in a small dungeon; one of two on its spot.
+     dict(id=3, name="Item", x=3790, y=7350, map="overworld", h=100.0), dict(id=4, name="Cave Staff", x=3810, y=7310, map="overworld", h=100.0),
+     dict(id=5, name="Item", x=3830, y=7330, map="overworld", h=100.0),
+     # A quest's reward: there once the witch has left (9158).
+     dict(id=6, name="Item", x=3750, y=7300, map="overworld", h=100.0)]
+json.dump(dict(format="wayfarers-codex-route", version=1, name="An old route", radius_m=5, waypoints=w), open(sys.argv[3], "w"))
+PYGATES
+  echo "9001" > "$OUT/gates-picked.txt"
+  rm -f "$OUT/gates-picked.txt.gates"
+  python3 -I -c 'import json, sys
+q = json.load(open(sys.argv[1]))
+w = next(l for l in q["lines"] if l["id"] == "witch")
+w["rewards"] = [{"how": "gift", "flag": 5501, "step": 3, "items": [{"name": "Free Stone", "n": 1, "id": 5501, "t": 1, "cat": "key_items", "ic": 228}]},
+                {"how": "body", "flag": 5515, "step": 3, "from": [[9158]], "items": [{"name": "Scarab Ash", "n": 1, "id": 5515, "t": 1, "cat": "key_items", "ic": 228}]}]
+q["build"] = "gatesquests"
+json.dump(q, open(sys.argv[2], "w"))' "$OUT/quests.json" "$OUT/gates-quests.json"
+  PREVIEW_PATHS=1 PREVIEW_NO_CAVE=1 PREVIEW_ITEMS=$OUT/gates-items.json PREVIEW_ICONS=$OUT/icons PREVIEW_PLACES=$OUT/places \
+    PREVIEW_QUESTS=$OUT/gates-quests.json PREVIEW_PICKED_FILE=$OUT/gates-picked.txt PREVIEW_GATES_FILE=$OUT/gates-picked.txt.gates \
+    start_preview "$OUT/gates-data"
+  run itemgates "$OUT/gates-picked.txt" || status=1
+  stop_preview
+else
+  echo "page-test itemgates: skipped (PAGE_PHASES)"
 fi
 mkdir -p "$OUT/polish-data"
 [[ -n ${POLISH_SHOTS:-} ]] && mkdir -p "$POLISH_SHOTS"

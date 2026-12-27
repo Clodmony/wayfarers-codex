@@ -20,8 +20,8 @@ body:
     id: version
     attributes:
       label: Wayfarer’s Codex version
-      description: The version in the release zip's name, or in the log's first line ("Wayfarer’s Codex 0.5.5 loaded").
-      placeholder: "0.5.5"
+      description: The version in the release zip's name, or in the log's first line ("Wayfarer’s Codex 0.5.7 loaded").
+      placeholder: "0.5.7"
     validations:
       required: true
   - type: dropdown
@@ -38,7 +38,7 @@ body:
     id: versions
     attributes:
       label: Game and me3 versions
-      description: The game's version (the title screen, or install.exe / install.sh say it) and `me3 --version`.
+      description: The game's version (the title screen says it) and `me3 --version`.
       placeholder: "game 2.7.2.0, me3 0.13.0"
   - type: dropdown
     id: coop
@@ -57,10 +57,11 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: The log
+      label: The report or the log
       description: |
-        `wayfarers_codex.log`, next to `wayfarers_codex.dll`:
-        - Windows: in the folder you unpacked the zip to, or `%LOCALAPPDATA%\WayfarersCodex\wayfarers_codex.log` if you used `install.exe`.
+        Best: the file that "Report a problem" saves (the page's Route tab, at its end). Drag it here.
+        Else `wayfarers_codex.log`, next to `wayfarers_codex.dll`:
+        - Windows: in the folder you unpacked the zip to, or `%LOCALAPPDATA%\WayfarersCodex\wayfarers_codex.log` if you once used the installer of an older version.
         - Linux: in the folder you unpacked the zip to, by default `~/.local/share/wayfarers-codex/wayfarers_codex.log`.
         Drag the file here, or paste the lines around the problem. It names folders on your PC: remove what you do not want to share.
   - type: textarea

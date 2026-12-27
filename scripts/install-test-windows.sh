@@ -19,8 +19,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 T=$S/install-test-windows
-ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)}
-[[ -f $ZIP ]] || { echo "install-test-windows: no Windows release zip (run scripts/package.sh)"; exit 1; }
+ZIP=${1:-$(ls -t "$S"/dist-installers/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)}
+[[ -f $ZIP ]] || { echo "install-test-windows: no Windows release zip (run INSTALLERS=1 scripts/package.sh)"; exit 1; }
 command -v wine > /dev/null || { echo "install-test-windows: wine is not installed"; exit 1; }
 ME3_VERSION=0.13.0
 ME3_SETUP=$S/dl/me3-windows-$ME3_VERSION/me3_installer.exe

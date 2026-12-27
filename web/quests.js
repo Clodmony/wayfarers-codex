@@ -223,6 +223,8 @@
   function redraw() {
     layer.clearLayers();
     renderPanel();
+    // The route's stops that wait on a quest follow the flags (plan.js).
+    if (typeof questStopsChanged === "function") questStopsChanged();
     if (!quests.settings.show) return;
     for (const m of markers()) {
       const mk = L.marker(ll(m.place.x, m.place.y), { icon: npcIcon(m.st), pane: "npcs", keyboard: false,
@@ -287,13 +289,17 @@
     if (r.dead) return st.dead;
     return false;
   }
-  // Out of reach in this playthrough: another end was reached, or the
-  // line failed before its step.
+  // Out of reach in this playthrough: an end that locks it was reached
+  // (`locked_by`: since stage 72 a body reward of an NPC who dies at
+  // several ends is locked only by the others), or the line failed
+  // before its step.
+  const endLocks = (st, r) => st.end >= 0 && st.end !== r.end && (r.locked_by || []).includes(st.end);
   function rewardLocked(line, st, r) {
-    if (got(r)) return false;
-    if (r.end != null) return st.end >= 0 && st.end !== r.end;
+    if (got(r) || (r.from && holds(r.from))) return false;
+    if (r.end != null) return endLocks(st, r);
     if (r.step != null) return (st.progress === "failed" || st.progress === "locked") && !st.done[r.step];
-    return false;
+    // Dropped only where the NPC dies (`from`): they died elsewhere.
+    return !!r.dead && !!r.from && st.dead;
   }
   const rewardName = (r) => {
     const first = itemLabel(r.items[0]);
@@ -302,7 +308,7 @@
   // What the hover says: every item, who gives it, the stock it opens.
   function rewardTitle(line, st, r) {
     const parts = [r.items.map(itemLabel).join(", ")];
-    const who = r.how === "body" && !r.who ? line.name : r.who;
+    const who = r.how === "body" && !r.who && !r.from ? line.name : r.who;
     if (r.how === "shop") parts.push(`${HOW.shop} ${who || "a merchant"}${r.runes ? ` for ${r.runes.toLocaleString("en-US")} runes` : ""}`);
     else if (who && HOW[r.how]) parts.push(`${HOW[r.how]} ${who}`);
     if (r.opens) parts.push(`Opens ${r.opens.n} wares at ${r.opens.by || "the Twin Maiden Husks"}`);
@@ -440,6 +446,128 @@
   function waitForIcons() {
     if (iconWait || (items.icons && items.icons.sheets)) return;
     iconWait = setTimeout(() => { iconWait = null; if (items.icons) renderPanel(); else if (items.file || items.iconsLoading) waitForIcons(); }, 1500);
+  }
+
+  // --- route stops that wait on a quest (stage 72) ------------------------------------
+
+  // A route stop whose items are quest rewards (the item flags of its
+  // `items`) waits on the quest while each of them that is not picked up
+  // is tied to a step, an end or a death not reached yet. One item that
+  // is not a quest reward (shop stock and merchants' bell bearings are
+  // not), or one whose tie is reached, makes the stop worth the walk.
+  // Ready, for a reward tied to:
+  // - step i: a gift, a pickup or a boss's reward once the steps before i
+  //   are done (step i is getting it: a chest opened with the key of the
+  //   step before); what lies on a body once step i is done;
+  // - end e: when that end holds (another end: out of reach);
+  // - the NPC's death: when the NPC is dead;
+  // - the line as a whole: once the line is met.
+  // One with a condition of its own (`from`: its step is done by nothing
+  // but the pickup itself) is ready while that holds, and only then.
+  // A reward out of reach this playthrough (rewardLocked) is "lost".
+  let byFlag = null, byFlagOf = null;
+  function rewardsByFlag() {
+    if (byFlagOf !== quests.file) {
+      byFlagOf = quests.file;
+      byFlag = new Map();
+      for (const line of quests.file.lines) {
+        for (const r of rewardsOf(line)) {
+          if (r.how === "shop" || !r.flag) continue;
+          if (!byFlag.has(r.flag)) byFlag.set(r.flag, []);
+          byFlag.get(r.flag).push({ line, r });
+        }
+      }
+    }
+    return byFlag;
+  }
+  function rewardReady(line, st, r) {
+    if (got(r)) return "ready";
+    if (r.from && holds(r.from)) return "ready";
+    if (rewardLocked(line, st, r)) return "lost";
+    if (r.from) return "wait";
+    if (r.step != null) return st.done[r.step] || (r.how !== "body" && missingBefore(line, st, r.step) < 0) ? "ready" : "wait";
+    if (r.end != null) return st.end >= 0 && !endLocks(st, r) ? "ready" : "wait";
+    if (r.dead) return st.dead ? "ready" : "wait";
+    return st.progress !== "not_met" ? "ready" : "wait";
+  }
+  const questName = (line) => `${line.name}'s quest`;
+  // The first step before step `i` that is not done (optional ones
+  // aside), or -1.
+  const missingBefore = (line, st, i) => line.steps.findIndex((s, k) => k < i && s.kind !== "optional" && !st.done[k]);
+  // What the page says of the tie: "dropped by Sorcerer Thops, step 3 of 4".
+  // What the stop waits for, after "Needs <quest>: ": what the step
+  // still missing gives ("the Discarded Palace Key"), else that step;
+  // what lies on a body: the step, end or death that leaves it.
+  function tieText(line, st, r) {
+    const who = r.who || line.name;
+    const how = !r.who && r.from ? "" : r.how === "body" ? ` (dropped by ${who})` : r.how === "gift" ? ` (given by ${who})`
+      : r.how === "boss" ? ` (for defeating ${who})` : "";
+    const steps = line.steps.length;
+    const k = r.step != null && (r.how !== "body" || r.from) ? missingBefore(line, st, r.step) : -1;
+    if (k >= 0) {
+      const gives = rewardsOf(line).filter((x) => x.step === k && x.how !== "shop" && x.items.length);
+      return (gives.length ? `the ${gives.map((x) => itemLabel(x.items[0])).join(", the ")}` : `step ${k + 1} of ${steps} first`) + how;
+    }
+    const when = r.step != null ? `step ${r.step + 1} of ${steps}`
+      : r.end != null ? `its end “${line.ends[r.end].text}”`
+        : r.dead ? `${line.name}'s death` : "meeting them";
+    return when + how;
+  }
+  // What the route stop `w` waits on: null when nothing (or no quest
+  // reward), undefined while the quests, their flags or an older stop's
+  // items (gates.js `stopFlags`) are not known;
+  // else `{ line, r, lost, quest, needs, text }`. `needs` is what the
+  // page writes on the waypoint for the game's banner (plan.js).
+  function stopNeeds(w) {
+    if (!quests.file || !quests.known) return undefined;
+    const all = window.codexGates ? window.codexGates.stopFlags(w) : w.items || [];
+    if (!all) return undefined;
+    const flags = all.filter((f) => !on(f));
+    if (!flags.length) return null;
+    const index = rewardsByFlag();
+    let wait = null, lost = null;
+    for (const f of flags) {
+      const ties = index.get(f);
+      if (!ties) return null;
+      let mine = null;
+      for (const t of ties) {
+        const k = rewardReady(t.line, stateOf(t.line), t.r);
+        if (k === "ready") return null;
+        if (k === "wait" || !mine) mine = { ...t, lost: k === "lost" };
+      }
+      if (!mine.lost) wait = wait || mine;
+      else lost = lost || mine;
+    }
+    const t = wait || lost;
+    const quest = questName(t.line);
+    // The NPC is named once the line is met; before that the game's
+    // banner says "a quest" (the same on every device, so pages agree),
+    // and so does the page in spoiler-free mode (as the Quests tab).
+    const met = stateOf(t.line).progress !== "not_met";
+    const said = met ? quest : "a quest";
+    const shown = met || !spoilerFree() ? quest : "a quest";
+    return {
+      line: t.line, r: t.r, lost: t.lost, quest,
+      // As the server keeps it (at most 80 characters, trimmed).
+      needs: (t.lost ? `${said}, now out of reach` : said).slice(0, 80).trim(),
+      text: t.lost ? (shown === quest ? `Out of reach: ${quest} went another way in this playthrough` : "Out of reach in this playthrough")
+        : shown === quest ? `Needs ${quest}: ${tieText(t.line, stateOf(t.line), t.r)}` : "Needs a quest",
+    };
+  }
+  // The line's steps still ahead with a spot, as "Go here" would put
+  // them: `[{ name, x, y, h, map }]`, in the line's order.
+  function stepsAhead(line) {
+    const st = stateOf(line);
+    const from = Math.max(st.step, 0);
+    const out = [];
+    line.steps.forEach((step, i) => {
+      if (i < from || st.done[i]) return;
+      const spot = stepSpot(line, step);
+      if (!spot || spot.x == null) return;
+      if (out.some((o) => o.map === spot.map && Math.abs(o.x - spot.x) <= 0.5 && Math.abs(o.y - spot.y) <= 0.5)) return;
+      out.push({ name: `Step ${i + 1} · ${spot.name}`.slice(0, 80), x: spot.x, y: spot.y, h: spot.h, map: spot.map });
+    });
+    return out;
   }
 
   // --- the tab ---------------------------------------------------------------------
@@ -629,5 +757,5 @@
   });
 
   // For the page test.
-  window.codexQuests = { quests, layer, stateOf, standing, markers, openLine, spoilerFree, openReward, rewardShown };
+  window.codexQuests = { quests, layer, stateOf, standing, markers, openLine, spoilerFree, openReward, rewardShown, stopNeeds, stepsAhead };
 })();

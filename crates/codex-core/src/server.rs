@@ -23,6 +23,8 @@
 //!   data folder's `icons` folder (`items.json`, `items-64.png`), once
 //!   built; `GET`/`PUT /api/items/settings`: the categories hidden on the
 //!   map (`[items] hidden` in `config.toml`; `null` until chosen);
+//!   `GET /api/items/gates`: which of the item list's gates (`gates` of
+//!   `items.json`) are closed now, by id, once the game was read;
 //!   `GET /api/items/picked`: the flags of the items picked up, once the
 //!   game was read (`{"known": bool, "flags": [...]}`).
 //! - `GET /api/details/item?t=<type>&id=<id>`: one item's details, name,
@@ -38,7 +40,7 @@
 //!   change (the page then reloads `/api/data`), `path` with the new
 //!   `/api/path` whenever the path or the graphs' status change, `lan` when
 //!   the LAN state changed (this PC only), `items` with the item list's
-//!   status when it changes, `picked` with the picked-up flags
+//!   status when it changes, `gates` with the closed gates, `picked` with the picked-up flags
 //!   (`{"all": [...]}` first, then `{"add": [...], "remove": [...]}`),
 //!   `guide` when the in-game guide's settings or suggestion change,
 //!   `explored` with the explored map (`{"all": <as /api/explored>}`
@@ -63,7 +65,8 @@
 //!   the guide sees it (with the grace to fast travel to, if any) and how
 //!   many graces are known; `PUT /api/guide`: new settings (saved in
 //!   `config.toml`).
-//! - `GET /api/session`: who is asking (this PC, a paired device or not).
+//! - `GET /api/session`: who is asking (this PC, a paired device or not)
+//!   and, with access, the mod's version.
 //! - `POST /api/pair` (other devices): pair with the code shown on the PC.
 //! - This PC only: `GET /api/lan`, `POST /api/lan` (on/off),
 //!   `POST /api/lan/code` (new code), `DELETE /api/lan/devices[/<id>]`,
@@ -106,7 +109,9 @@
 //! Plain HTTP, no TLS: someone who can listen on the home network can copy
 //! a paired device's token and use it until the device is removed.
 
-use std::collections::HashMap;
+mod walls;
+
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -123,7 +128,9 @@ use crate::explored::{Character, Explored, ExploredStore};
 use crate::guide::{self, Grace, GuideSettings, GuideTarget};
 use crate::lan::{self, Lan, PairError, Platform};
 use crate::logbook::{self, Live, Recorder, RouteMarks, SettingsChange};
-use crate::navigate::{Follower, Graphs, Here, PathInfo, PathView, PathsStatus, Step, Target};
+use crate::navigate::{
+    Follower, Graphs, Here, LiftRide, PathInfo, PathView, PathsStatus, Step, Target, WalkWatch,
+};
 use crate::store::{
     Marker, NewRoute, NextWaypoint, ProgressAction, RouteEdit, Store, StoreError, valid_id,
 };
@@ -137,7 +144,10 @@ pub const MAX_BODY: usize = 1 << 20;
 /// Page files a LAN device may load before it is paired.
 pub const PAIRING_ASSETS: &[&str] = &["/pair.html", "/pair.js", "/style.css"];
 /// How long a cut-off stream has to say `bye` before its socket is shut.
-const CUT_OFF_GRACE: Duration = Duration::from_millis(300);
+/// Long enough for a busy computer: a stream that said it is gone at once.
+const CUT_OFF_GRACE: Duration = Duration::from_secs(2);
+/// How often the cut-off looks whether the streams are gone.
+const CUT_OFF_POLL: Duration = Duration::from_millis(20);
 /// How often an idle accept thread looks whether it should stop.
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 
@@ -384,7 +394,15 @@ struct HubState {
     lan_rev: u64,
     /// Bumped whenever the path or the path graphs' status change.
     path_rev: u64,
+    /// The enemy-drop stop (route, waypoint) whose area the player is in.
+    /// ..., and how far over the player the enemy is (metres), when it is
+    /// not about level with them.
+    looking: Option<(String, u32, Option<i32>)>,
     path: PathView,
+    lift: Option<(Arc<LiftRide>, Arc<WalkWatch>)>,
+    walk: Option<Arc<WalkWatch>>,
+    onward: Option<Arc<WalkWatch>>,
+    drawing: Option<Arc<crate::pull::Drawing>>,
     /// Bumped whenever the guide's settings or what the page shows of it
     /// (the next waypoint, the grace to fast travel to) change.
     guide_rev: u64,
@@ -399,6 +417,12 @@ struct HubState {
     items_file: Option<Arc<Vec<u8>>>,
     /// Flags of the items picked up, sorted; `None` until the game was read.
     picked: Option<Arc<Vec<u32>>>,
+    /// Counts the loads of a character ([`Hub::begin_load`]), whose it is,
+    /// and which one the position and the picked flags are from.
+    load: u64,
+    loaded: Option<String>,
+    position_load: u64,
+    picked_load: Option<PickedLoad>,
     /// The data folder's `icons` folder, once an icon set is built.
     icons_dir: Option<PathBuf>,
     /// The details (`details.json`), once built.
@@ -417,6 +441,46 @@ struct HubState {
     explored_rev: u64,
     /// Bumped (at most once a second) when the logbook's overview changed.
     logbook_rev: u64,
+}
+
+/// What the picked flags cover, and the load they were read in.
+#[derive(Clone, Copy, Debug)]
+struct PickedLoad {
+    load: u64,
+    /// The gathered pickups that do not grow back too.
+    gathered: bool,
+    /// The places' flags (graces lit, bosses beaten) too.
+    places: bool,
+}
+
+/// The save as the progress thread sees it with a position: one character
+/// in one load, never the flags of one and the position of another.
+#[derive(Clone, Debug, Default)]
+struct SaveLook {
+    who: crate::store::Who,
+    /// The position is from the character loaded now.
+    current: bool,
+    /// The picked flags, once read in this load.
+    flags: Option<Arc<Vec<u32>>>,
+    gathered: bool,
+    places: bool,
+}
+
+impl HubState {
+    fn save_look(&self) -> SaveLook {
+        use crate::store::Who;
+        let read = self.picked_load.filter(|p| p.load == self.load);
+        SaveLook {
+            who: match &self.loaded {
+                Some(c) => Who::Character(c.clone()),
+                None => Who::Load(self.load),
+            },
+            current: self.position_load == self.load,
+            flags: self.picked.clone().filter(|_| read.is_some()),
+            gathered: read.is_some_and(|p| p.gathered),
+            places: read.is_some_and(|p| p.places),
+        }
+    }
 }
 
 /// `/api/dungeons`: the small dungeons' floor plans (built by the DLL from
@@ -450,11 +514,16 @@ struct MapsView {
 /// `try_lock`s it.
 #[derive(Default)]
 struct GuideState {
+    ribbon_supported: bool,
     settings: Arc<GuideSettings>,
     target: Option<Arc<GuideTarget>>,
+    walk: Option<Arc<WalkWatch>>,
+    onward: Option<Arc<WalkWatch>>,
+    rounding_onward: bool,
     /// The route being followed (also when all of it is reached).
     active_route: Option<Arc<str>>,
     graces: Arc<Vec<Grace>>,
+    travel_search: TravelSearch,
     mapper: Arc<WorldMapper>,
     /// The game's place names in the player's language (`PlaceName` text
     /// id → name), for the graces.
@@ -464,6 +533,193 @@ struct GuideState {
     /// Where `config.toml` is.
     dir: Option<PathBuf>,
     problems: Vec<String>,
+}
+
+/// A place on a map, and a walk left with its risk (metres).
+type On = (MapName, [f32; 2]);
+type Left = (f32, f32);
+
+/// One active waypoint. Walking a few metres or searching the player's
+/// route again doesn't change the walks from the lit graces.
+#[derive(Clone, Default)]
+struct TravelSearch {
+    stop: crate::order::Stop,
+    generation: Option<u64>,
+    graces: Arc<Vec<Grace>>,
+    best: Option<crate::order::GraceWalk>,
+    /// Where the player was, the walk from there and its risk.
+    last: Option<(On, Left)>,
+    planned: Option<Planned>,
+}
+
+/// What the search over all maps answered for the waypoint
+/// ([`crate::order::from_graces`]).
+#[derive(Clone)]
+struct Planned {
+    planner: Arc<crate::plan::Planner>,
+    now: Arc<crate::ways::WorldState>,
+    /// Where the player's own way was measured from.
+    here: Option<Here>,
+    found: Option<crate::order::FromGraces>,
+}
+
+/// How far the player walks before their own way is measured again, where
+/// the walking path does not tell it (metres).
+const MEASURE_AGAIN_M: f32 = 40.0;
+
+impl TravelSearch {
+    /// Called only by the progress thread, with no guide or state lock held.
+    /// `here`: the player on any map; `from`: on the waypoint's map;
+    /// `remaining`: the walk from there and its risk; `no_way`: the path
+    /// search knows no way on foot.
+    #[allow(clippy::too_many_arguments)]
+    fn distances(
+        &mut self,
+        hub: &Hub,
+        w: &crate::store::Waypoint,
+        graces: &Arc<Vec<Grace>>,
+        far_m: f32,
+        here: Option<Here>,
+        from: Option<[f32; 2]>,
+        remaining: Option<Left>,
+        no_way: bool,
+    ) -> guide::TravelDistances {
+        let stop = crate::order::Stop {
+            map: w.map,
+            x: w.x,
+            y: w.y,
+            h: w.h,
+            dungeon: w.dungeon.clone(),
+        };
+        if self.stop != stop {
+            *self = Self {
+                stop,
+                ..Default::default()
+            };
+        }
+        // Hold the last comparison during a re-search at the same place.
+        // A warp or a player well away from the old walk starts afresh.
+        let on = here.map(|h| (h.map, [h.at[0], h.at[1]]));
+        self.last = on.zip(remaining).or_else(|| {
+            self.last.filter(|((map, at), _)| {
+                !no_way
+                    && on.is_some_and(|(m, p)| {
+                        m == *map && (p[0] - at[0]).hypot(p[1] - at[1]) <= guide::WALK_OFF_M
+                    })
+            })
+        });
+        let known = guide::TravelDistances {
+            player: self.last.map(|(_, (m, _))| m),
+            risk_m: self.last.map_or(0., |(_, (_, risk))| risk),
+            no_way,
+            ..Default::default()
+        };
+        let walk = known
+            .player
+            .or_else(|| from.map(|p| (p[0] - w.x).hypot(p[1] - w.y)));
+        // No travel can save anything on so short a walk.
+        let short = |m: f32| m + guide::TRAVEL_HOLD_M <= far_m.max(crate::order::WARP_M);
+        if graces.is_empty() || !no_way && walk.is_some_and(short) {
+            return known;
+        }
+        let (graph, generation) = hub.graph(w.map);
+        let same = self.generation == Some(generation) && Arc::ptr_eq(&self.graces, graces);
+        self.plan(hub, graces, here, same, known.player.is_none());
+        if let Some(f) = self.planned.as_ref().and_then(|p| p.found) {
+            (self.generation, self.graces) = (Some(generation), graces.clone());
+            self.best = None;
+            return guide::TravelDistances {
+                best: Some(f.best),
+                best_shut: f.shut,
+                here_cost: Some(f.here.unwrap_or(f32::INFINITY)),
+                ..known
+            };
+        }
+        if !same {
+            self.best = graph.and_then(|g| crate::order::nearest_walk(&g, &self.stop, graces));
+            self.generation = Some(generation);
+            self.graces = graces.clone();
+        }
+        guide::TravelDistances {
+            best: self.best,
+            ..known
+        }
+    }
+}
+
+impl TravelSearch {
+    /// Searches over all maps again when the world as the player can make
+    /// it, the lit graces or the stop changed (`same`: neither the graphs
+    /// nor the graces did), or, with `measure`, the player went on.
+    fn plan(
+        &mut self,
+        hub: &Hub,
+        graces: &Arc<Vec<Grace>>,
+        here: Option<Here>,
+        same: bool,
+        measure: bool,
+    ) {
+        let near = |a: Option<Here>, b: Option<Here>| match (a, b) {
+            (Some(a), Some(b)) => {
+                a.map == b.map && crate::paths::dist3(&a.at, &b.at) <= MEASURE_AGAIN_M
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let stands = |p: &Planned| !measure || near(p.here, here);
+        if same && self.planned.as_ref().is_some_and(stands) {
+            return;
+        }
+        let live = hub.world_state();
+        let Some(planner) = hub.planner(&[self.stop.map]).filter(|_| live.known) else {
+            self.planned = None;
+            return;
+        };
+        let now = planner.now(&live);
+        if let Some(p) = &self.planned
+            && Arc::ptr_eq(&p.planner, &planner)
+            && Arc::ptr_eq(&self.graces, graces)
+            && *p.now == now
+            && stands(p)
+        {
+            return;
+        }
+        let found = crate::order::from_graces(&planner, &now, &self.stop, graces, here);
+        self.planned = Some(Planned {
+            planner,
+            now: Arc::new(now),
+            here,
+            found,
+        });
+    }
+}
+
+/// The current path's first part can be a short walk to a connection.
+/// Subtract only the part walked so far from the length of the whole trip.
+/// The risk stays that of the whole path: where on it it lies is not kept.
+fn remaining_walk(path: &PathInfo, n: &NextWaypoint, here: Here) -> Option<Left> {
+    if !path.found
+        || path.ends_short
+        || path.ends_off_m.is_some()
+        || path.no_way_in
+        || path.blocked.is_some()
+        || path.entrance.is_some()
+        || path.map != here.map
+        || path.target.route != n.route
+        || path.target.waypoint != n.waypoint.id
+        || path.target.map != n.waypoint.map
+        || path.target.x != n.waypoint.x
+        || path.target.y != n.waypoint.y
+        || path.target.h != n.waypoint.h
+    {
+        return None;
+    }
+    let (i, q, off) = crate::navigate::cursor(&path.points, here.at, here.have_height)?;
+    (off <= guide::WALK_OFF_M).then(|| {
+        let walked =
+            crate::paths::length(&path.points[..=i]) + crate::paths::length(&[path.points[i], q]);
+        ((path.length_m - walked).max(0.), path.risk_m)
+    })
 }
 
 /// Gives each grace its place name, by its text id.
@@ -514,6 +770,7 @@ pub struct GuideFrame {
 /// `/api/guide`.
 #[derive(Serialize)]
 struct GuideView {
+    ribbon_supported: bool,
     settings: GuideSettings,
     grace: GraceLight,
     target: Option<GuideTarget>,
@@ -555,6 +812,57 @@ struct OpenConn {
     stream: TcpStream,
 }
 
+/// One immutable watch list per installed graph generation. A delayed
+/// sample of the old list cannot certify the new one.
+#[derive(Clone, Debug, Default)]
+pub struct GateWatch {
+    pub generation: u64,
+    pub flags: Vec<u32>,
+    pub items: Vec<u32>,
+}
+
+#[derive(Default)]
+struct Observations {
+    watch: Arc<GateWatch>,
+    last: Option<crate::ways::WorldState>,
+    pending: Option<crate::ways::WorldState>,
+    // The guide may still be showing the previous path. Revoke it too.
+    walks: Vec<std::sync::Weak<WalkWatch>>,
+}
+
+impl Observations {
+    fn recheck(&mut self, state: &crate::ways::WorldState) {
+        if let Some(old) = &self.last {
+            self.walks.retain(|weak| {
+                let Some(walk) = weak.upgrade() else {
+                    return false;
+                };
+                walk.observe(old, state);
+                walk.valid()
+            });
+        }
+    }
+}
+
+/// An item list and the same by place (`None`: not readable).
+type ItemStopsOf = (Arc<Vec<u8>>, Option<Arc<crate::itemstops::ItemStops>>);
+/// The list of places and the same by name.
+type PlaceStopsOf = (Arc<Vec<u8>>, Arc<crate::itemstops::PlaceStops>);
+
+/// The route followed and the item flags of its stops from before stops
+/// carried them, by the waypoint's id.
+type OldStops = (String, std::collections::BTreeMap<u32, Vec<u32>>);
+
+/// The items' gates (made when a list is handed over, never on the game's
+/// thread) and what the game had when it was read last; `None`: not read in
+/// this load, nothing is claimed.
+#[derive(Default)]
+struct GateFeed {
+    gates: Arc<crate::itemgates::ItemGates>,
+    ties: Option<Arc<crate::itemgates::QuestTies>>,
+    now: Option<Arc<crate::itemgates::Observed>>,
+}
+
 /// Shared between the game thread (publisher) and the server threads.
 ///
 /// The store and the LAN state have their own locks: they write files while
@@ -571,14 +879,27 @@ pub struct Hub {
     guide: Mutex<GuideState>,
     next_conn: AtomicU64,
     log: OnceLock<fn(&str)>,
+    /// "Report a problem": where its parts are, and the last one shown.
+    report: OnceLock<crate::report::Source>,
+    reported: Mutex<Option<String>>,
     /// The path graphs, read when first needed (their own lock: reading
     /// one takes a moment).
     graphs: Mutex<Graphs>,
+    walls: Mutex<walls::Monitor>,
+    fixed_wall: OnceLock<Arc<walls::Fixed>>,
+    /// The worlds orders are planned in, made of `graphs` (stage 71).
+    planner: Mutex<Option<Arc<crate::plan::Planner>>>,
+    /// The item list by place, and the file it was made of.
+    item_stops: Mutex<Option<ItemStopsOf>>,
+    place_stops: Mutex<Option<PlaceStopsOf>>,
+    /// What blocks the items: the gates, what the game has now.
+    item_gates: Mutex<GateFeed>,
     /// The player's world state the DLL read last (stage 57), for the path
     /// thread to take (never the game's thread: the graphs are cut anew).
-    world_pending: Mutex<Option<crate::ways::WorldState>>,
-    /// The event flags and key items the gates of the graphs read so far.
-    gate_watch: Mutex<(Vec<u32>, Vec<u32>)>,
+    observations: Mutex<Observations>,
+    /// Odd as soon as the game changes. Only publish an even generation
+    /// once the path worker has finished filtering all maps together.
+    world_epoch: AtomicU64,
     /// The game's `WorldMapLegacyConvParam` rows, once the DLL read them.
     conversions: Mutex<Option<Vec<LegacyConv>>>,
     /// The character in the game, as the DLL last read it (its own small
@@ -753,6 +1074,44 @@ impl Hub {
         let _ = self.log.set(f);
     }
 
+    /// Where "Report a problem" finds the log and saves its file.
+    pub fn set_problem_report(&self, source: crate::report::Source) {
+        let _ = self.report.set(source);
+    }
+
+    /// The report's text as of now, and the place in short.
+    fn make_report(&self) -> Option<(String, String)> {
+        let src = self.report.get()?;
+        let json = |v: serde_json::Result<String>| v.unwrap_or_default();
+        let position = self.latest();
+        let path = self.path_view();
+        let place = report_place(
+            &serde_json::to_value(&position).unwrap_or_default(),
+            path.path.as_ref().map(|p| p.target.name.as_str()),
+        );
+        let state = format!(
+            "Position: {}\nPath: {}\nGuide: {}",
+            json(serde_json::to_string(&position)),
+            json(serde_json::to_string(&path)),
+            json(serde_json::to_string(&self.guide_view())),
+        );
+        let text = format!(
+            "Wayfarer’s Codex {} ({}), time {}\nPlace: {place}\n\n{}\n\nThe log of this session:\n{}\n",
+            src.version,
+            match self.platform() {
+                Platform::Windows => "Windows",
+                _ => "Linux (Proton)",
+            },
+            now_ms(),
+            crate::report::clean(&state, &src.mod_dir),
+            crate::report::session_log(src),
+        );
+        if let Ok(mut r) = self.reported.lock() {
+            *r = Some(text.clone());
+        }
+        Some((text, place))
+    }
+
     /// What the game runs on: decides how the listeners switch and which
     /// firewall hint the page shows. Set it before [`start`].
     pub fn set_platform(&self, platform: Platform) {
@@ -774,6 +1133,7 @@ impl Hub {
     /// Publishes a new position. Cheap: called every game frame.
     pub fn publish(&self, position: Position) {
         if let Ok(mut s) = self.state.lock() {
+            s.position_load = s.load;
             if s.position.as_ref() == Some(&position) {
                 return;
             }
@@ -838,6 +1198,15 @@ impl Hub {
 
     /// Sets the item list's status; its list is served once given.
     pub fn set_items(&self, status: ItemsStatus, file: Option<Arc<Vec<u8>>>) {
+        // Read here, by the thread that built the list: the game's thread
+        // only asks for the finished watch list.
+        if let Some(bytes) = &file {
+            let gates = Arc::new(crate::itemgates::ItemGates::read(bytes));
+            if let Ok(mut feed) = self.item_gates.lock() {
+                feed.gates = gates;
+                feed.now = None;
+            }
+        }
         if let Ok(mut s) = self.state.lock() {
             // The icon set and the settings are set on their own.
             let mut status = status;
@@ -860,6 +1229,25 @@ impl Hub {
             }
             s.items_rev += 1;
             self.changed.notify_all();
+        }
+        self.move_item_stops();
+    }
+
+    /// Puts the routes' stops on items an older list had at a wrong spot
+    /// where those items are. Without the list or the routes: later.
+    fn move_item_stops(&self) {
+        let Some(items) = self.item_stops().filter(|s| s.any_moved()) else {
+            return;
+        };
+        match self.with_store(|s| s.move_waypoints(|w| items.moved(w))) {
+            Some(Ok(n)) if n > 0 => {
+                self.log(&format!(
+                    "route: {n} stops moved to their items' right place"
+                ));
+                self.data_changed();
+            }
+            Some(Err(e)) => self.log(&format!("route: stops not moved to their items: {e}")),
+            _ => {}
         }
     }
 
@@ -1022,6 +1410,13 @@ impl Hub {
 
     /// Sets the quests: their status and, once built, the list.
     pub fn set_quests(&self, quests: QuestsData) {
+        let ties = quests
+            .list
+            .as_ref()
+            .map(|b| Arc::new(crate::itemgates::QuestTies::read(b)));
+        if let Ok(mut feed) = self.item_gates.lock() {
+            feed.ties = ties;
+        }
         if let Ok(mut s) = self.state.lock() {
             s.quests = quests;
         }
@@ -1040,17 +1435,251 @@ impl Hub {
 
     /// The flags of the items picked up, as read from the game (any order).
     /// Cheap when nothing changed: called a few times a second.
-    pub fn set_picked(&self, mut flags: Vec<u32>) {
+    pub fn set_picked(&self, flags: Vec<u32>) {
+        let gathered = self.items().gathered;
+        self.set_picked_of(flags, gathered, true);
+    }
+
+    /// [`Hub::set_picked`] with what this read covers: the gathered
+    /// pickups that do not grow back, and the places' flags.
+    pub fn set_picked_of(&self, mut flags: Vec<u32>, gathered: bool, places: bool) {
         flags.sort_unstable();
         flags.dedup();
         if let Ok(mut s) = self.state.lock() {
-            if s.picked.as_deref() == Some(&flags) {
+            let load = s.load;
+            let first = s.picked_load.is_none_or(|p| p.load != load);
+            s.picked_load = Some(PickedLoad {
+                load,
+                gathered,
+                places,
+            });
+            let same = s.picked.as_deref() == Some(&flags);
+            // The same flags in a new load are news too: the items' gates
+            // are known from now on.
+            if same && !first {
                 return;
             }
-            s.picked = Some(Arc::new(flags));
+            if !same {
+                s.picked = Some(Arc::new(flags));
+            }
             s.items_rev += 1;
             self.changed.notify_all();
         }
+    }
+
+    /// A character is loaded (`None`: not known which, or the last one is
+    /// gone). Positions and picked flags given before this belong to
+    /// another load: the route's progress waits for new ones. The pages
+    /// keep showing the last flags meanwhile.
+    pub fn begin_load(&self, who: Option<&Character>) {
+        let known = self
+            .item_gates
+            .lock()
+            .is_ok_and(|mut f| f.now.take().is_some());
+        if known {
+            self.item_gates_changed();
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.load += 1;
+            s.loaded = who.map(|c| c.key.clone());
+        }
+    }
+
+    /// What the items' gates need read from the game (flags, key items),
+    /// for the game's thread: `None` with no gates, or while a list is
+    /// being handed over.
+    pub fn item_gate_watch(&self) -> Option<Arc<crate::itemgates::Watch>> {
+        let watch = self.item_gates.try_lock().ok()?.gates.watch();
+        (!watch.flags.is_empty() || !watch.items.is_empty()).then_some(watch)
+    }
+
+    /// What the game has of `watch` now; `None`: not known any more. What
+    /// was read for another list is left out.
+    pub fn observe_item_gates(
+        &self,
+        watch: &Arc<crate::itemgates::Watch>,
+        now: Option<crate::itemgates::Observed>,
+    ) {
+        {
+            let Ok(mut feed) = self.item_gates.lock() else {
+                return;
+            };
+            if !Arc::ptr_eq(&feed.gates.watch(), watch) || feed.now.as_deref() == now.as_ref() {
+                return;
+            }
+            feed.now = now.map(Arc::new);
+        }
+        self.item_gates_changed();
+    }
+
+    fn item_gates_changed(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.items_rev += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// The gates' state for the page (`/api/items/gates`).
+    pub fn item_gate_state(&self) -> crate::itemgates::State {
+        self.item_gate_view().0
+    }
+
+    /// [`Hub::item_gate_state`] and the picked-up flags it goes with. Not
+    /// known until both were read in the same load: one character's gates
+    /// say nothing about what another one picked up.
+    fn item_gate_view(&self) -> (crate::itemgates::State, Option<Arc<Vec<u32>>>) {
+        let read = self.item_gates.lock().ok().and_then(|f| {
+            // Both under the gates' lock, which a new load takes first.
+            let s = self.state.lock().ok()?;
+            let ours = s.picked_load.is_some_and(|p| p.load == s.load);
+            let now = f.now.clone().filter(|_| ours);
+            Some((f.gates.clone(), now, s.picked.clone()))
+        });
+        let Some((gates, now, picked)) = read else {
+            return Default::default();
+        };
+        let mut state = gates.state(now.as_deref());
+        if state.known
+            && let Some((route, stops)) = self.old_item_stops()
+        {
+            state.route = Some(route);
+            state.stops = stops;
+        }
+        (state, picked)
+    }
+
+    /// The route followed and the items of its stops that do not name them
+    /// (older ones), by the waypoint's id. `None` when it has no such stop.
+    fn old_item_stops(&self) -> Option<OldStops> {
+        let route = self.with_store(|s| s.route(s.active()?))??;
+        let mut old = route
+            .waypoints
+            .iter()
+            .filter(|w| crate::itemstops::may_be_item(w))
+            .peekable();
+        old.peek()?;
+        let items = self.item_stops()?;
+        let stops: std::collections::BTreeMap<u32, Vec<u32>> = old
+            .map(|w| (w.id, items.of(w)))
+            .filter(|(_, flags)| !flags.is_empty())
+            .collect();
+        (!stops.is_empty()).then_some((route.id, stops))
+    }
+
+    /// What the waypoint `w` says of its items' gates, and whether what
+    /// the page wrote of a quest (`needs`) still holds: a step reached in
+    /// the game clears it with no page open. Without the lists or this
+    /// load's flags the page's word stands and no gate is named.
+    fn stop_gate(&self, w: &crate::store::Waypoint) -> (Option<crate::itemgates::Mark>, bool) {
+        let (mark, _, waits) = self.gate_of(w.death, &|stops| match stops {
+            Some(stops) => stops.of(w),
+            None => w.items.clone(),
+        });
+        (mark, waits)
+    }
+
+    /// The enemy that carries the stop `w`'s items, when one does
+    /// ([`crate::dropstops`]).
+    fn stop_drop(&self, w: &crate::store::Waypoint) -> Option<crate::dropstops::Drop> {
+        let h = w.h.filter(|_| w.dungeon.is_none())?;
+        let (mark, npc, _) = self.gate_of(w.death, &|stops| match stops {
+            Some(stops) => stops.of(w),
+            None => w.items.clone(),
+        });
+        crate::dropstops::Drop::of(&mark?, w.map, [w.x, w.y, h], npc)
+    }
+
+    /// The same for a spot the page sent to be ordered.
+    fn spot_drop(&self, s: &crate::order::Stop) -> Option<crate::dropstops::Drop> {
+        let at = [s.x, s.y, s.h.filter(|_| s.dungeon.is_none())?];
+        let (mark, npc, _) = self.gate_of(false, &|stops| {
+            stops.map_or_else(Vec::new, |stops| stops.flags_at(s.map, at))
+        });
+        crate::dropstops::Drop::of(&mark?, s.map, at, npc)
+    }
+
+    /// `points` with each enemy's drop on the ground near it that the
+    /// start, another point or a lit grace reaches: its own spot is often
+    /// a perch.
+    fn settle_drops(
+        &self,
+        graph: &mut dyn FnMut(MapName) -> Option<Arc<crate::paths::Graph>>,
+        from: Option<&crate::navigate::Here>,
+        points: &[crate::order::Stop],
+    ) -> Vec<crate::order::Stop> {
+        let mut out = points.to_vec();
+        let drops: Vec<_> = points.iter().map(|s| self.spot_drop(s)).collect();
+        if drops.iter().all(Option::is_none) {
+            return out;
+        }
+        let lit: Vec<(MapName, crate::paths::Point)> = self
+            .guide
+            .lock()
+            .map(|g| {
+                let lit = g.graces.iter().filter(|g| g.discovered);
+                lit.filter_map(|g| Some((g.map, [g.x, g.y, g.h?])))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
+            if !drops.iter().flatten().any(|d| d.map == map) {
+                continue;
+            }
+            let Some(g) = graph(map) else { continue };
+            let from: Vec<crate::paths::Point> = from
+                .filter(|h| h.map == map && h.have_height)
+                .map(|h| h.at)
+                .into_iter()
+                .chain(
+                    points
+                        .iter()
+                        .filter(|s| s.map == map && s.dungeon.is_none())
+                        .filter_map(|s| Some([s.x, s.y, s.h?])),
+                )
+                .collect();
+            let lit = lit.iter().filter(|(m, _)| *m == map);
+            let lit: Vec<_> = lit.map(|(_, p)| *p).collect();
+            let ground = crate::dropstops::settle(&g, map, &from, &lit, &drops);
+            for (s, p) in out.iter_mut().zip(ground) {
+                if let Some(p) = p {
+                    (s.x, s.y, s.h) = (p[0], p[1], Some(p[2]));
+                }
+            }
+        }
+        out
+    }
+
+    /// The gate of the items `flags` finds in the item list, the enemy
+    /// that carries one of them, and whether they still wait on a quest.
+    fn gate_of(
+        &self,
+        death: bool,
+        flags: &dyn Fn(Option<&crate::itemstops::ItemStops>) -> Vec<u32>,
+    ) -> (Option<crate::itemgates::Mark>, Option<i32>, bool) {
+        let picked = self.state.lock().ok().and_then(|s| {
+            let load = s.load;
+            s.picked_load.as_ref().filter(|p| p.load == load)?;
+            s.picked.clone()
+        });
+        let Some(picked) = picked.filter(|_| !death) else {
+            return (None, None, true);
+        };
+        let stops = self.item_stops();
+        let flags = flags(stops.as_deref());
+        let on = |f: u32| picked.binary_search(&f).is_ok();
+        let npc = stops.and_then(|s| {
+            let left: Vec<u32> = flags.iter().copied().filter(|&f| !on(f)).collect();
+            s.npc(&left)
+        });
+        let Ok(feed) = self.item_gates.lock() else {
+            return (None, npc, true);
+        };
+        let waits = feed.ties.as_ref().is_none_or(|t| t.waits(&flags, &on));
+        (
+            feed.gates.mark(&flags, &on, feed.now.as_deref()),
+            npc,
+            waits,
+        )
     }
 
     /// The picked-up flags, `None` before the game was read.
@@ -1064,6 +1693,7 @@ impl Hub {
         if let Ok(mut s) = self.store.lock() {
             *s = Some(store);
         }
+        self.move_item_stops();
         self.data_changed();
     }
 
@@ -1101,12 +1731,18 @@ impl Hub {
     /// Reads the guide's settings from `dir/config.toml` (the data folder)
     /// and saves changes there.
     pub fn attach_guide(&self, dir: &std::path::Path) {
+        self.attach_guide_with_ribbon(dir, false);
+    }
+
+    /// The DLL supplies its build capability. Standalone servers default to off.
+    pub fn attach_guide_with_ribbon(&self, dir: &std::path::Path, ribbon_supported: bool) {
         self.load_items_settings(dir);
         let (settings, problems) = GuideSettings::load(dir);
         for p in &problems {
             self.log(&format!("guide: {p}"));
         }
         if let Ok(mut g) = self.guide.lock() {
+            g.ribbon_supported = ribbon_supported;
             g.settings = Arc::new(settings);
             g.dir = Some(dir.to_path_buf());
             g.problems = problems;
@@ -1167,9 +1803,31 @@ impl Hub {
         let g = self.guide.try_lock().ok()?;
         Some(GuideFrame {
             settings: g.settings.clone(),
-            target: g.target.clone(),
+            target: self.visible_target(&g),
             active_route: g.active_route.clone(),
         })
+    }
+
+    fn visible_target(&self, g: &GuideState) -> Option<Arc<GuideTarget>> {
+        if g.walk
+            .as_ref()
+            .map_or_else(|| self.waiting_for_world(), |w| !w.valid())
+        {
+            return None;
+        }
+        let mut t = g.target.clone()?;
+        if g.onward.as_ref().is_some_and(|w| !w.valid()) {
+            // During a handoff the first onward leg is already part of
+            // the main line. Merely removing the tail would still show it.
+            if g.rounding_onward {
+                return None;
+            }
+            let t = Arc::make_mut(&mut t);
+            t.onward.clear();
+            t.onward_legs.clear();
+            t.onward_rest.clear();
+        }
+        Some(t)
     }
 
     /// The game's Sites of Grace with their discovered state. False if the
@@ -1243,7 +1901,16 @@ impl Hub {
     /// Checks, saves and applies new guide settings.
     pub fn set_guide_settings(&self, settings: GuideSettings) -> Result<(), String> {
         settings.check()?;
-        let dir = self.guide.lock().ok().and_then(|g| g.dir.clone());
+        let dir = {
+            let g = self.guide.lock().map_err(|_| "settings unavailable")?;
+            if !g.ribbon_supported
+                && (settings.ground_ribbon != g.settings.ground_ribbon
+                    || settings.ribbon_opacity != g.settings.ribbon_opacity)
+            {
+                return Err("this build does not support the ground ribbon".into());
+            }
+            g.dir.clone()
+        };
         if let Some(dir) = dir {
             // Under the LAN lock: the LAN switch writes config.toml too.
             self.with_lan(|_| settings.save(&dir))
@@ -1261,9 +1928,111 @@ impl Hub {
     /// from `position` (progress thread, beside the game). Tells the pages
     /// when the next waypoint or the grace to fast travel to changed.
     pub fn update_guide(&self, position: &Position) {
+        let epoch = self.world_epoch.load(Ordering::Acquire);
+        if !epoch.is_multiple_of(2) {
+            return;
+        }
         let (next, active) = self
             .with_store(|s| (s.next_waypoint(), s.guide_route().map(Arc::<str>::from)))
             .unwrap_or_default();
+        let (gate, waits) = next
+            .as_ref()
+            .map_or((None, true), |n| self.stop_gate(&n.waypoint));
+        let Ok(s) = self.state.lock() else { return };
+        let (rev, mut walk_watch, onward_watch) = (s.path_rev, s.walk.clone(), s.onward.clone());
+        let rounding_onward = next
+            .as_ref()
+            .zip(s.path.path.as_ref())
+            .is_some_and(|(n, p)| p.target.route == n.route && p.target.waypoint != n.waypoint.id);
+        let hand_lift = s
+            .lift
+            .as_ref()
+            .filter(|(_, check)| check.valid())
+            .and_then(|(ride, _)| ride.hand_note())
+            .map(str::to_owned);
+        let ride = s
+            .lift
+            .as_ref()
+            .filter(|(ride, check)| {
+                check.valid()
+                    && Here::of(position).is_some_and(|h| ride.aboard(h))
+                    && next.as_ref().is_some_and(|n| {
+                        ride.exit.target.route == n.route
+                            && ride.exit.target.waypoint == n.waypoint.id
+                    })
+            })
+            .map(|(ride, check)| {
+                walk_watch = Some(check.clone());
+                ride.clone()
+            });
+        let player_walk = next
+            .as_ref()
+            .and_then(|n| remaining_walk(s.path.path.as_ref()?, n, Here::of(position)?));
+        drop(s);
+        // The offer belongs to the waypoint, independently of the
+        // current walk. Planned graces can still be undiscovered.
+        let (graces, settings, mut search) = {
+            let Ok(g) = self.guide.lock() else { return };
+            (
+                g.graces.clone(),
+                g.settings.clone(),
+                g.travel_search.clone(),
+            )
+        };
+        // In the area of an enemy's drop: no way and no travel, only what
+        // to look for.
+        let look = next.as_ref().zip(gate.as_ref()).and_then(|(n, g)| {
+            let s = self.state.lock().ok()?;
+            let (route, waypoint, up) = s.looking.as_ref()?;
+            (*route == n.route
+                && *waypoint == n.waypoint.id
+                && g.kind == crate::itemgates::Kind::Drop)
+                .then(|| crate::dropstops::Drop::says(&g.says, *up))
+        });
+        // What is known of the way on foot, for the route's own travel
+        // (stage 72, finding 27): it waits while the walk from the player
+        // is longer than the one from its grace.
+        let walk = next.as_ref().map_or_else(guide::TravelWalk::default, |n| {
+            self.travel_walk(n, position)
+        });
+        let fast_travel = next.as_ref().filter(|_| look.is_none()).and_then(|n| {
+            // To where the path goes: an enemy's drop is walked to on the
+            // ground near it.
+            let mut to = n.waypoint.clone();
+            if let Ok(s) = self.state.lock()
+                && let Some(p) = s.path.path.as_ref().map(|p| &p.target)
+                && p.route == n.route
+                && p.waypoint == to.id
+                && p.map == to.map
+            {
+                (to.x, to.y, to.h) = (p.x, p.y, p.h);
+            }
+            let here = Here::of(position);
+            guide::travel_for(n, position, &graces, &settings, walk, |from| {
+                guide::TravelDistances {
+                    shut_in: walk.shut_in,
+                    ..search.distances(
+                        self,
+                        &to,
+                        &graces,
+                        settings.fast_travel_m,
+                        here,
+                        from,
+                        player_walk,
+                        walk.walk_m == Some(f32::INFINITY),
+                    )
+                }
+            })
+        });
+        let lit = fast_travel.as_ref().is_some_and(|f| {
+            f.foot_m.is_none()
+                || graces
+                    .iter()
+                    .any(|site| site.id == f.grace && site.discovered)
+        });
+        let can = lit && self.travel_view().can;
+        // A travel that saves little leaves the walk from here as it is.
+        let travels = can && fast_travel.as_ref().is_some_and(|f| f.pauses);
         // A waypoint behind a connection (a well's lift, a sending gate):
         // the guide leads to the connection, along the path's first part.
         // A waypoint inside a small dungeon no way reaches from here
@@ -1271,28 +2040,46 @@ impl Hub {
         // path ends.
         // A way closed in the player's world (stage 57): the guide leads
         // to the closed door or gate, where the path ends.
+        // Travel to a grace skips the walk from here:
+        // while it waits, a connection or a closed way on that walk does
+        // not stand in for the waypoint.
         let mut closed = None;
-        let next = next.map(|n| match self.connection_ahead(&n) {
-            Some(to) => (to, Some(n), None),
-            None => match self.entrance_ahead(&n) {
-                Some((to, dungeon)) => (to, None, Some(dungeon)),
-                None => match self.closed_ahead(&n) {
-                    Some((to, says)) => {
-                        closed = Some(says);
-                        (to, None, None)
-                    }
-                    None => (n, None, None),
+        let next = next.map(|n| {
+            if ride.is_some() || travels {
+                return (n, false, None);
+            }
+            match self.connection_ahead(&n) {
+                Some(to) => (to, true, None),
+                None => match self.entrance_ahead(&n) {
+                    Some((to, dungeon)) => (to, false, Some(dungeon)),
+                    None => match self.closed_ahead(&n, position) {
+                        Some((to, says)) => {
+                            closed = says;
+                            (to, false, None)
+                        }
+                        None => (n, false, None),
+                    },
                 },
-            },
+            }
         });
-        let (path, heights, corner, ends_short) = next
+        let (path, heights, corner, ends_short, no_way_in, run) = next
             .as_ref()
             .and_then(|(n, behind, entrance)| {
-                self.walking_path(n, behind.is_none() && entrance.is_none(), position)
+                self.walking_path(n, !*behind && entrance.is_none(), position, ride.as_deref())
             })
-            .map_or((None, Vec::new(), None, false), |w| {
-                (Some(w.points), w.heights, w.corner, w.ends_short)
-            });
+            .map_or(
+                (None, Vec::new(), None, false, false, guide::Run::default()),
+                |w| {
+                    (
+                        Some(w.points),
+                        w.heights,
+                        w.corner,
+                        w.ends_short,
+                        w.no_way_in,
+                        w.run,
+                    )
+                },
+            );
         // The legs after the waypoint along their walking paths, when the
         // path thread has them (not behind a connection: the guide leads
         // to the connection, and nothing goes on from there). Those found
@@ -1300,7 +2087,7 @@ impl Hub {
         let onward = next.as_ref().and_then(|(n, behind, entrance)| {
             let s = self.state.lock().ok()?;
             let o = s.path.onward.as_ref()?;
-            (behind.is_none() && entrance.is_none())
+            (!*behind && entrance.is_none())
                 .then(|| o.for_next(n))
                 .flatten()
         });
@@ -1313,20 +2100,47 @@ impl Hub {
             })
         });
         let Ok(mut g) = self.guide.lock() else { return };
+        g.travel_search = search;
+        // While a new waypoint is being searched, retain the previous
+        // checked line on this route. Prefer a rounded onward leg whenever
+        // it is already available. A definitive failure ends the handoff.
+        if path.is_none()
+            && look.is_none()
+            && !no_path
+            && !travels
+            && let Some((n, _, _)) = &next
+            && let Some(t) = g.target.as_ref()
+            && !t.travel_waits()
+            && t.route == n.route
+            && t.path.is_some()
+            && t.frame == position.frame
+            && position.status == Status::Tracking
+            && position.walking().is_some_and(|m| {
+                m.live
+                    && m.name == t.map
+                    && (m.x - t.px[0]).hypot(m.y - t.px[1]) <= crate::navigate::PASSED_ON_M
+            })
+            && n.waypoint.travel.is_none()
+        {
+            return;
+        }
         let target = next.map(|(n, behind, entrance)| {
-            let mut t = guide::target(
+            let mut t = guide::target_with_travel(
                 &n,
                 position,
                 Some(&g.mapper),
-                &g.graces,
-                &g.settings,
+                fast_travel,
                 path,
                 &heights,
             );
+            t.travel_blocked = t.fast_travel.is_some() && !can;
             t.path_ends_short = ends_short;
+            t.no_way_in = no_way_in;
+            t.lift_exit = ride.is_some();
             t.no_path = no_path;
             if let Some(o) = &onward {
                 guide::lay_onward(&mut t, position, Some(&g.mapper), &o.legs, o.cut);
+                guide::lay_rest(&mut t, position, &g.mapper, &o.legs, &o.rest);
             }
             // Round the waypoint just reached (stage 31): where the way
             // turns, and where its lights are counted from.
@@ -1338,24 +2152,21 @@ impl Hub {
                 t.corner_passed = c.passed;
                 t.keys_from = Some((c.keys_from, c.keys_at));
             }
-            if let Some(w) = behind {
-                // Fast travel is still about the waypoint itself.
-                let from = position
-                    .walking()
-                    .or(position.map)
-                    .filter(|m| m.name == w.waypoint.map)
-                    .map(|m| [m.x, m.y]);
-                t.fast_travel = guide::fast_travel(
-                    &g.graces,
-                    w.waypoint.map,
-                    [w.waypoint.x, w.waypoint.y],
-                    from,
-                    g.settings.fast_travel_m,
-                );
-                t.via_connection = true;
+            t.via_connection = behind;
+            // A ladder or drop can end the visible run before the lift.
+            if t.lift_exit || (t.via_connection && run.points.end == t.path_local.len()) {
+                t.hand_lift = hand_lift;
+            }
+            let drawing = run.apply_drawing(&mut t, &g.mapper);
+            run.apply(&mut t);
+            if let Some(points) = drawing {
+                t.path_local = points;
             }
             t.entrance = entrance;
             t.closed = closed.clone();
+            t.needs = t.needs.filter(|_| waits);
+            t.gate = gate.clone().filter(|_| t.needs.is_none());
+            t.look = look.clone().filter(|_| t.needs.is_none());
             Arc::new(t)
         });
         let shown = |t: &Option<Arc<GuideTarget>>| {
@@ -1366,15 +2177,29 @@ impl Hub {
                     t.on_player_map,
                     t.path.is_some(),
                     t.path_ends_short,
+                    t.no_way_in,
                     t.no_path,
+                    t.lift_exit,
                     t.entrance.clone(),
                     t.closed.clone(),
-                    t.fast_travel.as_ref().map(|f| (f.grace, f.name.clone())),
+                    (t.needs.clone(), t.gate.clone(), t.look.clone(), t.before),
+                    // All the page writes of it (`foot_m`: finding 33).
+                    t.fast_travel
+                        .as_ref()
+                        .map(|f| (f.grace, f.name.clone(), f.foot_m, f.pauses)),
                 )
             })
         };
+        if self.world_epoch.load(Ordering::Acquire) != epoch
+            || !self.state.lock().is_ok_and(|s| s.path_rev == rev)
+        {
+            return;
+        }
         let changed = shown(&g.target) != shown(&target);
         g.target = target;
+        g.walk = walk_watch;
+        g.onward = onward_watch;
+        g.rounding_onward = rounding_onward && ride.is_none();
         g.active_route = active;
         drop(g);
         if changed {
@@ -1386,6 +2211,55 @@ impl Hub {
     /// connection: the waypoint with the connection's place on the
     /// player's map in its stead (same id and name, nothing after it), for
     /// the in-game guide to lead there.
+    /// What is known of the way on foot from the player to a waypoint, for
+    /// the route's own travel (stage 72, finding 27) and the suggestion:
+    /// what the guide told until now, the walk the
+    /// path thread found to it (infinite when it found none, or only one
+    /// to a closed way or with no way in), the player's height over it,
+    /// and, while the walk is searched again, whether the travel waited
+    /// for it until now.
+    fn travel_walk(&self, next: &NextWaypoint, position: &Position) -> guide::TravelWalk {
+        let w = &next.waypoint;
+        let known = self.state.lock().ok().and_then(|s| {
+            let p = s.path.path.as_ref()?;
+            if p.target.route != next.route || p.target.waypoint != w.id {
+                return None;
+            }
+            let walk_m = if p.found {
+                let open = p.blocked.is_none() && !p.no_way_in;
+                Some(if open { p.length_m } else { f32::INFINITY })
+            } else {
+                (p.reason == Some("unreachable")).then_some(f32::INFINITY)
+            };
+            Some((walk_m, guide::shut_in(p)))
+        });
+        let (walk_m, shut) = known.unzip();
+        let walk_m = walk_m.flatten();
+        let rise_m = position.global.zip(w.h).map(|(g, h)| g.y - h);
+        // Also while the game refuses travel (finding 31).
+        let before = self.guide.lock().ok().and_then(|g| {
+            let t = g.target.as_ref()?;
+            (t.route == next.route && t.waypoint == w.id).then(|| {
+                t.fast_travel.as_ref().map(|f| guide::Told {
+                    grace: f.grace,
+                    planned: f.foot_m.is_some(),
+                    paused: f.pauses,
+                })
+            })
+        });
+        guide::TravelWalk {
+            walk_m,
+            rise_m,
+            // The route's own travel only: a suggestion is no answer of
+            // [`guide::planned_travel`].
+            waited: before.map(|told| told.is_some_and(|t| t.planned)),
+            told: before.flatten(),
+            // While the walk is searched again: as it was told.
+            shut_in: shut
+                .unwrap_or_else(|| before.flatten().is_some_and(|t| t.paused && !t.planned)),
+        }
+    }
+
     fn connection_ahead(&self, next: &NextWaypoint) -> Option<NextWaypoint> {
         let s = self.state.lock().ok()?;
         let p = s.path.path.as_ref()?;
@@ -1408,21 +2282,36 @@ impl Hub {
     /// after it) and the dungeon, for the in-game guide to lead there.
     /// The closed door or gate the path to `next` ends at (stage 57),
     /// as a waypoint for the guide to lead to, and what opens it.
-    fn closed_ahead(&self, next: &NextWaypoint) -> Option<(NextWaypoint, String)> {
+    /// A hidden wall says nothing in the game: the light just ends there,
+    /// and the page has the words (or, spoiler-free, only a hint).
+    fn closed_ahead(
+        &self,
+        next: &NextWaypoint,
+        position: &Position,
+    ) -> Option<(NextWaypoint, Option<String>)> {
         let s = self.state.lock().ok()?;
         let p = s.path.path.as_ref()?;
         let w = &next.waypoint;
         let b = p.blocked.as_ref()?;
-        (p.found && p.target.route == next.route && p.target.waypoint == w.id && p.map == w.map)
-            .then(|| {
-                let mut to = next.clone();
-                to.waypoint.x = b.at[0];
-                to.waypoint.y = b.at[1];
-                to.waypoint.h = Some(b.at[2]);
-                to.waypoint.dungeon = None;
-                to.onward.clear();
-                (to, b.says.clone())
-            })
+        // The door can stand on another map than the waypoint: closed
+        // before the way there reaches its lift or gate down.
+        (p.found && p.target.route == next.route && p.target.waypoint == w.id).then(|| {
+            let mut to = next.clone();
+            to.waypoint.map = p.map;
+            to.waypoint.x = b.at[0];
+            to.waypoint.y = b.at[1];
+            to.waypoint.h = Some(b.at[2]);
+            to.waypoint.dungeon = None;
+            to.onward.clear();
+            let rest = Here::of(position)
+                .filter(|h| h.map == p.map)
+                .and_then(|h| crate::navigate::rest_of(&p.points, h.at, h.have_height));
+            // A door that opens from its other side only says that no
+            // way in is known (finding 23), not that it is to be opened.
+            let says = (b.kind != crate::ways::GateKind::Wall && !p.no_way_in)
+                .then(|| guide::closed_text(b, rest));
+            (to, says)
+        })
     }
 
     fn entrance_ahead(&self, next: &NextWaypoint) -> Option<(NextWaypoint, String)> {
@@ -1457,15 +2346,27 @@ impl Hub {
         next: &NextWaypoint,
         round: bool,
         position: &Position,
+        ride: Option<&LiftRide>,
     ) -> Option<WalkingPath> {
         let reached = round
             .then(|| self.with_store(|s| s.just_reached()).flatten())
             .flatten();
+        // Where the way shown until now began: a drop passed stays passed.
+        let was = self
+            .guide
+            .lock()
+            .ok()
+            .and_then(|g| g.target.as_ref().map(|t| t.run))
+            .unwrap_or_default();
         let s = self.state.lock().ok()?;
-        let p = s.path.path.as_ref()?;
+        let p = ride.map(|r| &r.exit).or(s.path.path.as_ref())?;
         let w = &next.waypoint;
-        let shown = |map: MapName, points: &[crate::paths::Point], corner, ends_short| {
-            let points = &points[..points.len() - usize::from(ends_short).min(points.len())];
+        let shown = |map: MapName,
+                     points: &[crate::paths::Point],
+                     corner,
+                     ends_short,
+                     no_way_in,
+                     drawing| {
             let pts = points
                 .iter()
                 .map(|q| MapPoint {
@@ -1476,14 +2377,35 @@ impl Hub {
                 })
                 .collect();
             WalkingPath {
+                run: guide::Run::of(
+                    p,
+                    points,
+                    Here::of(position).filter(|_| ride.is_none()),
+                    drawing,
+                    was,
+                ),
                 points: pts,
                 heights: points.iter().map(|q| q[2]).collect(),
                 corner,
                 ends_short,
+                no_way_in,
             }
         };
         if p.found && p.target.route == next.route && p.target.waypoint == w.id && p.map == w.map {
-            return Some(shown(p.map, &p.points, p.corner, p.ends_short));
+            let drawing = s.drawing.clone().filter(|_| ride.is_none());
+            return Some(shown(
+                p.map,
+                &p.points,
+                p.corner,
+                p.ends_short,
+                p.no_way_in,
+                drawing,
+            ));
+        }
+        // Never round a waypoint through an action while the new search is pending.
+        if p.notes.iter().any(|n| !n.kind.words_only()) || p.blocked.is_some() || !p.via.is_empty()
+        {
+            return None;
         }
         let here = position.walking().filter(|m| m.name == w.map && m.live)?;
         let onward = s.path.onward.as_ref()?;
@@ -1493,7 +2415,7 @@ impl Hub {
         let (points, corner, _) =
             crate::navigate::round_corner(p, [here.x, here.y], reached?, leg, None)?;
         (p.target.route == next.route && p.map == w.map)
-            .then(|| shown(p.map, &points, Some(corner), false))
+            .then(|| shown(p.map, &points, Some(corner), false, false, None))
             .map(|w| WalkingPath {
                 ends_short: short,
                 ..w
@@ -1503,9 +2425,10 @@ impl Hub {
     fn guide_view(&self) -> Option<GuideView> {
         let g = self.guide.lock().ok()?;
         Some(GuideView {
+            ribbon_supported: g.ribbon_supported,
             settings: (*g.settings).clone(),
             grace: g.grace.clone(),
-            target: g.target.as_deref().cloned(),
+            target: self.visible_target(&g).as_deref().cloned(),
             graces: GraceCount {
                 known: g.graces.len(),
                 discovered: g.graces.iter().filter(|x| x.discovered).count(),
@@ -1541,16 +2464,27 @@ impl Hub {
 
     /// Waits until a position newer than `seq` exists or `timeout` passes.
     pub fn wait_position(&self, seq: u64, timeout: Duration) -> Option<(u64, Position)> {
+        self.wait_look(seq, timeout).map(|(seq, p, _)| (seq, p))
+    }
+
+    /// [`Hub::wait_position`] with the save at the same moment.
+    fn wait_look(&self, seq: u64, timeout: Duration) -> Option<(u64, Position, SaveLook)> {
         let guard = self.state.lock().ok()?;
         let (guard, _) = self
             .changed
             .wait_timeout_while(guard, timeout, |s| s.seq <= seq)
             .ok()?;
         if guard.seq > seq {
-            guard.position.clone().map(|p| (guard.seq, p))
+            let p = guard.position.clone()?;
+            Some((guard.seq, p, guard.save_look()))
         } else {
             None
         }
+    }
+
+    #[cfg(test)]
+    fn save_look(&self) -> SaveLook {
+        self.state.lock().unwrap().save_look()
     }
 
     /// Waits until the position, the data, the LAN state, the items, the
@@ -2202,6 +3136,88 @@ impl Hub {
         }
     }
 
+    /// Run on the map worker before publishing readiness. Collect all
+    /// dependencies up front. Lazy graph loads would let a sample of the
+    /// first map appear to describe newly loaded maps too.
+    pub fn set_live_paths(&self, mut status: PathsStatus, dir: PathBuf) {
+        let Ok(mut graphs) = self.graphs.lock() else {
+            return;
+        };
+        if let Ok(mut feed) = self.observations.lock() {
+            self.world_epoch.fetch_or(1, Ordering::AcqRel);
+            feed.recheck(&Default::default());
+        } else {
+            return;
+        }
+        graphs.set_dir(Some(dir));
+        graphs.set_state(Default::default());
+        let log = |m: &str| self.log(m);
+        for &map in &status.maps {
+            if graphs.get(map, &log).is_none() {
+                status.state = MapState::Failed;
+                status.error = Some(format!("cannot load the {} walking graph", map.as_str()));
+                graphs.set_dir(None);
+                break;
+            }
+        }
+        status.older = graphs.refused();
+        let (flags, items) = graphs.watched();
+        let Ok(mut feed) = self.observations.lock() else {
+            return;
+        };
+        let generation = feed.watch.generation + 1;
+        *feed = Observations {
+            watch: Arc::new(GateWatch {
+                generation,
+                flags,
+                items,
+            }),
+            ..Default::default()
+        };
+        self.world_epoch.fetch_add(2, Ordering::AcqRel);
+        drop(feed);
+        self.clear_world_paths();
+        drop(graphs);
+        self.set_paths(status, None);
+    }
+
+    /// Reads the graphs again when the live fixes' file changed
+    /// (developer builds, [`crate::paths::live`]).
+    #[cfg(feature = "live-fixes")]
+    fn check_live_fixes(&self) {
+        let Some(dir) = self.graphs.lock().ok().and_then(|g| g.live_changed()) else {
+            return;
+        };
+        let Some(status) = self.state.lock().ok().map(|s| s.path.status.clone()) else {
+            return;
+        };
+        self.log("live fixes: the file changed, reading the graphs again");
+        self.set_live_paths(status, dir);
+    }
+
+    fn waiting_for_world(&self) -> bool {
+        !self.world_epoch.load(Ordering::Acquire).is_multiple_of(2)
+    }
+
+    fn clear_world_paths(&self) {
+        if let Ok(mut guide) = self.guide.lock() {
+            guide.target = None;
+            guide.walk = None;
+            guide.onward = None;
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.path.world_epoch = self.world_epoch.load(Ordering::Acquire);
+            s.drawing = None;
+            s.walk = None;
+            s.lift = None;
+            s.onward = None;
+            s.path.path = None;
+            s.path.onward = None;
+            s.path_rev += 1;
+            self.changed.notify_all();
+        }
+    }
+
     pub fn paths_status(&self) -> PathsStatus {
         self.state
             .lock()
@@ -2214,7 +3230,16 @@ impl Hub {
         let log = |m: &str| self.log(m);
         self.graphs
             .lock()
-            .map(|mut g| (g.get(map, &log), g.generation))
+            .map(|mut g| {
+                (
+                    if self.waiting_for_world() {
+                        None
+                    } else {
+                        g.get(map, &log)
+                    },
+                    g.generation,
+                )
+            })
             .unwrap_or((None, 0))
     }
 
@@ -2222,7 +3247,74 @@ impl Hub {
     /// first use), for paths from one map to another.
     pub fn world(&self) -> Option<Arc<crate::paths::World>> {
         let log = |m: &str| self.log(m);
-        self.graphs.lock().ok().and_then(|mut g| g.world(&log))
+        self.graphs.lock().ok().and_then(|mut g| {
+            if self.waiting_for_world() {
+                None
+            } else {
+                g.world(&log)
+            }
+        })
+    }
+
+    /// The planning worlds over the graphs as read (stage 71); `None`
+    /// without graphs.
+    pub fn planner(&self, maps: &[MapName]) -> Option<Arc<crate::plan::Planner>> {
+        let log = |m: &str| self.log(m);
+        let (raw, links) = {
+            let mut g = self.graphs.lock().ok()?;
+            let mut all: Vec<MapName> = g
+                .links()
+                .iter()
+                .flat_map(|l| [l.from.map, l.to.map])
+                .collect();
+            all.extend(maps);
+            all.sort();
+            all.dedup();
+            let raw: Vec<_> = all.into_iter().filter_map(|m| g.raw(m, &log)).collect();
+            // Reading the graphs also places boarding floors for hand lifts.
+            (raw, g.links().to_vec())
+        };
+        if raw.is_empty() {
+            return None;
+        }
+        let mut kept = self.planner.lock().ok()?;
+        if let Some(p) = kept.as_ref().filter(|p| p.fits(&raw)) {
+            return Some(p.clone());
+        }
+        let made = Arc::new(crate::plan::Planner::new(raw, links));
+        *kept = Some(made.clone());
+        Some(made)
+    }
+
+    /// The item list by place, once the list is built.
+    pub fn item_stops(&self) -> Option<Arc<crate::itemstops::ItemStops>> {
+        let file = self.items_file()?;
+        let mut kept = self.item_stops.lock().ok()?;
+        if let Some((of, stops)) = kept.as_ref()
+            && Arc::ptr_eq(of, &file)
+        {
+            return stops.clone();
+        }
+        let made = crate::itemstops::ItemStops::read(&file).map(Arc::new);
+        if made.is_none() {
+            self.log("items: the item list is not readable; older item stops wait");
+        }
+        *kept = Some((file, made.clone()));
+        made
+    }
+
+    /// The named places by spot, once their list is built.
+    fn place_stops(&self) -> Option<Arc<crate::itemstops::PlaceStops>> {
+        let file = self.places().list?;
+        let mut kept = self.place_stops.lock().ok()?;
+        if let Some((of, stops)) = kept.as_ref()
+            && Arc::ptr_eq(of, &file)
+        {
+            return Some(stops.clone());
+        }
+        let made = Arc::new(crate::itemstops::PlaceStops::read(&file));
+        *kept = Some((file, made.clone()));
+        Some(made)
     }
 
     /// The spiritsprings of the maps (`/api/path/springs`), once the
@@ -2231,46 +3323,103 @@ impl Hub {
         self.graphs.lock().ok().and_then(|g| g.springs())
     }
 
-    /// The event flags and key items the gates of the graphs read so far
-    /// read (stage 57), for the DLL's world-state watch. Never waits for
-    /// a graph to be read.
-    pub fn gate_watch(&self) -> (Vec<u32>, Vec<u32>) {
-        self.gate_watch
-            .lock()
-            .map(|w| w.clone())
-            .unwrap_or_default()
+    /// The frame thread reads an immutable dependency list. It never
+    /// waits for graph construction or state filtering.
+    pub fn gate_watch(&self) -> Option<Arc<GateWatch>> {
+        let feed = self.observations.try_lock().ok()?;
+        (feed.watch.generation != 0).then(|| feed.watch.clone())
     }
 
-    /// The player's world state as the DLL read it (stage 57), taken by
-    /// the path thread: when it opens or closes a way, the graphs follow
-    /// and the paths are found again.
-    pub fn set_world_state(&self, state: crate::ways::WorldState) {
-        if let Ok(mut w) = self.world_pending.lock() {
-            *w = Some(state);
-        }
-    }
-
-    /// Takes the world state the DLL read last into the graphs (the path
-    /// thread). Returns whether a way opened or closed.
-    pub fn take_world_state(&self) -> bool {
-        let pending = self.world_pending.lock().ok().and_then(|mut w| w.take());
-        let (changed, watch) = match self.graphs.lock() {
-            Ok(mut g) => {
-                let changed = pending.is_some_and(|s| g.set_state(s));
-                (changed, g.watched())
-            }
-            Err(_) => return false,
+    /// Invalidate unsafe walks synchronously. Filtering and new searches
+    /// still wait for the complete snapshot on the worker.
+    pub fn observe_world(&self, watch: &Arc<GateWatch>, state: crate::ways::WorldState) {
+        let Ok(mut feed) = self.observations.lock() else {
+            return;
         };
-        if let Ok(mut w) = self.gate_watch.lock()
-            && *w != watch
-        {
-            *w = watch;
+        if !Arc::ptr_eq(&feed.watch, watch) || feed.last.as_ref() == Some(&state) {
+            return;
         }
-        changed
+        feed.recheck(&state);
+        self.world_epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some((n | 1).wrapping_add(2))
+            })
+            .ok();
+        feed.last = Some(state.clone());
+        feed.pending = Some(state);
+    }
+
+    pub fn take_world_state(&self) -> bool {
+        let Some((epoch, state)) = self.observations.lock().ok().and_then(|mut feed| {
+            Some((
+                self.world_epoch.load(Ordering::Acquire),
+                feed.pending.take()?,
+            ))
+        }) else {
+            return false;
+        };
+        let known = state.known;
+        // Working the ways out takes a moment on a big network, so the
+        // graphs are free meanwhile: a page's request does not wait for it.
+        // What the change replaces is freed after the lock, too.
+        let mut change;
+        let graphs = loop {
+            {
+                let Ok(graphs) = self.graphs.lock() else {
+                    return false;
+                };
+                if self.world_epoch.load(Ordering::Acquire) != epoch {
+                    return false;
+                }
+                change = graphs.change_to(state.clone());
+            }
+            change.build();
+            let Ok(mut graphs) = self.graphs.lock() else {
+                return false;
+            };
+            if graphs.take_change(&mut change).is_some() {
+                break graphs;
+            }
+        };
+        if !known {
+            self.clear_world_paths();
+            return true;
+        }
+        // Discard revoked paths before lifting the query barrier. A
+        // coalesced loss and return of the player also revokes every walk.
+        if let Ok(mut s) = self.state.lock() {
+            if s.walk.as_ref().is_none_or(|w| !w.valid()) {
+                s.path.path = None;
+                s.drawing = None;
+                s.walk = None;
+            }
+            if s.lift.as_ref().is_some_and(|(ride, w)| {
+                !w.valid() || (s.walk.is_none() && !ride.moving(graphs.state()))
+            }) {
+                s.lift = None;
+            }
+            if s.onward.as_ref().is_none_or(|w| !w.valid()) {
+                s.path.onward = None;
+                s.onward = None;
+            }
+            if self
+                .world_epoch
+                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                s.path.world_epoch = epoch + 1;
+                s.path_rev += 1;
+                self.changed.notify_all();
+            }
+        }
+        true
     }
 
     /// The player's world state the graphs follow.
     pub fn world_state(&self) -> crate::ways::WorldState {
+        if self.waiting_for_world() {
+            return Default::default();
+        }
         self.graphs
             .lock()
             .map(|g| g.state().clone())
@@ -2278,7 +3427,7 @@ impl Hub {
     }
 
     /// A map's graph as read (every way open) and the world state.
-    fn raw_graph(
+    pub fn raw_graph(
         &self,
         map: MapName,
     ) -> (Option<Arc<crate::paths::Graph>>, crate::ways::WorldState) {
@@ -2289,19 +3438,216 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// The graphs joined at every connection, closed ones too, with the
+    /// connections (stage 57b); `None` while none is closed.
+    pub fn world_all(&self) -> Option<(Arc<crate::paths::World>, Vec<crate::paths::Link>)> {
+        let log = |m: &str| self.log(m);
+        self.graphs
+            .lock()
+            .ok()
+            .and_then(|mut g| Some((g.world_all(&log)?, g.links().to_vec())))
+    }
+
     fn graph_generation(&self) -> u64 {
         self.graphs.lock().map(|g| g.generation).unwrap_or(0)
     }
 
-    /// The current path to the next waypoint.
+    fn register_walk(&self, epoch: u64, watch: WalkWatch) -> Option<Arc<WalkWatch>> {
+        let mut feed = self.observations.lock().ok()?;
+        if epoch & 1 != 0 || self.world_epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        let watch = Arc::new(watch);
+        feed.walks.retain(|w| w.strong_count() != 0);
+        feed.walks.push(Arc::downgrade(&watch));
+        Some(watch)
+    }
+
+    /// The path shown, when it leads to `target` and the player is near
+    /// it ([`crate::navigate::rest_of`]).
+    fn path_near(&self, target: &Target, here: &Here) -> Option<PathInfo> {
+        let s = self.state.lock().ok()?;
+        let p = s.path.path.as_ref().filter(|p| {
+            p.found && p.target == *target && p.map == here.map && p.points.len() > 1
+        })?;
+        s.walk.as_ref().filter(|w| w.valid())?;
+        crate::navigate::rest_of(&p.points, here.at, here.have_height)?;
+        Some(p.clone())
+    }
+
+    /// Supply an offline preview path, or clear the current walk.
     pub fn set_path(&self, path: Option<PathInfo>) {
-        if let Ok(mut s) = self.state.lock() {
+        let epoch = self.world_epoch.load(Ordering::Acquire);
+        if epoch == 0 || path.is_none() {
+            self.publish_path(epoch, path, None);
+        }
+    }
+
+    /// The drop stop whose area the player is in (none: not in one).
+    fn set_looking(&self, stop: Option<(String, u32, Option<i32>)>) {
+        if let Ok(mut s) = self.state.lock()
+            && s.looking != stop
+        {
+            s.looking = stop;
+            s.path_rev += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// The number of the load the player is in; none in a loading screen.
+    fn load_now(&self) -> Option<u64> {
+        let s = self.state.lock().ok()?;
+        let gone = |p: &Position| p.status == Status::NoPlayer;
+        (!s.position.as_ref().is_some_and(gone)).then_some(s.load)
+    }
+
+    /// No path is shown (nothing happens when none is).
+    fn publish_no_path(&self, epoch: u64) {
+        if self.state.lock().is_ok_and(|s| s.path.path.is_some()) {
+            self.publish_path(epoch, None, None);
+        }
+    }
+
+    fn publish_path(&self, epoch: u64, path: Option<PathInfo>, here: Option<Here>) {
+        let mut lift = None;
+        let watch = if let Some(p) = &path {
+            let Ok(graphs) = self.graphs.lock() else {
+                return;
+            };
+            let check = WalkWatch::path(&graphs, p, here);
+            if let Some(ride) = LiftRide::new(&graphs, p) {
+                let exit_check = WalkWatch::path(
+                    &graphs,
+                    &ride.exit,
+                    Some(Here {
+                        map: p.map,
+                        at: ride.to,
+                        have_height: true,
+                    }),
+                );
+                lift = self
+                    .register_walk(epoch, exit_check)
+                    .map(|w| (Arc::new(ride), w));
+            }
+            drop(graphs);
+            let Some(w) = self.register_walk(epoch, check) else {
+                return;
+            };
+            Some(w)
+        } else {
+            None
+        };
+        if let Ok(mut s) = self.state.lock()
+            && epoch & 1 == 0
+            && self.world_epoch.load(Ordering::Acquire) == epoch
+        {
+            // Passing a corner updates its flag on the very same path.
+            // Keep the drawing (including any work still in flight).
+            if !s
+                .path
+                .path
+                .as_ref()
+                .zip(path.as_ref())
+                .is_some_and(|(a, b)| same_walk(a, b))
+            {
+                s.drawing = None;
+            }
+            s.walk = watch;
+            s.lift = lift;
             s.path.path = path;
             s.path_rev += 1;
             self.changed.notify_all();
         }
     }
 
+    /// Run on a separate archive thread. Only the latest request matters.
+    /// No game, guide or graph lock is held while loading or solving.
+    pub fn draw_walks(
+        &self,
+        mut solve: impl FnMut(
+            &crate::paths::Graph,
+            &crate::pull::Plan,
+            Option<&crate::pull::Drawing>,
+            &dyn Fn() -> bool,
+        ) -> Vec<crate::pull::Piece>,
+    ) {
+        use crate::pull::Drawing;
+        let mut last = None;
+        let mut seen = None;
+        loop {
+            let Ok(s) = self.state.lock() else { return };
+            let Ok(s) = self.changed.wait_while(s, |s| seen == Some(s.path_rev)) else {
+                return;
+            };
+            seen = Some(s.path_rev);
+            let epoch = self.world_epoch.load(Ordering::Acquire);
+            let Some(path) = s.path.path.as_ref().filter(|p| {
+                p.found
+                    && epoch & 1 == 0
+                    && (p.points.len() >= 3
+                        || matches!(p.points.as_slice(), [a, b] if guide::unsupported(*a, *b)))
+            }) else {
+                last = None;
+                continue;
+            };
+            if s.drawing.is_some() {
+                continue;
+            }
+            let path = path.clone();
+            drop(s);
+            let (Some(graph), generation) = self.graph(path.map) else {
+                continue;
+            };
+            let owner = (path.target.clone(), path.map, epoch, generation);
+            let previous = last
+                .as_ref()
+                .filter(|(key, _)| *key == owner)
+                .map(|(_, line): &(_, Arc<Drawing>)| line.as_ref());
+            let plan = drawing_plan(&graph, &path);
+            let current = |s: &HubState| {
+                self.world_epoch.load(Ordering::Acquire) == epoch
+                    && s.path.path.as_ref().is_some_and(|p| same_walk(p, &path))
+            };
+            let active = || self.state.lock().is_ok_and(|s| current(&s));
+            if let Some(interim) = previous.and_then(|old| plan.interim(old))
+                && let Ok(mut s) = self.state.lock()
+                && current(&s)
+            {
+                s.drawing = Some(Arc::new(interim));
+            }
+            let start = Instant::now();
+            // The calculated network's points lie in no navmesh tile: there
+            // is nothing to smooth or judge with, and no file to read for it.
+            let mut pieces = if graph.exact_points() > 0 {
+                Vec::new()
+            } else {
+                solve(&graph, &plan, previous, &active)
+            };
+            if pieces.is_empty() {
+                if !active() {
+                    continue;
+                }
+                // The way as it was found. Without a drawing the light would end at the first
+                // ledge.
+                pieces = plan.as_found();
+            }
+            let pulls = pieces.iter().filter(|p| !p.tiles.is_empty()).count();
+            let line = Arc::new(Drawing { plan, pieces });
+            if let Ok(mut s) = self.state.lock()
+                && current(&s)
+            {
+                s.drawing = Some(line.clone());
+                drop(s);
+                last = Some((owner, line));
+                self.log(&format!(
+                    "mist: path {} ({} points), {pulls} pulls in {:.1} ms",
+                    path.seq,
+                    path.points.len(),
+                    start.elapsed().as_secs_f64() * 1000.
+                ));
+            }
+        }
+    }
     /// The path thread's counters (no event: they change nothing shown).
     fn set_path_counts(&self, searches: u64, kept_same: u64) {
         if let Ok(mut s) = self.state.lock() {
@@ -2313,7 +3659,26 @@ impl Hub {
     pub fn path_view(&self) -> PathView {
         self.state
             .lock()
-            .map(|s| s.path.clone())
+            .map(|s| {
+                let mut view = s.path.clone();
+                if s.walk.as_ref().is_some_and(|w| !w.valid()) {
+                    view.path = None;
+                }
+                if s.onward.as_ref().is_some_and(|w| !w.valid()) {
+                    view.onward = None;
+                }
+                if let Some(b) = view.path.as_mut().and_then(|p| p.blocked.as_mut())
+                    && b.descent.is_some()
+                {
+                    b.says = guide::closed_text(b, None);
+                }
+                // As long as the displayed walk is still certified it can
+                // remain in the previous view while new queries are barred.
+                if view.path.is_none() {
+                    view.world_epoch = self.world_epoch.load(Ordering::Acquire);
+                }
+                view
+            })
             .unwrap_or_default()
     }
 
@@ -2370,19 +3735,31 @@ impl Drop for ConnGuard<'_> {
 }
 
 /// Ends the open connections of devices that were removed, or of every
-/// LAN device when LAN access went off. Event streams first get a moment
-/// to send `bye`, so the page can tell why.
+/// LAN device when LAN access went off. Event streams end by themselves
+/// after their `bye`, so the page can tell why; only what is still open
+/// after [`CUT_OFF_GRACE`] is shut from here.
 fn cut_off(hub: &Arc<Hub>) {
     hub.lan_changed();
     let hub = hub.clone();
     let _ = std::thread::Builder::new()
         .name("codex-cutoff".into())
         .spawn(move || {
-            std::thread::sleep(CUT_OFF_GRACE);
-            let Ok(conns) = hub.conns.lock() else { return };
-            for c in conns.iter() {
-                if hub.revoked(c.device.as_deref()).is_some() {
-                    let _ = c.stream.shutdown(std::net::Shutdown::Both);
+            let until = Instant::now() + CUT_OFF_GRACE;
+            loop {
+                std::thread::sleep(CUT_OFF_POLL);
+                let Ok(conns) = hub.conns.lock() else { return };
+                let mut left = conns
+                    .iter()
+                    .filter(|c| hub.revoked(c.device.as_deref()).is_some())
+                    .peekable();
+                if left.peek().is_none() {
+                    return;
+                }
+                if Instant::now() >= until {
+                    for c in left {
+                        let _ = c.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    return;
                 }
             }
         });
@@ -2397,8 +3774,9 @@ pub fn start_progress(hub: Arc<Hub>) -> std::io::Result<()> {
         .spawn(move || {
             let mut seq = 0;
             let mut watch = crate::store::GraceWatch::default();
+            let mut stops = StopWatch::default();
             loop {
-                let Some((new_seq, p)) = hub.wait_position(seq, PROGRESS_TICK) else {
+                let Some((new_seq, p, save)) = hub.wait_look(seq, PROGRESS_TICK) else {
                     hub.observe_explored(None);
                     hub.observe_death();
                     hub.observe_logbook(None);
@@ -2412,11 +3790,12 @@ pub fn start_progress(hub: Arc<Hub>) -> std::io::Result<()> {
                 let height = height_of(&p);
                 let mut changed = false;
                 if let Some(m) = p.walking().filter(|_| p.status == Status::Tracking) {
-                    changed = hub.with_store(|s| s.observe_at(m.name, m.x, m.y, height, p.unix_ms))
-                        == Some(true);
+                    changed =
+                        observe_stops(&hub, &mut stops, &save, &p, [m.x, m.y], m.name, height);
                     // A waypoint put on a Site of Grace: reached when the
                     // grace is lit while it is the next one.
-                    changed |= observe_grace(&hub, &mut watch, [m.x, m.y], m.name, p.unix_ms);
+                    changed |=
+                        observe_grace(&hub, &mut watch, &save, [m.x, m.y], m.name, p.unix_ms);
                 }
                 if changed {
                     hub.data_changed();
@@ -2431,6 +3810,202 @@ pub fn start_progress(hub: Arc<Hub>) -> std::io::Result<()> {
             }
         })?;
     Ok(())
+}
+
+/// What the progress thread keeps between its looks at the route.
+#[derive(Default)]
+struct StopWatch {
+    items: crate::store::ItemWatch,
+    /// The walking searches' memory, used again at every look.
+    scratch: crate::paths::Scratch,
+}
+
+/// Ticks off the waypoints reached: those put on items by their
+/// picked-up flags, the others by distance, inside dungeons on foot
+/// (stage 71).
+fn observe_stops(
+    hub: &Hub,
+    watch: &mut StopWatch,
+    save: &SaveLook,
+    p: &Position,
+    at: [f32; 2],
+    map: MapName,
+    height: crate::store::Height,
+) -> bool {
+    let Some((seen, new)) = look_at_stops(hub, watch, save, p, at, map, height) else {
+        return false;
+    };
+    keep_stops(hub, watch, &seen, new)
+}
+
+/// The look itself, on a copy of the followed route: its searches hold up
+/// nobody who wants the routes.
+fn look_at_stops(
+    hub: &Hub,
+    watch: &mut StopWatch,
+    save: &SaveLook,
+    p: &Position,
+    at: [f32; 2],
+    map: MapName,
+    height: crate::store::Height,
+) -> Option<(crate::store::Followed, crate::store::Progressed)> {
+    use crate::store::{GRACE_NEAR_M, ItemState, Looks, Waypoint};
+    if !save.current {
+        // Another character's position: the new one's is on its way.
+        return None;
+    }
+    let seen = hub.with_store(|s| s.followed()).flatten()?;
+    watch.items.of(seen.route(), &save.who);
+    let stops = hub.item_stops();
+    // Without the item list an older stop may be an item: it waits, unless
+    // it is a place. Where no list is made at all there is nothing to wait
+    // for.
+    let missing = stops.is_none() && hub.items().state != ItemsState::Off;
+    let places = missing.then(|| hub.place_stops()).flatten();
+    let place = |w: &Waypoint| places.as_ref().is_some_and(|p| p.has(w));
+    let mut states: HashMap<u32, ItemState> = HashMap::new();
+    for w in seen.pending().filter(|w| !w.death) {
+        let flags = match &stops {
+            Some(s) => s.of(w),
+            None => w.items.clone(),
+        };
+        if flags.is_empty() {
+            let waits = missing && crate::itemstops::may_be_item(w) && !place(w);
+            let state = if waits {
+                ItemState::Waits
+            } else {
+                watch.items.plain(w.id)
+            };
+            states.insert(w.id, state);
+            continue;
+        }
+        // Without the item list a gathered pickup cannot be told apart.
+        let read = stops
+            .as_ref()
+            .is_some_and(|s| save.gathered || !flags.iter().any(|&f| s.gathered(f)));
+        let on = save
+            .flags
+            .as_ref()
+            .filter(|_| read)
+            .map(|on| flags.iter().all(|f| on.binary_search(f).is_ok()));
+        let near =
+            w.map == map && (w.x - at[0]).powi(2) + (w.y - at[1]).powi(2) <= GRACE_NEAR_M.powi(2);
+        states.insert(w.id, watch.items.step(w.id, on, near));
+    }
+    let items = |w: &Waypoint| states.get(&w.id).copied().unwrap_or(ItemState::NotItem);
+    // Walls count where there are walls: a dungeon's blocks, not the land.
+    let block = crate::coords::BlockId::parse(&p.block);
+    let in_dungeon = height.inside || block.is_some_and(|b| !matches!(b.area(), 60 | 61));
+    let ground = hub.graph(map).0;
+    let stands = |w: &Waypoint| {
+        let g = ground.as_ref().filter(|_| w.map == map)?;
+        g.stands_at([w.x, w.y], w.h?)
+    };
+    let near = seen.near(map, at, height, &items, &stands);
+    let walked: Option<HashSet<u32>> = (in_dungeon && !near.is_empty()).then(|| {
+        let from = [at[0], at[1], height.h.unwrap_or(0.0)];
+        let have_h = height.h.is_some();
+        let walks = if hub.waiting_for_world() {
+            // The graph of this moment is on its way: no guess meanwhile.
+            vec![false; near.len()]
+        } else if let Some(g) = hub.graph(map).0 {
+            walks_to(&g, from, have_h, &near, seen.radius_m(), &mut watch.scratch)
+        } else {
+            let loading = hub.paths_status().state == MapState::Building;
+            near.iter()
+                .map(|w| !loading && right_at(w, from, have_h, AT_M))
+                .collect()
+        };
+        near.iter()
+            .zip(walks)
+            .filter(|(_, walks)| *walks)
+            .map(|(w, _)| w.id)
+            .collect()
+    });
+    let walked = |w: &Waypoint| walked.as_ref().is_none_or(|on| on.contains(&w.id));
+    for w in &near {
+        if items(w) == ItemState::Waits && walked(w) {
+            watch.items.visited(w.id);
+        }
+    }
+    let new = seen.look(
+        map,
+        at,
+        height,
+        &Looks {
+            items: &items,
+            walked: &walked,
+            stands: &stands,
+        },
+        p.unix_ms,
+    )?;
+    Some((seen, new))
+}
+
+/// Writes what a look found, unless the route followed is another one or
+/// changed since: then the next look finds it again.
+fn keep_stops(
+    hub: &Hub,
+    watch: &mut StopWatch,
+    seen: &crate::store::Followed,
+    new: crate::store::Progressed,
+) -> bool {
+    let done = new.done.clone();
+    let kept = hub.with_store(|s| s.keep_look(seen, new)) == Some(true);
+    if kept {
+        watch.items.done(&done);
+    }
+    kept
+}
+
+/// Where the graph knows no ground, being this near a waypoint counts as
+/// being there (metres).
+const AT_M: f32 = 8.0;
+/// Standing on it: no wall fits between.
+const ON_M: f32 = 1.5;
+
+fn right_at(w: &crate::store::Waypoint, from: crate::paths::Point, have_h: bool, m: f32) -> bool {
+    (w.x - from[0]).hypot(w.y - from[1]) <= m
+        && w.h.is_none_or(|h| !have_h || (h - from[2]).abs() <= 2.0)
+}
+
+/// Whether each of `stops` is within `radius` metres on foot, in one
+/// search. Ground on both sides with no walk between is a wall, however
+/// thin; only where the graph has no ground for one of the two does being
+/// right at it count.
+fn walks_to(
+    g: &crate::paths::Graph,
+    from: crate::paths::Point,
+    have_h: bool,
+    stops: &[&crate::store::Waypoint],
+    radius: f32,
+    scratch: &mut crate::paths::Scratch,
+) -> Vec<bool> {
+    let goals: Vec<crate::paths::Goal> = stops
+        .iter()
+        .map(|w| crate::paths::Goal {
+            at: [w.x, w.y],
+            h: w.h,
+        })
+        .collect();
+    let walks = g
+        .distances_from(from, have_h, &goals, radius, scratch)
+        .unwrap_or_else(|_| vec![None; goals.len()]);
+    let here = crate::paths::Goal {
+        at: [from[0], from[1]],
+        h: have_h.then_some(from[2]),
+    };
+    let known = !have_h || g.grounded(&here, from[2]);
+    stops
+        .iter()
+        .zip(&goals)
+        .zip(walks)
+        .map(|((w, goal), walk)| {
+            walk.is_some_and(|r| r.m <= radius)
+                || right_at(w, from, have_h, ON_M)
+                || (!(known && g.grounded(goal, from[2])) && right_at(w, from, have_h, AT_M))
+        })
+        .collect()
 }
 
 /// The player's height and small dungeon, for the reach rule.
@@ -2451,13 +4026,15 @@ pub fn height_of(p: &Position) -> crate::store::Height {
 fn observe_grace(
     hub: &Hub,
     watch: &mut crate::store::GraceWatch,
+    save: &SaveLook,
     at: [f32; 2],
     map: MapName,
     unix_ms: u64,
 ) -> bool {
-    let Some(flags) = hub.picked() else {
+    let Some(flags) = save.flags.as_ref().filter(|_| save.current && save.places) else {
         return false;
     };
+    watch.of(&save.who);
     let near = |s: &mut Store| {
         let next = s.next_waypoint()?;
         let w = next.waypoint;
@@ -2479,8 +4056,26 @@ fn observe_grace(
 /// How often the path thread looks at the position.
 const PATH_TICK: Duration = Duration::from_millis(200);
 
+fn same_walk(a: &PathInfo, b: &PathInfo) -> bool {
+    a.seq == b.seq && a.map == b.map && a.target == b.target && a.points == b.points
+}
+
+fn drawing_plan(graph: &crate::paths::Graph, path: &PathInfo) -> crate::pull::Plan {
+    let mut plan = crate::pull::Plan::new(graph, &path.points);
+    for (i, pair) in path.points.windows(2).enumerate() {
+        // Keep the incoming points through the turn verbatim. The
+        // corner index and the anchor for standing lights refer to
+        // that prefix. The whole outgoing leg can still be pulled.
+        plan.locked[i] |= path.corner.is_some_and(|c| i < c.at)
+            || guide::unsupported(pair[0], pair[1])
+            || path.notes.iter().any(|note| note.at == pair[0]);
+    }
+    plan
+}
+
 /// A walking path as the in-game guide follows it.
 struct WalkingPath {
+    run: guide::Run,
     points: Vec<MapPoint>,
     /// Each point's height (0 when unknown).
     heights: Vec<f32>,
@@ -2488,6 +4083,8 @@ struct WalkingPath {
     corner: Option<crate::navigate::Corner>,
     /// It ends short of the waypoint.
     ends_short: bool,
+    /// No way in to the waypoint is known ([`crate::navigate::PathInfo::no_way_in`]).
+    no_way_in: bool,
 }
 
 /// Starts the thread that keeps the walking path to the active route's
@@ -2528,6 +4125,7 @@ pub fn start_paths(hub: Arc<Hub>) -> std::io::Result<()> {
 /// there or the graphs change.
 fn onward_step(hub: &Hub, here: Option<&Here>) {
     use crate::navigate::{ONWARD_NEAR_M, Onward};
+    let epoch = hub.world_epoch.load(Ordering::Acquire);
     let Some(next) = hub.with_store(|s| s.next_waypoint()).flatten() else {
         return;
     };
@@ -2548,7 +4146,8 @@ fn onward_step(hub: &Hub, here: Option<&Here>) {
     if have == Some(true) {
         return;
     }
-    let onward = crate::navigate::onward_legs(&graph, &next, generation);
+    let world = hub.world();
+    let onward = crate::navigate::onward_legs(&graph, world.as_deref(), &next, generation);
     hub.log(&format!(
         "legs after waypoint {} of {}: {} along their walking paths ({} points, {:.1} ms)",
         w.id,
@@ -2557,35 +4156,279 @@ fn onward_step(hub: &Hub, here: Option<&Here>) {
         onward.legs.iter().map(Vec::len).sum::<usize>(),
         onward.millis
     ));
-    if let Ok(mut s) = hub.state.lock() {
+    if let Some(check) = hub.register_walk(
+        epoch,
+        WalkWatch::onward(&graph, onward.legs.iter().chain(&onward.rest)),
+    ) && let Ok(mut s) = hub.state.lock()
+        && hub.world_epoch.load(Ordering::Acquire) == epoch
+    {
+        s.onward = Some(check);
         s.path.onward = Some(onward);
+        s.path_rev += 1;
+        hub.changed.notify_all();
+    }
+}
+
+/// A later stop of the route with items still to pick up right beside the
+/// player on foot is walked to first ([`crate::navigate::NEARBY_M`]): one
+/// behind a wall or on another floor never is, nor one about as far as
+/// the route's next stop ([`crate::navigate::nearby_first`]). Only the
+/// route's own item stops ([`crate::store::Store::detour_candidates`]):
+/// never an item off the route, never a place, and none before the place
+/// of a death or a stop the player put first. The route's order is kept.
+fn nearby_stop(hub: &Hub, follower: &mut Follower, here: Here, now: f64) {
+    use crate::navigate::{NEARBY_FLOOR_M, NEARBY_GAP_S, NEARBY_M, nearby_first, nearby_walk};
+    if follower
+        .nearby_checked
+        .is_some_and(|t| now - t >= 0.0 && now - t < NEARBY_GAP_S)
+    {
+        return;
+    }
+    follower.nearby_checked = Some(now);
+    let [x, y, h] = here.at;
+    let Some((current, mut found, route_next)) = hub.with_store(|s| {
+        (
+            s.detour().cloned(),
+            s.detour_candidates(),
+            s.route_next_waypoint(),
+        )
+    }) else {
+        return;
+    };
+    // The one taken stays until it is picked up or skipped (then it is no
+    // candidate any more), another stop became the route's next one (then
+    // it is none taken any more), or the player has clearly moved away.
+    if let Some(taken) = &current
+        && let Some((_, w)) = found.iter().find(|(r, w)| *r == taken.0 && w.id == taken.1)
+        && w.map == here.map
+        && w.dungeon.is_none()
+    {
+        let at = [w.x, w.y, w.h.filter(|_| here.have_height).unwrap_or(h)];
+        let near = || {
+            hub.graph(here.map).0.is_some_and(|g| {
+                g.find(here.at, here.have_height, [w.x, w.y], w.h)
+                    .is_ok_and(|f| nearby_walk(&f, h, at, NEARBY_M))
+            })
+        };
+        if !follower.nearby.left(taken, at, here.at, near) {
+            return;
+        }
+    }
+    found.retain(|(_, w)| {
+        here.have_height
+            && w.map == here.map
+            && w.dungeon.is_none()
+            && w.h.is_some_and(|wh| (wh - h).abs() <= NEARBY_FLOOR_M)
+            && (w.x - x).hypot(w.y - y) <= NEARBY_M
+    });
+    found.sort_by(|a, b| {
+        let d = |w: &crate::store::Waypoint| (w.x - x).hypot(w.y - y);
+        d(&a.1).total_cmp(&d(&b.1))
+    });
+    let graph = if found.is_empty() {
+        None
+    } else {
+        hub.graph(here.map).0
+    };
+    let pick = graph.and_then(|g| {
+        // The walk to the route's own next stop (finding 28): a detour
+        // is at most half of it. None known (another map, a dungeon, no
+        // way found): any short walk beside the player goes first.
+        let next_m = route_next
+            .filter(|w| w.map == here.map && w.dungeon.is_none())
+            .and_then(|w| {
+                // An enemy's drop is walked to on the ground near it.
+                let stop = hub.stop_drop(&w);
+                let to = stop.and_then(|d| d.goal(Some(&g), None, here));
+                let to = to.map_or((w.x, w.y, w.h), |p| (p[0], p[1], Some(p[2])));
+                g.find(here.at, true, [to.0, to.1], to.2).ok()
+            })
+            .map_or(f32::INFINITY, |f| f.length_m);
+        found.iter().take(3).find_map(|(route, w)| {
+            let to = [w.x, w.y, w.h?];
+            let f = g.find(here.at, true, [w.x, w.y], w.h).ok()?;
+            (nearby_walk(&f, h, to, NEARBY_M) && nearby_first(f.length_m, next_m))
+                .then(|| (route.clone(), w.id, w.name.clone(), f.length_m))
+        })
+    });
+    let next = pick.as_ref().map(|(r, id, _, _)| (r.clone(), *id));
+    if let Some(taken) = &next
+        && let Some((_, w)) = found.iter().find(|(_, w)| w.id == taken.1)
+    {
+        let at = [w.x, w.y, w.h.unwrap_or(h)];
+        if current.as_ref() != Some(taken) {
+            follower.nearby = Default::default();
+        }
+        follower.nearby.left(taken, at, here.at, || true);
+    }
+    if hub.with_store(|s| s.set_detour(next)) == Some(true) {
+        hub.log(&match &pick {
+            Some((_, id, name, m)) => {
+                format!(
+                    "nearby stop: waypoint {id} ({name}) {m:.0} m on foot, before the route's next"
+                )
+            }
+            None => "nearby stop: none, the route's order again".into(),
+        });
+        hub.changed.notify_all();
     }
 }
 
 fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
+    #[cfg(feature = "live-fixes")]
+    hub.check_live_fixes();
     if hub.take_world_state() {
+        let generation = hub.graph_generation();
+        let kept = hub.state.lock().ok().and_then(|s| {
+            s.walk
+                .as_ref()?
+                .keep()
+                .then(|| s.path.path.clone())
+                .flatten()
+                .filter(|p| p.found)
+        });
+        follower.resume(kept, generation);
         let s = hub.world_state();
         hub.log(&format!(
-            "world state: ways opened or closed ({} of the gates' flags on, {} of their keys held); paths found again",
+            "world state: ways opened or closed ({} of the gates' flags on, {} of their keys held); {}",
             s.flags.len(),
-            s.items.len()
+            s.items.len(),
+            if follower.current().is_some() {"walk retained"} else {"checking path"}
         ));
     }
+    // Fast travel, a death or another character: what lay beside the
+    // player, and the area they looked in, are not where they are now.
+    let load = hub.load_now();
+    if load.is_none() || follower.load != load {
+        if follower.load.is_some() {
+            follower.looking.leave();
+            if follower.met.forget() {
+                follower.clear();
+            }
+            follower.nearby = Default::default();
+            hub.with_store(|s| s.end_detour());
+            hub.set_looking(None);
+        }
+        follower.load = load;
+    }
+    hub.check_walls();
+    let epoch = hub.world_epoch.load(Ordering::Acquire);
+    if epoch & 1 != 0 {
+        follower.clear();
+        return;
+    }
     let here = hub.latest().as_ref().and_then(Here::of);
-    onward_step(hub, here.as_ref());
-    let target = hub.with_store(|s| Target::next(s)).flatten();
+    if let Some(h) = here {
+        nearby_stop(hub, follower, h, started.elapsed().as_secs_f64());
+        // At the enemy that opens a door: on to where it has to be lured.
+        let blocked = follower.current().and_then(|p| p.blocked.clone());
+        if h.have_height && follower.met.step(&h, blocked.as_ref()) {
+            follower.clear();
+        }
+    }
+    let next = hub.with_store(|s| s.next_waypoint()).flatten();
+    let drop = next.as_ref().and_then(|n| hub.stop_drop(&n.waypoint));
+    let stop = next.as_ref().filter(|_| drop.is_some());
+    follower
+        .looking
+        .follow(stop.map(|n| (n.route.as_str(), n.waypoint.id)));
+    // In the area of an enemy's drop no way is drawn: the player looks.
+    let inside = match (&drop, here) {
+        (Some(d), Some(h)) => {
+            let path = hub.state.lock().ok().and_then(|s| s.path.path.clone());
+            let n = stop.map(|n| (n.route.as_str(), n.waypoint.id));
+            let path = path.filter(|p| Some((p.target.route.as_str(), p.target.waypoint)) == n);
+            let now = started.elapsed().as_secs_f64();
+            follower
+                .looking
+                .look(d, path.as_ref(), h, now, |to, limit| {
+                    let g = hub.graph(h.map).0?;
+                    g.walks_to(h.at, h.have_height, to, limit)
+                })
+        }
+        // The position is being found anew: as it was.
+        (Some(_), None) => follower.looking.stop().is_some(),
+        _ => false,
+    };
+    let up = drop
+        .as_ref()
+        .zip(here)
+        .filter(|_| inside)
+        .and_then(|(d, h)| follower.looking.up(d, h));
+    let looking = follower.looking.stop().cloned();
+    if !inside || here.is_some() {
+        hub.set_looking(looking.map(|(route, waypoint)| (route, waypoint, up)));
+    }
+    if inside {
+        if follower.current().is_some() {
+            follower.clear();
+        }
+        hub.publish_no_path(epoch);
+        return;
+    }
+    // The enemy became known on the way to its spot (the gates were read
+    // late): its ground is looked for at once.
+    if here.is_some()
+        && !follower.looking.settled()
+        && let Some(n) = stop
+        && follower
+            .current()
+            .is_some_and(|p| p.target.route == n.route && p.target.waypoint == n.waypoint.id)
+    {
+        follower.clear();
+    }
+    let ground = |t: Target, p: Option<crate::paths::Point>| match p {
+        Some([x, y, h]) => Target {
+            x,
+            y,
+            h: Some(h),
+            ..t
+        },
+        None => t,
+    };
+    let stop_target = hub.with_store(|s| Target::next(s)).flatten();
+    let target = stop_target
+        .clone()
+        .map(|t| ground(t, follower.looking.goal()));
+    // Do not snap a player midway up a shaft back to a departure node.
+    if let Some(h) = here
+        && hub.state.lock().is_ok_and(|s| {
+            s.lift.as_ref().is_some_and(|(ride, w)| {
+                // A flagged lift revokes the approach as it moves. A hand
+                // ride keeps the whole route (including its page marks).
+                (s.path.path.is_none() || ride.hand_note().is_some())
+                    && w.valid()
+                    && ride.aboard(h)
+                    && Some(&ride.exit.target) == target.as_ref()
+            })
+        })
+    {
+        return;
+    }
     let generation = hub.graph_generation();
     let now = started.elapsed().as_secs_f64();
-    match follower.step(here, target.as_ref(), generation, now) {
+    let drawing = || {
+        let line = hub.state.lock().ok()?.drawing.clone()?;
+        line.run(0..line.plan.points.len())
+    };
+    match follower.step_with_line(here, target.as_ref(), generation, now, drawing) {
         Step::Keep => {
             // Round a waypoint just reached: once passed, the way goes on.
-            if follower.corner_step(here) {
-                hub.set_path(follower.current().cloned());
+            if follower.corner_step(here)
+                && let Some(info) = follower.current()
+                && let Ok(mut s) = hub.state.lock()
+                && hub.world_epoch.load(Ordering::Acquire) == epoch
+                && let Some(p) = s.path.path.as_mut().filter(|p| same_walk(p, info))
+            {
+                p.corner = info.corner;
+                s.path_rev += 1;
+                hub.changed.notify_all();
             }
+            onward_step(hub, here.as_ref());
         }
         Step::Clear => {
             follower.clear();
-            hub.set_path(None);
+            hub.publish_path(epoch, None, None);
         }
         Step::Find(here, target) => {
             let (graph, generation) = hub.graph(here.map);
@@ -2593,6 +4436,15 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
             // on another map, or (decided in the search) not reached on
             // the player's own.
             let world = hub.world();
+            // An enemy's drop: ground near it, chosen anew from here.
+            let target = match (&drop, stop_target) {
+                (Some(d), Some(t)) => {
+                    let goal = d.goal(graph.as_deref(), world.as_deref(), here);
+                    follower.looking.set_goal(goal);
+                    ground(t, goal)
+                }
+                _ => target,
+            };
             let was = follower
                 .current()
                 .map(|p| (p.target.clone(), p.found, p.reason));
@@ -2601,7 +4453,14 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
             // (stage 31), else the search from the player.
             let reached = hub.with_store(|s| s.just_reached()).flatten();
             let turned = follower
-                .turn(here, &target, reached, graph.as_deref(), generation)
+                .turn(
+                    here,
+                    &target,
+                    reached,
+                    graph.as_deref(),
+                    world.as_deref(),
+                    generation,
+                )
                 .cloned();
             let mut info = match turned {
                 Some(info) => info,
@@ -2610,12 +4469,36 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
                     .clone(),
             };
             // A way closed in the player's world: say what opens it.
-            let (raw, state) = hub.raw_graph(here.map);
-            info.world_state = state.known;
-            if let Some(raw) = raw {
-                crate::navigate::explain_closed(&mut info, &raw, &here, &state);
+            let (raw, mut state) = hub.raw_graph(here.map);
+            state.met = follower.met.gates().to_vec();
+            let all = || hub.world_all();
+            crate::navigate::explain_ways(&mut info, raw.as_deref(), all, &here, &state);
+            if let Some(raw) = &raw {
+                crate::navigate::stop_at_wall(&mut info, raw, &here, &state);
             }
+            crate::navigate::say_where(&mut info, raw.as_deref(), &here, &state);
             hub.set_path_counts(follower.searches, follower.kept_same);
+            // In a jump or on ground the graph does not know the search
+            // finds nothing: the line shown stays while the player is near
+            // it, and the search goes on.
+            if !info.found
+                && let Some(mut kept) = hub.path_near(&info.target, &here)
+            {
+                if follower.keep_line(kept.seq) {
+                    hub.log(&format!(
+                        "path to waypoint {}: {} here, the last path stays",
+                        info.target.waypoint,
+                        info.reason.unwrap_or("none")
+                    ));
+                }
+                let shown = kept.clone();
+                crate::navigate::say_where(&mut kept, raw.as_deref(), &here, &state);
+                follower.resume(Some(kept.clone()), generation);
+                if kept != shown {
+                    hub.publish_path(epoch, Some(kept), Some(here));
+                }
+                return;
+            }
             // The old way again: nothing changes for the page or the guide.
             if seq_was == Some(info.seq) {
                 return;
@@ -2656,7 +4539,9 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
                     b.says
                 ));
             }
-            hub.set_path(Some(info));
+            follower.resume(Some(info.clone()), generation);
+            hub.publish_path(epoch, Some(info), Some(here));
+            onward_step(hub, Some(&here));
         }
     }
 }
@@ -3697,6 +5582,20 @@ fn route(
         }
         return handle_lan(&mut stream, hub, req, &path, query);
     }
+    if path == "/api/report" {
+        // The log is the PC's: not for phones and tablets.
+        if who != Who::Pc {
+            return respond_error(
+                &mut stream,
+                "403 Forbidden",
+                "a report is made on the PC only",
+            );
+        }
+        return handle_report(&mut stream, hub, req);
+    }
+    if path == "/api/walls" {
+        return walls::handle(&mut stream, hub, req);
+    }
     if path == "/api/guide" {
         return handle_guide(&mut stream, hub, req);
     }
@@ -3759,6 +5658,7 @@ fn route(
                 }),
             )
         }
+        "/api/items/gates" => respond_json(&mut stream, "200 OK", &hub.item_gate_state()),
         "/api/position" => {
             let p = hub
                 .latest()
@@ -3806,6 +5706,14 @@ fn route(
     }
 }
 
+fn world_changed(stream: &mut TcpStream) -> std::io::Result<()> {
+    respond_error(
+        stream,
+        "409 Conflict",
+        "Waiting for the current world state. Try again once paths are ready.",
+    )
+}
+
 /// `GET /api/path/plan?map=<map>&points=x,y;x,y;...`: walking paths
 /// between consecutive points. A point may carry its height and a map of
 /// its own (`x,y,h,map`, see [`crate::navigate::parse_points`]); two
@@ -3820,7 +5728,7 @@ fn plan_paths(stream: &mut TcpStream, hub: &Hub, query: &str) -> std::io::Result
     let Some(map) = arg("map").and_then(MapName::parse) else {
         return respond_error(stream, "400 Bad Request", "unknown map");
     };
-    let Some(points) = arg("points")
+    let Some(mut points) = arg("points")
         .map(|p| {
             p.replace("%3B", ";")
                 .replace("%3b", ";")
@@ -3836,8 +5744,29 @@ fn plan_paths(stream: &mut TcpStream, hub: &Hub, query: &str) -> std::io::Result
     };
     // The joined graphs: for a route that changes maps, and on one map
     // for the spiritsprings that save a walk around.
+    let epoch = hub.world_epoch.load(Ordering::Acquire);
+    if !epoch.is_multiple_of(2) {
+        return world_changed(stream);
+    }
     let world = hub.world();
+    let stops: Vec<crate::order::Stop> = points
+        .iter()
+        .map(|p| crate::order::Stop {
+            map: p.map,
+            x: p.at[0],
+            y: p.at[1],
+            h: p.h,
+            dungeon: p.dungeon.map(String::from),
+        })
+        .collect();
+    let ground = hub.settle_drops(&mut |m| hub.graph(m).0, None, &stops);
+    for (p, s) in points.iter_mut().zip(ground) {
+        (p.at, p.h) = ([s.x, s.y], s.h);
+    }
     let legs = crate::navigate::plan(&mut |m| hub.graph(m).0, world.as_deref(), &points);
+    if hub.world_epoch.load(Ordering::Acquire) != epoch {
+        return world_changed(stream);
+    }
     respond_json(
         stream,
         "200 OK",
@@ -3852,22 +5781,239 @@ struct OrderRequest {
     /// (`{map, x, y, h}`: a route's last waypoint) or none (anywhere).
     #[serde(default)]
     from: Option<serde_json::Value>,
-    points: Vec<crate::order::Stop>,
+    points: Vec<OrderPoint>,
+    /// Plan with travel between lit Sites of Grace (stage 60; the page's
+    /// Route setting). Absent: on foot only, as before.
+    #[serde(default)]
+    travel: bool,
     /// The first this many points stay first (the place of the last
     /// death).
     #[serde(default)]
     keep_first: usize,
     /// With this, no order: where this point goes among `points` (the
-    /// waypoints still ahead, in their order) to add the least walking.
+    /// waypoints still ahead, in their order) to add the least walking
+    /// (with `travel`, the least walking and travel, stage 62).
     #[serde(default)]
-    insert: Option<crate::order::Stop>,
+    insert: Option<OrderPoint>,
+}
+
+/// A point to order: a stop, and the lit flag of the Site of Grace it
+/// stands at, if any (stage 60).
+#[derive(Clone, serde::Deserialize)]
+struct OrderPoint {
+    #[serde(flatten)]
+    stop: crate::order::Stop,
+    #[serde(default)]
+    grace: Option<u32>,
+}
+
+/// Travel for an order (stage 60): the graces lit in the save (live flags,
+/// places from `places.json`; a small dungeon's graces are not targets),
+/// the graces among `points` (lit once the tour reaches them), the small
+/// dungeons whose boss is alive, those whose living bosses are all among
+/// `points` (stage 62: a point on a boss is one at the boss's spot in its
+/// dungeon, as the page puts it there) and whether the game refuses
+/// travel now.
+fn order_warps(hub: &Hub, points: &[OrderPoint], from_player: bool) -> crate::order::Warps {
+    use crate::order::{WarpGrace, Warps, is_small_dungeon};
+    let mut w = Warps::default();
+    let picked = hub.picked();
+    let (Some(picked), Some(list)) = (picked, hub.places().list) else {
+        return w;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&list) else {
+        return w;
+    };
+    let lit = |f: u64| u32::try_from(f).is_ok_and(|f| picked.binary_search(&f).is_ok());
+    let places = v["places"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut alive: Vec<String> = Vec::new();
+    // Per small dungeon with a living boss: the points on its living
+    // bosses, None once one of them is not a point.
+    type BossGroups = Vec<Vec<usize>>;
+    let mut beaten: Vec<(String, Option<BossGroups>)> = Vec::new();
+    for p in places {
+        let flag = p["flags"][0].as_u64().unwrap_or(0);
+        let dungeon = p["dungeon"].as_str();
+        match p["kind"].as_str() {
+            Some("boss") => {
+                if let Some(d) = dungeon
+                    && is_small_dungeon(d)
+                    && flag != 0
+                    && !lit(flag)
+                {
+                    if !alive.iter().any(|a| a == d) {
+                        alive.push(d.to_string());
+                    }
+                    let on = boss_points(p, d, points).map(|group| vec![group]);
+                    match beaten.iter_mut().find(|(b, _)| b == d) {
+                        Some((_, at)) => {
+                            *at = at.take().zip(on).map(|(mut a, b)| {
+                                a.extend(b);
+                                a
+                            });
+                        }
+                        None => beaten.push((d.to_string(), on)),
+                    }
+                }
+            }
+            Some("grace") => {
+                let Some(id) = p["id"]
+                    .as_str()
+                    .and_then(|i| i.strip_prefix('g'))
+                    .and_then(|i| i.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let at = points
+                    .iter()
+                    .position(|q| q.grace.is_some_and(|g| u64::from(g) == flag));
+                if flag == 0 {
+                    continue;
+                }
+                let lit_at = if lit(flag) {
+                    None
+                } else if at.is_some() {
+                    at
+                } else {
+                    continue;
+                };
+                // A grace inside a dungeon (a small one too, its boss
+                // alive or not: the game travels there, stage 62) stands
+                // at its spot in there, `inner`; none known: left out.
+                let (x, y, h) = if dungeon.is_some() {
+                    let i = &p["inner"];
+                    (i[0].as_f64(), i[1].as_f64(), i[2].as_f64())
+                } else {
+                    (p["x"].as_f64(), p["y"].as_f64(), p["h"].as_f64())
+                };
+                let (Some(x), Some(y), Ok(map)) = (x, y, serde_json::from_value(p["map"].clone()))
+                else {
+                    continue;
+                };
+                w.graces.push(WarpGrace {
+                    id,
+                    map,
+                    x: x as f32,
+                    y: y as f32,
+                    h: h.map(|h| h as f32),
+                    lit_at,
+                });
+            }
+            _ => {}
+        }
+    }
+    w.boss_alive = alive;
+    w.beaten_at = beaten
+        .into_iter()
+        .flat_map(|(d, groups)| {
+            groups
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |at| (d.clone(), at))
+        })
+        .collect();
+    if from_player {
+        w.start_no_travel = hub
+            .travel
+            .lock()
+            .ok()
+            .and_then(|t| t.now.as_ref().map(|n| n.refusal.is_some()))
+            .unwrap_or(false);
+    }
+    w
+}
+
+/// The points standing on the boss place `p` of the small dungeon `d`:
+/// in `d`, on the boss's map, at its spot in there (`inner`, which the
+/// page copies into a waypoint put on the boss). None when there is none.
+fn boss_points(p: &serde_json::Value, d: &str, points: &[OrderPoint]) -> Option<Vec<usize>> {
+    /// How near a point is to the boss's spot to stand on it (map pixels):
+    /// the page copies the spot, so only rounding is allowed for.
+    const ON_BOSS_PX: f32 = 0.5;
+    let (Some(x), Some(y)) = (p["inner"][0].as_f64(), p["inner"][1].as_f64()) else {
+        return None;
+    };
+    let map: crate::order::Stop = serde_json::from_value(serde_json::json!({
+        "map": p["map"], "x": x, "y": y
+    }))
+    .ok()?;
+    let on: Vec<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| {
+            let s = &q.stop;
+            s.dungeon.as_deref() == Some(d)
+                && s.map == map.map
+                && (s.x - map.x).abs() <= ON_BOSS_PX
+                && (s.y - map.y).abs() <= ON_BOSS_PX
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (!on.is_empty()).then_some(on)
+}
+
+/// The world with everything open, and what the bosses and key items among
+/// `stops` open once the route reached them (stage 71).
+fn order_plan(
+    hub: &Hub,
+    planner: &crate::plan::Planner,
+    now: &crate::ways::WorldState,
+    stops: &[crate::order::Stop],
+) -> (crate::ways::WorldState, Vec<crate::order::Unlock>) {
+    use crate::plan::{BossStops, KeyStops, stops_at};
+    let list = hub
+        .places()
+        .list
+        .and_then(|l| serde_json::from_slice::<serde_json::Value>(&l).ok());
+    let bosses: Vec<BossStops> = list
+        .as_ref()
+        .and_then(|v| v["places"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|p| p["kind"] == "boss")
+        .filter_map(|p| {
+            let i = &p["inner"];
+            let at = if i.is_array() {
+                [&i[0], &i[1], &i[2]]
+            } else {
+                [&p["x"], &p["y"], &p["h"]]
+            };
+            let at = [at[0].as_f64()?, at[1].as_f64()?, at[2].as_f64()?].map(|v| v as f32);
+            let map = serde_json::from_value(p["map"].clone()).ok()?;
+            Some(BossStops {
+                map,
+                at,
+                stops: stops_at(stops, map, at),
+            })
+        })
+        .collect();
+    let mut keys: Vec<KeyStops> = Vec::new();
+    if let Some(items) = hub.item_stops() {
+        for (i, s) in stops.iter().enumerate() {
+            let Some(h) = s.h else { continue };
+            for item in items.goods_at(s.map, [s.x, s.y, h]) {
+                match keys.iter_mut().find(|k| k.item == item) {
+                    Some(k) => k.stops.push(i),
+                    None => keys.push(KeyStops {
+                        item,
+                        stops: vec![i],
+                    }),
+                }
+            }
+        }
+        keys.sort_by_key(|k| k.item);
+    }
+    (planner.all(now), planner.unlocks(now, &bosses, &keys))
 }
 
 /// `POST /api/path/order`: the best order of many points over the
 /// walking graphs, with the walking lengths (stage 53); or, with
 /// `insert`, where one new waypoint goes ([`crate::order`]).
 fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Result<()> {
-    use crate::order::{MAX_INSERT_POINTS, MAX_ORDER_POINTS, SOLVE_BUDGET, Stop};
+    use crate::order::{MAX_INSERT_POINTS, MAX_ORDER_POINTS, Stop};
     if req.method != "POST" {
         return respond(
             stream,
@@ -3892,18 +6038,24 @@ fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Res
             &format!("at most {most} points can be ordered at once"),
         );
     }
-    if !r.points.iter().chain(r.insert.iter()).all(Stop::valid) {
+    let stops: Vec<Stop> = r.points.iter().map(|p| p.stop.clone()).collect();
+    if !stops
+        .iter()
+        .chain(r.insert.iter().map(|p| &p.stop))
+        .all(Stop::valid)
+    {
         return respond_error(
             stream,
             "400 Bad Request",
             "a point is not x, y (h, map, dungeon)",
         );
     }
-    let (from, kind) = match &r.from {
-        None | Some(serde_json::Value::Null) => (None, "none"),
+    let (from, kind, start_point) = match &r.from {
+        None | Some(serde_json::Value::Null) => (None, "none", None),
         Some(serde_json::Value::String(s)) if s == "player" => (
             hub.latest().as_ref().and_then(crate::navigate::Here::of),
             "player",
+            None,
         ),
         Some(v) => match serde_json::from_value::<Stop>(v.clone()) {
             Ok(p) if p.valid() => (
@@ -3913,6 +6065,7 @@ fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Res
                     have_height: p.h.is_some(),
                 }),
                 "point",
+                Some(p),
             ),
             _ => {
                 return respond_error(
@@ -3923,46 +6076,111 @@ fn order_paths(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Res
             }
         },
     };
+    let epoch = hub.world_epoch.load(Ordering::Acquire);
+    if !epoch.is_multiple_of(2) {
+        return world_changed(stream);
+    }
+    // The guide's own graphs, as the live world leaves them: a leg counts
+    // the way the guide walks now. For the legs it has none for, the world
+    // as the player can make it: what they can open, call or ride on the
+    // way counts as a way (stage 71).
+    let maps: Vec<MapName> = stops
+        .iter()
+        .chain(r.insert.iter().map(|p| &p.stop))
+        .map(|s| s.map)
+        .chain(from.map(|h| h.map))
+        .collect();
+    let live = hub.world_state();
+    let planner = hub.planner(&maps);
+    let now = planner.as_ref().map(|p| p.now(&live)).unwrap_or_default();
     let world = hub.world();
     let mut graph = |m| hub.graph(m).0;
-    match &r.insert {
+    // Walked to: an enemy's drop on the ground near it, the rest as given.
+    // What lies on a stop is still looked up at its own spot.
+    let mut ground: Vec<Stop> = stops.clone();
+    ground.extend(r.insert.iter().map(|p| p.stop.clone()));
+    let mut ground = hub.settle_drops(&mut graph, from.as_ref(), &ground);
+    let new_ground = ground.split_off(stops.len()).pop();
+    // Add all and offline Best order may start at a waypoint. Preserve
+    // its dungeon even though the walking graph only needs a position.
+    let mut warps = if !r.travel {
+        Default::default()
+    } else if let Some(new) = &r.insert {
+        let mut all = r.points.clone();
+        all.push(new.clone());
+        order_warps(hub, &all, kind == "player")
+    } else {
+        order_warps(hub, &r.points, kind == "player")
+    };
+    if let Some(p) = start_point {
+        warps.start_no_travel = crate::order::boss_alive_refuses(&p, &warps)
+            || crate::order::no_travel_at(&p, warps.no_travel).is_some();
+    }
+    match &new_ground {
         Some(new) => {
-            let mut out = crate::order::insert(
+            let fill = planner.as_ref().filter(|_| now.known);
+            let fill = fill.map(|p| p.world_in(&now));
+            let mut out = crate::order::insert_with(
                 &mut graph,
                 world.as_deref(),
+                fill.as_deref(),
                 from,
-                &r.points,
+                &ground,
                 r.keep_first,
                 new,
+                &warps,
             );
             if out.from == "player" {
                 out.from = kind;
             }
+            if hub.world_epoch.load(Ordering::Acquire) != epoch {
+                return world_changed(stream);
+            }
             respond_json(stream, "200 OK", &out)
         }
         None => {
-            let mut out = crate::order::order(
+            let plan = planner.as_ref().map(|p| order_plan(hub, p, &now, &stops));
+            let in_state = |s: &crate::ways::WorldState| planner.as_ref().map(|p| p.world_in(s));
+            let plan = plan.map(|(all, unlocks)| crate::order::Plan {
+                world_in: &in_state,
+                live: live.clone(),
+                now: now.clone(),
+                all,
+                unlocks,
+            });
+            let table = crate::order::table_planned(
                 &mut graph,
                 world.as_deref(),
                 from,
-                kind,
-                &r.points,
-                r.keep_first,
-                SOLVE_BUDGET,
+                &ground,
+                &warps,
+                plan.as_ref(),
             );
+            let budget = crate::order::solve_budget(ground.len());
+            let (mut out, walk) =
+                crate::order::compare_orders(table, kind, &ground, r.keep_first, budget);
             // The points behind a way closed in the player's world: what
             // opens it (stage 57).
-            let state = hub.world_state();
             let mut raw = |m| hub.raw_graph(m).0;
-            crate::order::explain_closed(&mut out, &mut raw, from, &r.points, &state);
-            respond_json(stream, "200 OK", &out)
+            crate::order::explain_closed(&mut out, &mut raw, from, &ground, &now);
+            if hub.world_epoch.load(Ordering::Acquire) != epoch {
+                return world_changed(stream);
+            }
+            let mut v = serde_json::to_value(&out).unwrap_or_default();
+            if let Some(w) = &walk {
+                v["walk_only_m"] = serde_json::json!(w.length_m);
+                v["walk_only_unknown"] = serde_json::json!(w.unknown_legs);
+                // What a travel counts as in the lengths (the page says so).
+                v["travel_m"] = serde_json::json!(crate::order::WARP_M);
+            }
+            respond_json(stream, "200 OK", &v)
         }
     }
 }
 
-/// `GET /api/session`: who the server takes the asker for. Carries no
-/// data; a paired device's cookie is renewed (browsers keep cookies 400
-/// days at most).
+/// `GET /api/session`: who the server takes the asker for, and the
+/// running mod's version (null for a stranger). Carries no data; a paired
+/// device's cookie is renewed (browsers keep cookies 400 days at most).
 fn session(
     stream: &mut TcpStream,
     hub: &Hub,
@@ -3987,6 +6205,7 @@ fn session(
         "lan": lan_on,
         "pairing": pairing,
         "peer": peer.ip().to_string(),
+        "version": (*who != Who::Stranger).then_some(crate::profile::VERSION),
     });
     let cookie = match who {
         Who::Device(_) => req
@@ -4150,16 +6369,106 @@ fn handle_lan(
 }
 
 /// `GET`/`PUT /api/guide`.
+/// "overworld 1923, 4933, height 435, block …; next waypoint: …".
+fn report_place(position: &serde_json::Value, next: Option<&str>) -> String {
+    let n = |v: &serde_json::Value| v.as_f64().map(|v| v.round());
+    let map = &position["map"];
+    let mut out = match (map["name"].as_str(), n(&map["x"]), n(&map["y"])) {
+        (Some(name), Some(x), Some(y)) => format!("{name} {x}, {y}"),
+        _ => "no live position".into(),
+    };
+    if let Some(block) = position["block"].as_str() {
+        out += &format!(", {block}");
+    }
+    if let Some(next) = next {
+        out += &format!("; next waypoint: {next}");
+    }
+    out
+}
+
+/// `GET /api/report` makes the report and shows it; `POST` with a `note`
+/// saves the one last shown, as it was shown. Nothing is sent anywhere.
+fn handle_report(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Result<()> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Save {
+        note: String,
+    }
+    match req.method.as_str() {
+        "GET" => match hub.make_report() {
+            Some((text, place)) => respond_json(
+                stream,
+                "200 OK",
+                &serde_json::json!({ "text": text, "place": place, "version": crate::profile::VERSION }),
+            ),
+            None => respond_error(stream, "404 Not Found", "no report here"),
+        },
+        "POST" => {
+            let save: Save = match serde_json::from_slice(&req.body) {
+                Ok(s) => s,
+                Err(e) => {
+                    return respond_error(stream, "400 Bad Request", &format!("bad request: {e}"));
+                }
+            };
+            let text = hub.reported.lock().ok().and_then(|r| r.clone());
+            let (Some(src), Some(text)) = (hub.report.get(), text) else {
+                return respond_error(stream, "404 Not Found", "no report was made yet");
+            };
+            let note = crate::report::note(&save.note);
+            let text = if note.is_empty() {
+                text
+            } else {
+                format!("What happened: {note}\n\n{text}")
+            };
+            match crate::report::save(src, now_ms(), &text) {
+                Ok(file) => respond_json(stream, "200 OK", &serde_json::json!({ "file": file })),
+                Err(e) => respond_error(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("the report could not be saved: {e}"),
+                ),
+            }
+        }
+        _ => respond(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            "method not allowed\n",
+        ),
+    }
+}
+
 fn handle_guide(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Result<()> {
     match req.method.as_str() {
         "GET" => respond_json(stream, "200 OK", &hub.guide_view()),
         "PUT" => {
-            let settings: GuideSettings = match serde_json::from_slice(&req.body) {
-                Ok(s) => s,
-                Err(e) => {
-                    return respond_error(stream, "400 Bad Request", &format!("bad settings: {e}"));
-                }
-            };
+            // A page left open across an update cannot send this setting.
+            let settings: GuideSettings =
+                match serde_json::from_slice::<serde_json::Value>(&req.body).and_then(|mut body| {
+                    if let Some(fields) = body.as_object_mut() {
+                        let saved = hub.guide_settings();
+                        fields.entry("height_m").or_insert(saved.height_m.into());
+                        fields
+                            .entry("path_ahead_m")
+                            .or_insert(saved.path_ahead_m.into());
+                        fields
+                            .entry("ground_ribbon")
+                            .or_insert(saved.ground_ribbon.into());
+                        fields
+                            .entry("ribbon_opacity")
+                            .or_insert(saved.ribbon_opacity.into());
+                    }
+                    serde_json::from_value(body)
+                }) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return respond_error(
+                            stream,
+                            "400 Bad Request",
+                            &format!("bad settings: {e}"),
+                        );
+                    }
+                };
             match hub.set_guide_settings(settings) {
                 Ok(()) => respond_json(stream, "200 OK", &hub.guide_view()),
                 Err(e) => respond_error(stream, "400 Bad Request", &e),
@@ -4210,11 +6519,18 @@ fn handle_data(
 ) -> std::io::Result<()> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let method = req.method.as_str();
+    let items = hub.item_stops();
     let result = hub.with_store(|s| -> Result<Reply, StoreError> {
         match (method, segs.as_slice()) {
             ("GET", ["api", "data"]) => Ok(Reply::Json(to_json(&s.view()))),
             ("POST", ["api", "routes"]) => {
-                let new: NewRoute = parse(&req.body)?;
+                let mut new: NewRoute = parse(&req.body)?;
+                // A route file of an older version.
+                for w in &mut new.waypoints {
+                    if let Some([x, y]) = items.as_ref().and_then(|i| i.moved(w)) {
+                        (w.x, w.y) = (x, y);
+                    }
+                }
                 Ok(Reply::Created(to_json(&s.create_route(&new)?)))
             }
             ("PUT", ["api", "routes", id]) if valid_id(id) => {
@@ -4298,7 +6614,7 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
     }
     let mut items = hub.items();
     write_event(&mut stream, "items", &items)?;
-    let mut picked = hub.picked();
+    let (mut gates, mut picked) = hub.item_gate_view();
     if let Some(all) = &picked {
         write_event(
             &mut stream,
@@ -4306,6 +6622,7 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
             &serde_json::json!({ "all": &all[..] }),
         )?;
     }
+    write_event(&mut stream, "gates", &gates)?;
     write_path(&mut stream, hub)?;
     let (view, mut explored_gen, mut explored_seen) = hub.explored_view();
     let mut explored_recording = view.recording;
@@ -4354,7 +6671,11 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
                         write_event(&mut stream, "items", &now)?;
                         items = now;
                     }
-                    let now = hub.picked();
+                }
+                // The gates speak of the picked-up flags sent before them,
+                // and of the route followed: before its change is told.
+                if change.items_rev.is_some() || change.data_rev.is_some() {
+                    let (closed, now) = hub.item_gate_view();
                     if let Some(new) = now.as_ref().filter(|n| Some(*n) != picked.as_ref()) {
                         let body = match &picked {
                             None => serde_json::json!({ "all": &new[..] }),
@@ -4365,6 +6686,10 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
                         };
                         write_event(&mut stream, "picked", &body)?;
                         picked = now;
+                    }
+                    if closed != gates {
+                        write_event(&mut stream, "gates", &closed)?;
+                        gates = closed;
                     }
                 }
                 if let Some(rev) = change.lan_rev {
@@ -4614,6 +6939,1861 @@ mod tests {
         dir
     }
 
+    /// An item list that says where the older ones had an item wrongly:
+    /// the stops put on that item move with it, wherever the list or the
+    /// route comes first; nothing else of a route changes.
+    #[test]
+    fn a_stop_moves_with_an_item_that_stood_wrong() {
+        let list = || {
+            let list = serde_json::json!({"entries": [{
+                "flag": 1042377070, "source": "treasure",
+                "items": [{"name": "Lordsworn's Greatsword", "id": 1, "t": 2}],
+                "places": [{"map": "overworld", "x": 3755.2, "y": 6936.4, "h": 105.8,
+                    "was": [3883.2, 6808.4]}]
+            }]});
+            Some(Arc::new(serde_json::to_vec(&list).unwrap()))
+        };
+        let ready = || ItemsStatus {
+            state: ItemsState::Ready,
+            ..Default::default()
+        };
+        let route = || -> crate::store::NewRoute {
+            serde_json::from_value(serde_json::json!({"name": "walk", "waypoints": [
+                {"id": 1, "name": "Church of Elleh", "x": 3700.0, "y": 7000.0},
+                {"id": 2, "name": "Lordsworn's Greatsword", "x": 3883.2, "y": 6808.4,
+                    "h": 105.8, "items": [1042377070], "note": "by the carriage"},
+                // As 0.5.6 wrote them, without a flag: known by the item's
+                // name, and one the player renamed, which stays.
+                {"id": 3, "name": "Lordsworn's Greatsword", "x": 3883.2, "y": 6808.4,
+                    "h": 105.8, "note": "or this one"},
+                {"id": 4, "name": "the carriage", "x": 3883.2, "y": 6808.4, "h": 105.8}
+            ]}))
+            .unwrap()
+        };
+        let name = "moved-item-stops";
+        let mut stored = store(name);
+        let before = stored.create_route(&route()).unwrap();
+        stored.set_active(Some(&before.id)).unwrap();
+        assert!(stored.reach_next(&before.id, 1, 5));
+        let before = stored.route(&before.id).unwrap();
+        let hub = Hub::new();
+        hub.attach_store(stored);
+        hub.set_items(ready(), list());
+        let after = hub.with_store(|s| s.route(&before.id)).flatten().unwrap();
+        assert_ne!(after.rev, before.rev, "an open page reads it anew");
+        let mut want = before.waypoints.clone();
+        for w in &mut want[1..3] {
+            (w.x, w.y) = (3755.2, 6936.4);
+        }
+        assert_eq!(after.waypoints, want);
+        assert_eq!(
+            serde_json::to_value(&after.progress).unwrap(),
+            serde_json::to_value(&before.progress).unwrap()
+        );
+        // Once is enough.
+        hub.set_items(ready(), list());
+        let again = hub.with_store(|s| s.route(&before.id)).flatten().unwrap();
+        assert_eq!(again.rev, after.rev);
+        // The list first, then the routes.
+        let mut stored = store("moved-item-stops-later");
+        let id = stored.create_route(&route()).unwrap().id;
+        let hub = Hub::new();
+        hub.set_items(ready(), list());
+        hub.attach_store(stored);
+        let after = hub.with_store(|s| s.route(&id)).flatten().unwrap();
+        assert_eq!(
+            after.waypoints.iter().map(|w| w.x).collect::<Vec<_>>(),
+            [3700.0, 3755.2, 3755.2, 3883.2]
+        );
+        // A route file from an older version.
+        let addr = start("127.0.0.1:0", hub, ASSETS).unwrap();
+        let file = r#"{"name":"theirs","waypoints":[{"name":"Lordsworn's Greatsword",
+            "x":3883.2,"y":6808.4,"h":105.8}]}"#;
+        let (st, r) = call(addr, "POST", "/api/routes", file);
+        assert_eq!(st, 201, "{r}");
+        let x = r["waypoints"][0]["x"].as_f64().unwrap();
+        assert!((x - 3755.2).abs() < 0.01, "{r}");
+    }
+
+    fn live_walk(name: &str, dir: PathBuf, points: serde_json::Value) -> Arc<Hub> {
+        let hub = Hub::new();
+        let mut store = store(name);
+        let route = store
+            .create_route(
+                &serde_json::from_value(serde_json::json!({
+                    "name":"walk","waypoints":points
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store.set_active(Some(&route.id)).unwrap();
+        hub.attach_store(store);
+        hub.set_live_paths(
+            PathsStatus {
+                state: MapState::Ready,
+                maps: vec![MapName::Overworld],
+                ..Default::default()
+            },
+            dir,
+        );
+        hub
+    }
+
+    fn walking_at([x, y, h]: crate::paths::Point) -> Position {
+        let mut p = on_overworld(x, y);
+        p.frame = "m60_42_36_00".into();
+        p.global = Some(crate::coords::px_to_global(MapName::Overworld, [x, y], h));
+        p
+    }
+
+    fn check_line(hub: &Hub, p: &Position) -> Arc<GuideTarget> {
+        let t = hub.guide_frame().unwrap().target.expect("visible target");
+        let player = hub
+            .guide
+            .lock()
+            .unwrap()
+            .mapper
+            .to_local(
+                crate::coords::BlockId::parse(&p.frame).unwrap(),
+                &p.global.unwrap(),
+            )
+            .unwrap();
+        let (line, ground) = crate::grace::way_points(&t, player).expect("visible walk");
+        assert!(ground && line.len() > 1);
+        t
+    }
+
+    #[test]
+    fn automatic_wall_needs_static_confirmation_then_reopens_off_route() {
+        use crate::walls::{Check, Evidence, Sweep};
+        let dir = path_graph_dir("wall-auto/paths");
+        let _ = std::fs::remove_file(dir.parent().unwrap().join("walls.json"));
+        let hub = live_walk(
+            "wall-auto-store",
+            dir,
+            serde_json::json!([{"x":1040,"y":1000,"h":5}]),
+        );
+        let watch = hub.gate_watch().unwrap();
+        hub.observe_world(&watch, crate::ways::WorldState::observed());
+        hub.publish(walking_at([1000., 1000., 5.]));
+        let mut f = Follower::default();
+        let t = Instant::now();
+        path_step(&hub, &mut f, t);
+        let (tx, rx) = mpsc::channel();
+        hub.set_wall_verifier(move |_, _| {
+            tx.send(true).unwrap();
+            crate::walls::Backing::Fixed
+        });
+        let report = |c: Check| {
+            let reading = Sweep::measure(c.link, |a, b| {
+                if a[2] != b[2] {
+                    Some([a[0], a[1], if (a[1] - 1000.).abs() < 3.5 { 5. } else { 3. }])
+                } else if c.reopen.is_none() && a[0] <= 1004. && b[0] >= 1004. {
+                    Some([1004., a[1], a[2]])
+                } else {
+                    None
+                }
+            });
+            assert_eq!(
+                reading,
+                if c.reopen.is_none() {
+                    Evidence::Wall
+                } else {
+                    Evidence::Free
+                }
+            );
+            assert!(hub.try_wall_result(c, crate::coords::BlockId::NONE, reading));
+        };
+        let tick = |ms| hub.check_walls_at(t + Duration::from_millis(ms));
+        tick(0);
+        let first = hub.try_wall_check(|_| None).unwrap();
+        report(first);
+        tick(100);
+        assert_eq!(hub.graphs.lock().unwrap().walls.closed.len(), 0);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.graphs.lock().unwrap().walls.closed.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+            tick(1100);
+        }
+        assert!(hub.path_view().path.is_none());
+        for ms in [1300, 2300] {
+            tick(ms);
+            let c = hub.try_wall_check(|_| None).unwrap();
+            assert!(c.reopen.is_some());
+            report(c);
+            tick(ms + 100);
+        }
+        assert!(hub.graphs.lock().unwrap().walls.closed.is_empty());
+    }
+
+    #[test]
+    fn wall_button_reroutes_once_then_undo_and_restart_restore_the_way() {
+        let dir = path_graph_dir("wall-api/paths");
+        let _ = std::fs::remove_file(dir.parent().unwrap().join("walls.json"));
+        let hub = live_walk(
+            "wall-api-store",
+            dir.clone(),
+            serde_json::json!([{"x":1040,"y":1000,"h":5}]),
+        );
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let change = |body| call(addr, "POST", "/api/walls", body);
+        let mark = || change(r#"{"here":true}"#);
+        assert_eq!(mark().0, 409);
+        assert_eq!(change("{}").0, 400);
+        let watch = hub.gate_watch().unwrap();
+        hub.observe_world(&watch, crate::ways::WorldState::observed());
+        hub.publish(walking_at([1000., 1000., 5.]));
+        let mut f = Follower::default();
+        let step = |f: &mut Follower| {
+            path_step(&hub, f, Instant::now());
+            hub.path_view().path.unwrap().length_m
+        };
+        assert_eq!(step(&mut f), 40.);
+        assert!(hub.path_view().path.unwrap().found);
+        let (status, r) = mark();
+        assert_eq!(status, 200, "{r}");
+        assert_eq!(r["saved"], true);
+        assert_eq!(r["wall"]["manual"], true);
+        assert_eq!(r["wall"]["link"]["ends"][1][0], 1008.);
+        assert_eq!(mark().0, 409); // stale double press
+        let n = f.searches;
+        assert_eq!(step(&mut f), 56.);
+        assert_eq!(step(&mut f), 56.);
+        assert_eq!(f.searches, n + 1);
+        let mut restart = Graphs::default();
+        restart.set_dir(Some(dir.clone()));
+        let path = restart
+            .get(MapName::Overworld, &|_| {})
+            .unwrap()
+            .find([1000., 1000., 5.], true, [1040., 1000.], Some(5.))
+            .unwrap();
+        assert_eq!(path.length_m, 56.);
+        assert_eq!(call(addr, "GET", "/api/walls", "").1[0], r["wall"]);
+        assert_eq!(change(r#"{"reopen":1}"#).0, 200);
+        assert_eq!(change(r#"{"reopen":1}"#).0, 409);
+        assert_eq!(step(&mut f), 40.);
+        assert_eq!(call(addr, "GET", "/api/walls", "").1, serde_json::json!([]));
+        assert!(crate::walls::Book::load(Some(&dir)).closed.is_empty());
+    }
+
+    #[test]
+    fn gate_flicker_preserves_the_drawing_but_never_an_unsafe_walk() {
+        use crate::ways::{Gate, GateKind, GateTable, WorldState};
+        let dir = test_dir("gate-flicker-graph");
+        let mut builder = crate::paths::GraphBuilder::default();
+        for i in 0..12 {
+            let n = builder.add_node([1000. + i as f32 * 5., 1000., 5.]);
+            if n > 0 {
+                builder.add_two_way(n - 1, n);
+            }
+        }
+        let door = |i| {
+            let mut g = Gate::transition(
+                GateKind::Door,
+                i,
+                [1000. + i as f32 * 5., 1000., 5.],
+                String::new(),
+            );
+            g.flags = vec![i];
+            g
+        };
+        builder.set_gates(GateTable {
+            edges: vec![(5, 6, 0), (6, 5, 0), (10, 11, 1), (11, 10, 1)],
+            gates: vec![door(5), door(10)],
+            nodes: vec![],
+        });
+        std::fs::write(
+            dir.join("overworld.bin"),
+            builder.finish(MapName::Overworld).to_bytes(),
+        )
+        .unwrap();
+        let hub = live_walk(
+            "gate-flicker",
+            dir.clone(),
+            serde_json::json!([{"x":1045,"y":1000,"h":5}]),
+        );
+        let w = hub.gate_watch().unwrap();
+        let observe = |flags: &[u32]| {
+            let mut s = WorldState::observed();
+            s.flags.extend(flags);
+            hub.observe_world(&w, s);
+        };
+        let mut f = Follower::default();
+        let p = walking_at([1000., 1000., 5.]);
+        hub.publish(p.clone());
+        let start = Instant::now();
+        let step = |f: &mut Follower| {
+            path_step(&hub, f, start);
+            hub.update_guide(&p);
+        };
+        observe(&[]);
+        step(&mut f);
+        let closed = hub.path_view().path.unwrap();
+        assert_eq!(closed.blocked.as_ref().unwrap().id, 5);
+        check_line(&hub, &p);
+        observe(&[5]);
+        assert!(hub.graph(MapName::Overworld).0.is_none());
+        check_line(&hub, &p);
+        assert_eq!(hub.path_view().path.as_ref(), Some(&closed));
+        step(&mut f);
+        let open = hub.path_view().path.unwrap();
+        assert!(open.blocked.is_none() && open.seq > closed.seq);
+        let graph = hub.graph(MapName::Overworld).0.unwrap();
+        let plan = drawing_plan(&graph, &open);
+        let pieces = (0..plan.locked.len())
+            .map(|i| plan.original(i, "test"))
+            .collect();
+        let drawing = Arc::new(crate::pull::Drawing { plan, pieces });
+        hub.state.lock().unwrap().drawing = Some(drawing.clone());
+        let shown = check_line(&hub, &p);
+        for flags in [&[5, 10][..], &[5], &[5, 10], &[5]] {
+            observe(flags);
+            assert_eq!(check_line(&hub, &p).path_local, shown.path_local);
+            step(&mut f);
+            assert_eq!(check_line(&hub, &p).path_local, shown.path_local);
+            assert_eq!(hub.path_view().path.as_ref(), Some(&open));
+            assert!(Arc::ptr_eq(
+                &drawing,
+                hub.state.lock().unwrap().drawing.as_ref().unwrap()
+            ));
+        }
+        assert_eq!(f.searches, 2);
+        let old = hub.path_view().world_epoch;
+        observe(&[]);
+        assert!(hub.guide_frame().unwrap().target.is_none() && hub.path_view().path.is_none());
+        step(&mut f);
+        assert_eq!(hub.path_view().path.unwrap().blocked.unwrap().id, 5);
+        hub.publish_path(old, Some(open), None);
+        assert!(hub.path_view().path.unwrap().blocked.is_some());
+        hub.observe_world(&w, WorldState::default());
+        observe(&[5]); // the player came back before the worker ran
+        assert!(hub.guide_frame().unwrap().target.is_none() && hub.path_view().path.is_none());
+        assert!(hub.take_world_state());
+        assert!(hub.guide_frame().unwrap().target.is_none() && hub.path_view().path.is_none());
+        hub.set_live_paths(
+            PathsStatus {
+                state: MapState::Ready,
+                maps: vec![MapName::Overworld],
+                ..Default::default()
+            },
+            dir,
+        );
+        observe(&[5]);
+        assert!(hub.waiting_for_world() && !hub.take_world_state());
+    }
+
+    #[test]
+    fn changing_stops_without_a_cached_leg_keeps_light_until_the_plain_walk_arrives() {
+        let hub = live_walk(
+            "next-mist",
+            path_graph_dir("next-mist-graph"),
+            serde_json::json!([{"x":1040,"y":1000,"h":5},{"x":1080,"y":1000,"h":5}]),
+        );
+        let p = walking_at([1024., 1000., 5.]);
+        hub.publish(p.clone());
+        hub.observe_world(
+            &hub.gate_watch().unwrap(),
+            crate::ways::WorldState::observed(),
+        );
+        let mut f = Follower::default();
+        let start = Instant::now();
+        path_step(&hub, &mut f, start);
+        hub.state.lock().unwrap().path.onward = None;
+        hub.update_guide(&p);
+        let before = check_line(&hub, &p);
+        assert!(
+            hub.with_store(|s| s.reach_next("walk", before.waypoint, 1))
+                .unwrap()
+        );
+        hub.update_guide(&p);
+        assert_eq!(check_line(&hub, &p).path_local, before.path_local);
+        path_step(&hub, &mut f, start);
+        hub.update_guide(&p);
+        assert_eq!(check_line(&hub, &p).waypoint, 2);
+        assert!(hub.state.lock().unwrap().drawing.is_none());
+    }
+
+    /// The game is loaded, the player at the graph's corner.
+    fn in_the_world(hub: &Hub) {
+        hub.publish(walking_at([1000., 1000., 5.]));
+        hub.observe_world(
+            &hub.gate_watch().unwrap(),
+            crate::ways::WorldState::observed(),
+        );
+        assert!(hub.take_world_state());
+    }
+
+    /// A made-up item list: an enemy's drop at each of `spots` (flags from
+    /// 21 on), carried by the `NpcParam` row `npc`; read by the game.
+    fn enemy_drops(hub: &Hub, spots: &[[f32; 3]], npc: i32) {
+        let entries: Vec<_> = spots
+            .iter()
+            .zip(21..)
+            .map(|([x, y, h], flag)| {
+                serde_json::json!({"flag": flag, "npc": npc, "gates": ["enemy-drop"],
+                    "items": [{"name": "Stone", "id": 1, "t": 1}],
+                    "places": [{"map": "overworld", "x": x, "y": y, "h": h}]})
+            })
+            .collect();
+        let list = serde_json::json!({"entries": entries, "gates": [
+            {"id": "enemy-drop", "kind": "drop", "says": "Dropped by an enemy here", "how": "Kill it."},
+            {"id": "key", "kind": "lock", "says": "Sealed", "how": "Sealed.", "flags": [[90]]}]});
+        hub.set_items(
+            ItemsStatus::new(ItemsState::Ready),
+            Some(Arc::new(list.to_string().into_bytes())),
+        );
+        hub.observe_item_gates(&hub.item_gate_watch().unwrap(), Some(Default::default()));
+        hub.set_picked(vec![1]);
+    }
+
+    #[test]
+    fn a_drop_stop_leads_to_the_ground_under_it_then_lets_the_player_look() {
+        // The enemy waits 11 m over the yard, where no walk leads.
+        let hub = live_walk(
+            "drop-stop",
+            path_graph_dir("drop-stop-graph"),
+            serde_json::json!([{"name":"Stone","x":1100,"y":1000,"h":16,"items":[21]},
+                {"x":1200,"y":1000,"h":5}]),
+        );
+        in_the_world(&hub);
+        enemy_drops(&hub, &[[1100., 1000., 16.]], 1);
+        let mut f = Follower::default();
+        let t0 = Instant::now();
+        let mut at = |x: f32, y: f32| {
+            let p = walking_at([x, y, 5.]);
+            hub.publish(p.clone());
+            path_step(&hub, &mut f, t0);
+            path_step(&hub, &mut f, t0);
+            hub.update_guide(&p);
+            (
+                hub.path_view().path,
+                hub.guide_frame().unwrap().target.unwrap(),
+            )
+        };
+        let (path, t) = at(1024., 1000.);
+        let path = path.unwrap();
+        assert!(
+            path.found && !path.no_way_in && !path.ends_short,
+            "{path:?}"
+        );
+        assert_eq!(path.points.last().unwrap()[2], 5.);
+        assert!(t.look.is_none() && t.path.is_some());
+        // Under it: no way any more, only what to look for.
+        for (x, y) in [(1096., 1000.), (1112., 1024.), (1072., 1000.)] {
+            let (path, t) = at(x, y);
+            assert!(path.is_none() && t.path.is_none(), "{x} {y}");
+            let says = "Dropped by an enemy here, 11 m above you";
+            assert_eq!(t.look.as_deref(), Some(says));
+            assert!(!t.no_path && t.fast_travel.is_none());
+            assert_eq!(crate::guide::notice::line(&t), None);
+        }
+        // Well away: the way back. Near it again, it is the pickup that counts.
+        assert!(at(1040., 1000.).0.is_some());
+        let (path, t) = at(1096., 1000.);
+        assert!(path.is_none() && t.waypoint == 1);
+        assert!(hub.with_store(|s| s.reach_next("walk", 1, 1)).unwrap());
+        let (path, t) = at(1096., 1000.);
+        assert_eq!((t.waypoint, t.look.clone()), (2, None));
+        assert!(path.is_some());
+    }
+
+    #[test]
+    fn a_gate_read_late_leaves_no_way_up_to_the_perch() {
+        let hub = live_walk(
+            "drop-late",
+            path_graph_dir("drop-late-graph"),
+            serde_json::json!([{"name":"Stone","x":1100,"y":1000,"h":16,"items":[21]}]),
+        );
+        in_the_world(&hub);
+        let mut f = Follower::default();
+        let t0 = Instant::now();
+        hub.publish(walking_at([1024., 1000., 5.]));
+        path_step(&hub, &mut f, t0);
+        let path = hub.path_view().path.unwrap();
+        assert_eq!(path.target.h, Some(16.));
+        assert!(path.ends_short || path.no_way_in, "{path:?}");
+        // Known on the way, the player where they were: at once.
+        enemy_drops(&hub, &[[1100., 1000., 16.]], 1);
+        path_step(&hub, &mut f, t0);
+        let path = hub.path_view().path.unwrap();
+        assert_eq!(path.target.h, Some(5.));
+        assert!(path.found && !path.ends_short && !path.no_way_in);
+        let p = walking_at([1096., 1000., 5.]);
+        hub.publish(p.clone());
+        path_step(&hub, &mut f, t0);
+        hub.update_guide(&p);
+        let t = hub.guide_frame().unwrap().target.unwrap();
+        assert_eq!(
+            t.look.as_deref(),
+            Some("Dropped by an enemy here, 11 m above you")
+        );
+    }
+
+    #[test]
+    fn a_load_ends_the_area_and_the_nearby_stop() {
+        let hub = live_walk(
+            "drop-load",
+            path_graph_dir("drop-load-graph"),
+            serde_json::json!([{"x":1230,"y":1230,"h":5},
+                {"name":"Stone","x":1100,"y":1000,"h":16,"items":[21]}]),
+        );
+        in_the_world(&hub);
+        enemy_drops(&hub, &[[1100., 1000., 16.]], 1);
+        let mut f = Follower::default();
+        let t0 = Instant::now();
+        let id = hub.with_store(|s| s.active().unwrap().to_string()).unwrap();
+        let mut at = |p: Position| {
+            hub.publish(p);
+            path_step(&hub, &mut f, t0);
+            path_step(&hub, &mut f, t0);
+            let looking = hub.state.lock().unwrap().looking.is_some();
+            let next = hub.with_store(|s| s.next_waypoint().unwrap().waypoint.id);
+            (looking, next.unwrap())
+        };
+        let near = walking_at([1096., 1000., 5.]);
+        // As a stop taken first is.
+        hub.with_store(|s| s.set_detour(Some((id.clone(), 2))));
+        assert_eq!(at(near.clone()), (true, 2));
+        // On this floor, 28 m off: still there, unless a load was between.
+        let off = walking_at([1072., 1000., 5.]);
+        assert_eq!(at(off.clone()), (true, 2));
+        // The loading screen was seen: fast travel, a death.
+        let gone = Position::with_status(Status::NoPlayer, 0);
+        assert_eq!(at(gone), (false, 1));
+        hub.with_store(|s| s.set_detour(Some((id.clone(), 2))));
+        assert_eq!(at(off.clone()), (false, 2));
+        assert_eq!(at(near), (true, 2));
+        // ... or missed: a load is counted.
+        hub.begin_load(None);
+        assert_eq!(at(off), (false, 1));
+    }
+
+    #[test]
+    fn a_nearby_stop_gives_way_to_a_death_and_the_guide_names_what_it_goes_before() {
+        let hub = live_walk(
+            "nearby-death",
+            path_graph_dir("nearby-death-graph"),
+            serde_json::json!([{"x":1230,"y":1230,"h":5,"items":[31]},
+                {"x":1048,"y":1000,"h":5,"items":[32]}]),
+        );
+        in_the_world(&hub);
+        hub.set_picked(vec![1]);
+        let mut f = Follower::default();
+        let mut now = 0.;
+        let mut next = |x: f32, y: f32| {
+            let h = crate::navigate::Here {
+                map: MapName::Overworld,
+                at: [x, y, 5.],
+                have_height: true,
+            };
+            now += 2.;
+            nearby_stop(&hub, &mut f, h, now);
+            let p = walking_at([x, y, 5.]);
+            hub.publish(p.clone());
+            hub.update_guide(&p);
+            let t = hub.guide_frame().unwrap().target.unwrap();
+            let id = hub.with_store(|s| s.next_waypoint().unwrap().waypoint.id);
+            assert_eq!(id, Some(t.waypoint));
+            (t.waypoint, t.before)
+        };
+        assert_eq!(next(1048., 1048.), (2, Some(1)));
+        hub.with_store(|s| {
+            s.set_options(crate::store::RouteOptions {
+                death_waypoint: true,
+                ..Default::default()
+            });
+            let died = crate::death::Spot {
+                map: MapName::Overworld,
+                x: 1048.,
+                y: 1200.,
+                h: Some(5.),
+                dungeon: None,
+                runes: true,
+            };
+            assert!(s.set_death_waypoint(&died).unwrap());
+        });
+        // The runes go first, though the other is the shorter walk by far.
+        assert_eq!(next(1048., 1048.), (3, None));
+        assert_eq!(next(1048., 1040.), (3, None));
+        // Fetched: the nearby stop again.
+        assert!(hub.with_store(|s| s.reach_next("walk", 3, 1)).unwrap());
+        assert_eq!(next(1048., 1040.), (2, Some(1)));
+    }
+
+    /// Through the path thread as in the game: a nearby stop taken, a
+    /// death, the loading screen, the respawn beside that stop.
+    #[test]
+    fn after_a_respawn_the_runes_are_walked_to_before_what_lies_beside() {
+        let hub = live_walk(
+            "nearby-respawn",
+            path_graph_dir("nearby-respawn-graph"),
+            serde_json::json!([{"x":1230,"y":1230,"h":5,"items":[31]},
+                {"x":1048,"y":1000,"h":5,"items":[32]}, {"x":1064,"y":1032,"h":5,"items":[33]}]),
+        );
+        in_the_world(&hub);
+        hub.set_picked(vec![1]);
+        hub.with_store(|s| {
+            s.set_options(crate::store::RouteOptions {
+                death_waypoint: true,
+                ..Default::default()
+            })
+        });
+        let mut f = Follower::default();
+        // Each step 2 s after the last: the nearby stop is looked for anew.
+        let mut now = 0;
+        let mut step = |p: &Position| {
+            now += 2;
+            let t0 = Instant::now().checked_sub(Duration::from_secs(now));
+            hub.publish(p.clone());
+            path_step(&hub, &mut f, t0.unwrap());
+            hub.with_store(|s| s.next_waypoint().unwrap().waypoint.id)
+                .unwrap()
+        };
+        let beside = walking_at([1048., 1048., 5.]);
+        let died = |x: f32| {
+            let spot = crate::death::Spot {
+                map: MapName::Overworld,
+                x,
+                y: 1200.,
+                h: Some(5.),
+                dungeon: None,
+                runes: true,
+            };
+            assert!(hub.try_set_death(&spot));
+            hub.observe_death();
+        };
+        let gone = Position::with_status(Status::NoPlayer, 0);
+        assert_ne!(step(&beside), 1);
+        let mut runes = 0;
+        // ... and a second death before the runes were fetched.
+        for x in [1048., 1064.] {
+            died(x);
+            let id = step(&gone);
+            assert!(id > 3 && id != runes, "{id}");
+            runes = id;
+            for _ in 0..3 {
+                assert_eq!(step(&beside), runes);
+            }
+            // A load not seen as a screen.
+            hub.begin_load(None);
+            assert_eq!(step(&beside), runes);
+            assert_eq!(step(&beside), runes);
+        }
+        // Fetched: the nearby stop again, unless the first one is chosen.
+        assert!(hub.with_store(|s| s.reach_next("walk", runes, 1)).unwrap());
+        assert_ne!(step(&beside), 1);
+        let set = crate::store::ProgressAction::SetNext { waypoint: 1 };
+        hub.with_store(|s| s.progress("walk", &set, 1).unwrap());
+        for _ in 0..3 {
+            assert_eq!(step(&beside), 1);
+        }
+        assert_eq!(step(&gone), 1);
+        assert_eq!(step(&beside), 1);
+        assert_eq!(step(&beside), 1);
+    }
+
+    #[test]
+    fn a_lone_drop_on_another_map_finds_its_ground_from_a_lit_grace() {
+        let hub = live_walk(
+            "drop-lone",
+            path_graph_dir("drop-lone-graph"),
+            serde_json::json!([{"x":1100,"y":1000,"h":16}]),
+        );
+        in_the_world(&hub);
+        enemy_drops(&hub, &[[1100., 1000., 16.]], 1);
+        let from = crate::navigate::Here {
+            map: MapName::Underground,
+            at: [3000., 3000., 0.],
+            have_height: true,
+        };
+        let stop = |map, x, y, h| crate::order::Stop {
+            map,
+            x,
+            y,
+            h: Some(h),
+            dungeon: None,
+        };
+        let points = [
+            stop(MapName::Underground, 3010., 3000., 0.),
+            stop(MapName::Overworld, 1100., 1000., 16.),
+        ];
+        let ground = |lit: bool| {
+            assert!(hub.try_set_graces(vec![crate::guide::Grace {
+                id: 7,
+                map: MapName::Overworld,
+                x: 1024.,
+                y: 1000.,
+                h: Some(5.),
+                name: None,
+                text_id: 0,
+                discovered: lit,
+            }]));
+            hub.settle_drops(&mut |m| hub.graph(m).0, Some(&from), &points)[1].h
+        };
+        assert_eq!(ground(false), Some(16.));
+        assert_eq!(ground(true), Some(5.));
+    }
+
+    #[test]
+    fn best_order_reaches_a_perch_by_the_ground_near_it_but_no_real_no_way() {
+        let points = [[1100., 1000., 16.], [1040., 1000., 5.], [1160., 1600., 16.]];
+        let hub = live_walk(
+            "drop-order",
+            path_graph_dir("drop-order-graph"),
+            serde_json::json!([{"x":1100,"y":1000,"h":16}]),
+        );
+        in_the_world(&hub);
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let points: Vec<_> = points
+            .map(|[x, y, h]: [f32; 3]| serde_json::json!({"map":"overworld","x":x,"y":y,"h":h}))
+            .into();
+        let body = serde_json::json!({"from": {"map":"overworld","x":1000,"y":1000,"h":5},
+            "points": points})
+        .to_string();
+        let lost = || -> Vec<u64> {
+            let (code, o) = call(addr, "POST", "/api/path/order", &body);
+            assert_eq!(code, 200, "{o}");
+            let lost = o["unreachable"].as_array().unwrap();
+            lost.iter().map(|u| u["index"].as_u64().unwrap()).collect()
+        };
+        // Not known to be drops: both are out of reach.
+        assert_eq!(lost(), [0, 2]);
+        enemy_drops(&hub, &[[1100., 1000., 16.], [1160., 1600., 16.]], 1);
+        assert_eq!(lost(), [2]);
+        // The route's legs on the page say the same.
+        let plan = |to: &str| {
+            let q = format!("/api/path/plan?map=overworld&points=1000,1000,5,overworld;{to}");
+            call(addr, "GET", &q, "").1["legs"][0]["found"].clone()
+        };
+        assert_eq!(plan("1100,1000,16,overworld"), true);
+        assert_eq!(plan("1160,1600,16,overworld"), false);
+    }
+
+    /// The metres of the way the guide takes from `a` to `b` now
+    /// (`/api/path/plan`) and its connections; none when it does not lead
+    /// all the way.
+    fn guided(
+        addr: SocketAddr,
+        a: &serde_json::Value,
+        b: &serde_json::Value,
+    ) -> Option<(f64, usize)> {
+        let at = |p: &serde_json::Value| {
+            let map = p["map"].as_str().unwrap();
+            format!("{},{},{},{map}", p["x"], p["y"], p["h"])
+        };
+        let q = format!("/api/path/plan?map=overworld&points={};{}", at(a), at(b));
+        let (code, v) = call(addr, "GET", &q, "");
+        assert_eq!(code, 200, "{v}");
+        let legs = v["legs"].as_array().unwrap();
+        legs.iter()
+            .all(|l| l["found"] == true && l["ends_short"] != true && l["entrance"].is_null())
+            .then(|| {
+                let m = legs.iter().map(|l| l["length_m"].as_f64().unwrap()).sum();
+                (m, legs.len() - 1)
+            })
+    }
+
+    /// Best order's answer for `points` from `from`, on foot.
+    fn ordered(
+        addr: SocketAddr,
+        from: &serde_json::Value,
+        points: &[&serde_json::Value],
+    ) -> serde_json::Value {
+        let body = serde_json::json!({"from": from, "points": points}).to_string();
+        let (code, o) = call(addr, "POST", "/api/path/order", &body);
+        assert_eq!(code, 200, "{o}");
+        o
+    }
+
+    /// Best order counts the way the guide walks now: no short cut through
+    /// a door still shut, none down a fall nobody proved. Where there is no
+    /// other way the door counts, and the leg says so; the fall never does.
+    #[test]
+    fn best_order_takes_no_short_cut_the_guide_refuses() {
+        use crate::ways::{Gate, GateKind, GateTable};
+        let dir = test_dir("order-like-guide");
+        let mut b = crate::paths::GraphBuilder::default();
+        // From (1000, 1000): east through a door to `east`, or round by the
+        // south; north down a fall to `low`, or round by the west. Behind
+        // `east` a second door, behind `low` a second fall.
+        let mut node = |x: f32, y: f32, h: f32| b.add_node([x, y, h]);
+        let start = node(1000., 1000., 20.);
+        let east = node(1016., 1000., 20.);
+        let south = [node(1000., 1200., 20.), node(1016., 1200., 20.)];
+        let low = node(1000., 984., 4.);
+        let west = [node(800., 1000., 20.), node(800., 984., 4.)];
+        let room = node(1032., 1000., 20.);
+        let pit = node(1000., 968., -12.);
+        for (p, q) in [
+            (start, east),
+            (start, south[0]),
+            (south[0], south[1]),
+            (south[1], east),
+            (start, west[0]),
+            (west[1], low),
+            (east, room),
+        ] {
+            b.add_two_way(p, q);
+        }
+        // The slope on the west: too long to fall down.
+        let slope: Vec<u32> = (1..6)
+            .map(|i| b.add_node([800., 1000. - 2.6 * i as f32, 20. - 2.6 * i as f32]))
+            .collect();
+        for w in [&[west[0]], &slope[..], &[west[1]]].concat().windows(2) {
+            b.add_two_way(w[0], w[1]);
+        }
+        b.add_edge(start, low);
+        b.add_edge(low, pit);
+        let door = |id: u32, x: f32| {
+            let mut g = Gate::transition(GateKind::Door, id, [x, 1000., 20.], "test".into());
+            g.flags = vec![id];
+            g
+        };
+        b.set_gates(GateTable {
+            gates: vec![door(500, 1008.), door(501, 1024.)],
+            edges: vec![
+                (start, east, 0),
+                (east, start, 0),
+                (east, room, 1),
+                (room, east, 1),
+            ],
+            nodes: vec![],
+        });
+        let bytes = b.finish(MapName::Overworld).to_bytes();
+        std::fs::write(dir.join("overworld.bin"), bytes).unwrap();
+        let hub = live_walk(
+            "order-like-guide-walk",
+            dir,
+            serde_json::json!([{"x":1016,"y":1000,"h":20}]),
+        );
+        in_the_world(&hub);
+        let addr = super::start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let at = |x: f32, y: f32, h: f32| serde_json::json!({"map":"overworld","x":x,"y":y,"h":h});
+        let from = at(1000., 1000., 20.);
+        for (to, least) in [(at(1016., 1000., 20.), 416.), (at(1000., 984., 4.), 400.)] {
+            let o = ordered(addr, &from, &[&to]);
+            let (m, ..) = guided(addr, &from, &to).expect("the guide's way round");
+            let counted = o["steps"][0]["m"].as_f64().unwrap();
+            assert!(m >= least, "{m}");
+            assert!((counted - m).abs() < 0.1, "{counted} counted, {m} walked");
+            assert!(o["steps"][0]["unchecked"].is_null(), "{o}");
+            // The slot for one new waypoint counts the same.
+            let body = serde_json::json!({"from": from, "points": [from], "insert": to});
+            let (_, i) = call(addr, "POST", "/api/path/order", &body.to_string());
+            assert!((i["added_m"].as_f64().unwrap() - m).abs() < 0.1, "{i}");
+        }
+        // Only through the door: a way still, named as not open yet.
+        let room = at(1032., 1000., 20.);
+        assert!(guided(addr, &from, &room).is_none());
+        let o = ordered(addr, &from, &[&room]);
+        assert_eq!(o["unreachable"], serde_json::json!([]), "{o}");
+        assert_eq!(o["steps"][0]["unchecked"], true, "{o}");
+        // Only down the fall: last, with what is there.
+        let east = at(1016., 1000., 20.);
+        let o = ordered(addr, &from, &[&at(1000., 968., -12.), &east]);
+        assert_eq!(o["order"], serde_json::json!([1, 0]), "{o}");
+        assert_eq!(o["unreachable"][0]["reason"], "closed", "{o}");
+        assert!(o["steps"][1]["m"].is_null(), "{o}");
+    }
+
+    /// Every leg between some twenty real stops: Best order counts the
+    /// guide's metres wherever the guide has a way now. `CODEX_ORDER_CASE`
+    /// holds `paths/`, `points.json` (the stops) and, if it is there,
+    /// `flags.json` (the event flags that are on) and `pairs.json` (the
+    /// legs to look at, else all of them). The guide draws a few measured
+    /// jumps with the landings between (the academy's bridge), up to 3 m
+    /// longer for each part of a way; the table counts the graph's own line.
+    #[test]
+    #[ignore = "set CODEX_ORDER_CASE to a folder with paths and points"]
+    fn best_order_counts_the_guides_metres_on_the_stock_maps() {
+        let dir = PathBuf::from(std::env::var_os("CODEX_ORDER_CASE").unwrap());
+        let json = |p: &str| -> Option<serde_json::Value> {
+            serde_json::from_slice(&std::fs::read(dir.join(p)).ok()?).ok()
+        };
+        let points = json("points.json").unwrap();
+        let points = points.as_array().unwrap();
+        let hub = live_walk(
+            "order-like-guide-stock",
+            dir.join("paths"),
+            serde_json::json!([{"x":1016,"y":1000,"h":20}]),
+        );
+        hub.publish(walking_at([3406., 3131., 812.3]));
+        for m in MapName::ALL {
+            hub.graph(m);
+        }
+        hub.world();
+        let mut state = crate::ways::WorldState::observed();
+        for f in json("flags.json")
+            .iter()
+            .flat_map(|v| v.as_array().unwrap())
+        {
+            state.flags.insert(f.as_u64().unwrap() as u32);
+        }
+        hub.observe_world(&hub.gate_watch().unwrap(), state);
+        assert!(hub.take_world_state());
+        let addr = super::start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let n = points.len();
+        let pairs: Vec<(usize, usize)> = match json("pairs.json") {
+            Some(v) => serde_json::from_value(v).unwrap(),
+            None => (0..n)
+                .flat_map(|a| (0..n).filter(move |&b| b != a).map(move |b| (a, b)))
+                .collect(),
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        // Pairs, ways of the guide, through connections, not open yet, wrong.
+        let sums = Mutex::new(([0usize; 4], Vec::new()));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(&(a, b)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let o = ordered(addr, &points[a], &[&points[b]]);
+                        let step = &o["steps"][0];
+                        let m = step["m"].as_f64();
+                        let open = step["unchecked"] != true && step["no_way_in"] != true;
+                        let way = guided(addr, &points[a], &points[b]);
+                        let mut s = sums.lock().unwrap();
+                        s.0[0] += 1;
+                        s.0[1] += usize::from(way.is_some());
+                        s.0[2] += usize::from(way.is_some_and(|w| w.1 > 0));
+                        s.0[3] += usize::from(m.is_some() && !open);
+                        let same = match (way, m) {
+                            (Some((w, links)), Some(m)) => {
+                                open && (w - m).abs() < 3. * (links + 1) as f64
+                            }
+                            (None, Some(_)) => !open,
+                            (None, None) => true,
+                            (Some(_), None) => false,
+                        };
+                        if !same {
+                            let name = |i: usize| points[i]["name"].to_string();
+                            s.1.push(format!(
+                                "{} -> {}: order {m:?} {} open {open}, guide {way:?}",
+                                name(a),
+                                name(b),
+                                step["how"]
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+        let (counts, wrong) = sums.into_inner().unwrap();
+        eprintln!("pairs, guide's ways, through connections, not open yet: {counts:?}");
+        let route: Vec<&serde_json::Value> = points[1..].iter().take(150).collect();
+        let o = ordered(addr, &points[0], &route);
+        let names: Vec<_> = o["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &route[i.as_u64().unwrap() as usize]["name"])
+            .collect();
+        eprintln!(
+            "order {} m, table {} ms: {names:?}",
+            o["length_m"], o["table_ms"]
+        );
+        // What the guide walks in that order: none where it has no whole way.
+        let mut at = &points[0];
+        let walked: Vec<Option<f64>> = o["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let from = std::mem::replace(&mut at, route[i.as_u64().unwrap() as usize]);
+                guided(addr, from, at).map(|w| w.0)
+            })
+            .collect();
+        let sum: f64 = walked.iter().flatten().sum();
+        eprintln!("the guide walks {sum} m: {walked:?}");
+        for w in &wrong {
+            eprintln!("{w}");
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} legs differ",
+            wrong.len(),
+            pairs.len()
+        );
+    }
+
+    #[test]
+    fn a_nearby_stop_taken_stays_when_the_walk_to_it_grows() {
+        // The route's next stop is far down the yard, a later one near.
+        let hub = live_walk(
+            "nearby-hold",
+            path_graph_dir("nearby-hold-graph"),
+            serde_json::json!([{"x":1230,"y":1230,"h":5,"items":[31]},
+                {"x":1048,"y":1000,"h":5,"items":[32]}]),
+        );
+        in_the_world(&hub);
+        hub.set_picked(vec![1]);
+        let mut f = Follower::default();
+        let mut now = 0.;
+        let mut next = |x: f32, y: f32| {
+            let h = crate::navigate::Here {
+                map: MapName::Overworld,
+                at: [x, y, 5.],
+                have_height: true,
+            };
+            now += 2.;
+            nearby_stop(&hub, &mut f, h, now);
+            hub.with_store(|s| s.next_waypoint().unwrap().waypoint.id)
+                .unwrap()
+        };
+        assert_eq!(next(1100., 1100.), 1);
+        assert_eq!(next(1048., 1048.), 2);
+        // 85 m of walk, more than the 75 m it was dropped at before.
+        assert_eq!(next(1088., 1045.), 2);
+        assert_eq!(next(1048., 1040.), 2);
+        // Clearly away: the route's order again.
+        assert_eq!(next(1120., 1100.), 1);
+        assert_eq!(next(1048., 1040.), 2);
+        // Skipped or picked up: the route's order again.
+        let done = crate::store::ProgressAction::Toggle { waypoint: 2 };
+        hub.with_store(|s| s.progress("walk", &done, 1).unwrap());
+        assert_eq!(next(1048., 1016.), 1);
+    }
+
+    #[test]
+    fn a_changed_walk_from_the_same_grace_is_told_to_the_page() {
+        let hub = live_walk(
+            "guide-foot-m",
+            path_graph_dir("guide-foot-m-graph"),
+            serde_json::json!([{"x":1200,"y":1000,"h":5,"travel":{"grace":7,"foot_m":100,"after":0}}]),
+        );
+        in_the_world(&hub);
+        assert!(hub.try_set_graces(vec![crate::guide::Grace {
+            id: 7,
+            map: MapName::Overworld,
+            x: 1200.,
+            y: 1080.,
+            h: None,
+            name: Some("Church".into()),
+            text_id: 0,
+            discovered: true,
+        }]));
+        let p = walking_at([1000., 1000., 5.]);
+        hub.publish(p.clone());
+        hub.update_guide(&p);
+        let foot = || {
+            let t = hub.guide_frame().unwrap().target.unwrap();
+            let f = t.fast_travel.as_ref().expect("the route's travel");
+            (f.grace, f.foot_m)
+        };
+        assert_eq!(foot(), (7, Some(100.)));
+        let before = hub.revs().guide;
+        hub.update_guide(&p);
+        assert_eq!(hub.revs().guide, before, "nothing changed, nothing told");
+        hub.with_store(|s| {
+            let r = s.route("walk").unwrap();
+            let mut waypoints = r.waypoints;
+            waypoints[0].travel.as_mut().unwrap().foot_m = 180.;
+            let edit = crate::store::RouteEdit {
+                rev: r.rev,
+                name: r.name,
+                radius_m: r.radius_m,
+                waypoints,
+                quest: None,
+                by_hand: false,
+            };
+            s.update_route("walk", &edit).unwrap();
+        });
+        hub.update_guide(&p);
+        assert_eq!(foot(), (7, Some(180.)));
+        assert_ne!(hub.revs().guide, before, "the page is told");
+    }
+
+    // The waterwheel's six one-way rides and four walks between them.
+    // CODEX_ACADEMY_PATHS also exercises the surveyed boarding floors.
+    fn wheel_graph() -> PathBuf {
+        if let Some(dir) = std::env::var_os("CODEX_ACADEMY_PATHS") {
+            return dir.into();
+        }
+        let dir = test_dir("wheel-graph");
+        let mut b = crate::paths::GraphBuilder::default();
+        let east = [1923.5, 4949., 266.];
+        let hall = [1927.2, 4958.8, 370.2];
+        let top = [1925.8, 4955.5, 398.];
+        let west = [1884.8, 4958., 401.];
+        let ledge = [1887.2, 4945.2, 321.];
+        let bottom = [1886.5, 4950., 265.];
+        for walk in [
+            vec![
+                bottom,
+                [1903.75, 4947.25, 264.75],
+                east,
+                [1930., 4949.2, 289.15],
+            ],
+            vec![[1925.5, 4942.7, 366.8], hall],
+            vec![top, [1908., 4955.75, 400.5], west],
+            vec![ledge, [1884.25, 4938.75, 321.5], [1864., 4903.9, 323.1]],
+        ] {
+            for (i, at) in walk.into_iter().enumerate() {
+                let n = b.add_node(at);
+                if i > 0 {
+                    b.add_two_way(n - 1, n);
+                }
+            }
+        }
+        let rides = [
+            (east, hall),
+            (east, top),
+            (hall, top),
+            (west, ledge),
+            (west, bottom),
+            (ledge, bottom),
+        ]
+        .map(|(from, to)| {
+            serde_json::json!({
+                "kind":"lift", "two_way":false, "name":"the waterwheel",
+                "from":{"map":"overworld","at":from}, "to":{"map":"overworld","at":to},
+                "gate":{"kind":"lift","source":"the waterwheel","hand":true,"free":true,
+                    "id":0,"flags":[],"at":from}
+            })
+        });
+        std::fs::write(
+            dir.join("overworld.bin"),
+            b.finish(MapName::Overworld).to_bytes(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("links.json"), serde_json::to_vec(&rides).unwrap()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn waterwheel_keeps_the_exit_lit_until_the_player_steps_off() {
+        let dir = wheel_graph();
+        let top_walk = [1908., 4955.75, 400.5];
+        let up = "Ride the waterwheel up. Step off at the top (398 m).";
+        let top = [1921.9, 4955.8, 398.7];
+        for (start, samples, landing, goal, note) in [
+            (
+                [1923.5, 4949., 266.],
+                vec![
+                    [1923.5, 4949., 274.],
+                    [1923., 4948., 320.],
+                    [1923.3, 4947.2, 369.7],
+                    [1923.3, 4948., 392.],
+                ],
+                top,
+                top_walk,
+                up,
+            ),
+            (
+                [1930., 4949.2, 289.15],
+                vec![
+                    [1923., 4948.1, 294.1],
+                    [1924., 4949., 320.],
+                    [1923.1, 4945.4, 357.8],
+                    [1924.6, 4945.5, 368.6],
+                    [1923.3, 4948., 391.],
+                ],
+                top,
+                top_walk,
+                up,
+            ),
+            (
+                [1925.5, 4942.7, 366.8],
+                vec![
+                    [1923.3, 4947.2, 369.7],
+                    [1923.3, 4947.2, 374.],
+                    [1923.3, 4948., 390.],
+                ],
+                [1922.2, 4952.9, 400.1],
+                top_walk,
+                up,
+            ),
+            (
+                [1884.5, 4958., 401.2],
+                vec![
+                    [1885.9, 4952.9, 397.7],
+                    [1884.8, 4954.5, 366.],
+                    [1884.8, 4949.3, 345.],
+                    [1885.2, 4944.4, 323.],
+                ],
+                [1884.9, 4943.3, 321.4],
+                [1864., 4903.9, 323.1],
+                "Ride the waterwheel down. Step off at the ledge (321 m).",
+            ),
+            (
+                [1884.8, 4958., 401.],
+                vec![
+                    [1885.9, 4952.9, 397.7],
+                    [1884.8, 4949.3, 345.],
+                    [1885.8, 4950.3, 318.8],
+                    [1893.8, 4949.3, 276.1],
+                ],
+                [1886.5, 4950., 265.],
+                [1903.75, 4947.25, 264.75],
+                "Ride the waterwheel down. Step off at the bottom (265 m).",
+            ),
+        ] {
+            let [x, y, h] = goal;
+            let hub = live_walk(
+                "wheel",
+                dir.clone(),
+                serde_json::json!([{"x":x,"y":y,"h":h}]),
+            );
+            hub.observe_world(
+                &hub.gate_watch().unwrap(),
+                crate::ways::WorldState::observed(),
+            );
+            let mut f = Follower::default();
+            let mut step = |at| {
+                let p = walking_at(at);
+                hub.publish(p.clone());
+                path_step(&hub, &mut f, Instant::now());
+                hub.update_guide(&p);
+                let t = hub.guide_frame().unwrap().target.unwrap();
+                assert!(!t.no_path && t.path.is_some(), "{start:?} -> {at:?}: {t:?}");
+                (p, t)
+            };
+            let (_, board) = step(start);
+            let path = hub.path_view().path.unwrap();
+            assert!(
+                board.via_connection && !board.lift_exit,
+                "{start:?}: {:?}",
+                path.via
+            );
+            assert_eq!(path.via[0].kind, "lift");
+            assert!(
+                (path.via[0].from.at[2] - start[2]).abs() < 4.,
+                "{start:?}: {:?}",
+                path.via
+            );
+            assert!(path.notes.is_empty());
+            let ride = hub.state.lock().unwrap().lift.as_ref().unwrap().0.clone();
+            for at in [
+                [
+                    start[0],
+                    start[1],
+                    start[2] + if goal == top_walk { -7. } else { 7. },
+                ],
+                [start[0] + 24., start[1], (start[2] + landing[2]) / 2.],
+            ] {
+                assert!(!ride.aboard(Here::of(&walking_at(at)).unwrap()));
+            }
+            let mark = |t: &GuideTarget, at| guide::drawn(t, at, &GuideSettings::default(), true);
+            assert!(mark(&board, *board.path_local.last().unwrap()).len() >= 8);
+            for at in samples {
+                let (p, t) = step(at);
+                assert!(t.lift_exit, "{start:?} -> {at:?}: {t:?}");
+                assert_eq!(t.hand_lift.as_deref(), Some(note));
+                let exit = check_line(&hub, &p);
+                assert!(!mark(&exit, exit.path_local[0]).is_empty());
+                assert_eq!(hub.path_view().path.unwrap().seq, path.seq);
+            }
+            let (p, after) = step(landing);
+            assert!(
+                !after.lift_exit && !after.via_connection,
+                "{start:?}: {after:?}"
+            );
+            check_line(&hub, &p);
+            assert!(hub.path_view().path.unwrap().via.is_empty());
+        }
+    }
+
+    /// Sainted Hero's Grave as the running mod sees it: the door opens once
+    /// the shadow is dead, which has to be led to a circle first.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_way_leads_to_the_shadow_that_opens_a_door_and_on_to_its_circle() {
+        use crate::ways::WorldState;
+        let dir = std::env::var_os("CODEX_CARIA_PATHS").unwrap().into();
+        let boss = serde_json::json!([{"x":3530.9,"y":3197.0,"h":742.4}]);
+        let hub = live_walk("shadow-door", dir, boss);
+        let (gate, enemy) = (30081540, [3321.4, 3182.1, 777.0]);
+        let circle = [3372.6, 3265.7, 766.1];
+        let observe = |flags: &[u32]| {
+            let mut s = WorldState::observed();
+            s.flags.extend(flags);
+            hub.observe_world(&hub.gate_watch().unwrap(), s);
+        };
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let mut step = |at: crate::paths::Point| {
+            hub.publish(walking_at(at));
+            path_step(&hub, &mut f, start);
+            hub.path_view().path.expect("a path").blocked
+        };
+        let to = |b: Option<crate::ways::Blocked>| b.map(|b| (b.id, b.at, b.go));
+        let lure = Some("Lure the enemy into the magic circle.".to_string());
+        let go = Some("Go to the enemy that opens the door.".to_string());
+        observe(&[30080542]);
+        let (away, by) = ([3380.7, 3190.0, 772.0], [3337.0, 3188.0, 777.0]);
+        assert_eq!(to(step(away)), Some((gate, enemy, go.clone())));
+        // The game is asked whether the shadow has been in a circle.
+        assert!(hub.gate_watch().unwrap().flags.contains(&30082412));
+        assert_eq!(to(step(by)), Some((gate, circle, lure.clone())));
+        // It stays so on the way back past the place where it was not.
+        assert_eq!(to(step(away)), Some((gate, circle, lure.clone())));
+        // Another load: the shadow stands at its place again.
+        hub.begin_load(None);
+        assert_eq!(to(step(away)), Some((gate, enemy, go)));
+        assert_eq!(to(step(by)), Some((gate, circle, lure)));
+        // Dead: the door is open, the boss's fog is next.
+        observe(&[30080542, 30082412, 30080540]);
+        let fog = step([3374.4, 3254.0, 766.8]).expect("the fog");
+        assert_eq!(fog.id, 30081800);
+    }
+
+    /// Testu's Rise in the running mod: the message, then beast after beast,
+    /// each time its flag comes on, then the tower.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_way_leads_to_the_beasts_that_open_a_tower() {
+        use crate::ways::WorldState;
+        let dir = std::env::var_os("CODEX_CARIA_PATHS").unwrap().into();
+        let tower = serde_json::json!([{"x":1833.0,"y":4405.0,"h":259.6}]);
+        let hub = live_walk("beast-door", dir, tower);
+        let observe = |flags: &[u32]| {
+            let mut s = WorldState::observed();
+            s.flags.extend(flags);
+            hub.observe_world(&hub.gate_watch().unwrap(), s);
+        };
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let mut step = |at: crate::paths::Point| {
+            hub.publish(walking_at(at));
+            path_step(&hub, &mut f, start);
+            hub.path_view().path.expect("a path").blocked
+        };
+        let (message, beast) = ([1813.07, 4407.06, 254.11], [1822.21, 4366.84, 258.31]);
+        let says = |b: &Option<crate::ways::Blocked>| b.as_ref().map(|b| (b.id, b.at));
+        observe(&[]);
+        let b = step([1740.7, 4434.6, 240.1]);
+        assert_eq!(says(&b), Some((1035471210, message)));
+        let asked = hub.gate_watch().unwrap().flags.clone();
+        for flag in [1035472211, 1035470200, 1035470201, 1035470202] {
+            assert!(asked.contains(&flag), "{flag}");
+        }
+        observe(&[1035472211]);
+        let b = step([1812.0, 4407.0, 254.0]);
+        assert_eq!(says(&b), Some((1035471210, beast)));
+        assert_eq!(b.unwrap().text(Some(3.0)), "Hit the wise beast here.");
+        observe(&[1035472211, 1035470202]);
+        let b = step([1822.0, 4369.0, 257.8]);
+        assert!(says(&b).is_some_and(|b| b.0 == 1035471210 && b.1 != beast));
+        observe(&[1035470200, 1035470201, 1035470202, 1035470215]);
+        assert!(step([1822.0, 4369.0, 257.8]).is_none());
+    }
+
+    // Reproduce the Academy lift snapshots. Only aggregate counts, control
+    // instructions and the transition times survive in the log. Reconstruct
+    // the two platform bits from the instructions, padding with inert flags.
+    // Run against a copy of the installed graph with CODEX_ACADEMY_PATHS.
+    #[test]
+    fn academy_lift_replay() {
+        use crate::ways::WorldState;
+        let dir=std::env::var_os("CODEX_ACADEMY_PATHS").map(PathBuf::from).unwrap_or_else(||{
+            let dir=test_dir("academy-lift-graph");
+            let mut b=crate::paths::GraphBuilder::default();
+            for h in [321.5,360.5] {
+                for n in 0..=24{
+                    let i=b.add_node([1808.75,4796.75+5.*n as f32,h]);
+                    if n!=0{b.add_two_way(i-1,i);}
+                }
+            }
+            std::fs::write(dir.join("overworld.bin"),b.finish(MapName::Overworld).to_bytes()).unwrap();
+            std::fs::write(dir.join("links.json"),r#"[{
+                "kind":"lift","entity":14001511,"two_way":true,
+                "from":{"map":"overworld","at":[1808.7051,4796.669,359.777]},
+                "to":{"map":"overworld","at":[1808.7051,4796.669,320.287]},
+                "gate":{"kind":"lift","source":"platform","id":14001511,"flags":[],"at":[1808.7051,4796.669,359.777],
+                    "lift":{"platform":14001510,"position":14000510,"moving":14000512,
+                        "upper":[1802.4785,4800.574,360.577],"lower":[1814.7129,4792.5986,321.58615]}}
+            }]"#).unwrap();
+            dir
+        });
+        let target = if std::env::var_os("CODEX_ACADEMY_PATHS").is_some() {
+            serde_json::json!([{"x":1780.4,"y":4904.6,"h":372.6}])
+        } else {
+            serde_json::json!([{"x":1808.75,"y":4906.75,"h":360.5}])
+        };
+        let hub = live_walk("academy-lift", dir, target);
+        let watch = hub.gate_watch().unwrap();
+        let observe = |count: u32, upper: bool, moving: bool| {
+            let mut s = WorldState::observed();
+            if upper {
+                s.flags.insert(14000510);
+            }
+            if moving {
+                s.flags.insert(14000512);
+            }
+            s.flags.extend(1..=count - s.flags.len() as u32);
+            assert_eq!(s.flags.len(), count as usize);
+            hub.observe_world(&watch, s);
+        };
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let step = |f: &mut Follower, p: &Position| {
+            hub.publish(p.clone());
+            path_step(&hub, f, start);
+            hub.update_guide(p);
+        };
+        let top = walking_at([1808.7, 4796.7, 360.5]);
+        let bottom = walking_at([1808.7, 4796.7, 321.5]);
+        observe(56, true, false);
+        step(&mut f, &top);
+        let first = check_line(&hub, &top);
+        for count in [58, 57] {
+            observe(count, true, false);
+            check_line(&hub, &top);
+            step(&mut f, &top);
+            assert_eq!(check_line(&hub, &top).path_local, first.path_local);
+        }
+        hub.observe_world(&watch, WorldState::default());
+        assert!(hub.guide_frame().unwrap().target.is_none());
+        path_step(&hub, &mut f, start);
+        for (count, upper, moving) in [(57, true, false), (57, false, true), (56, false, false)] {
+            observe(count, upper, moving);
+            step(&mut f, &bottom);
+            let p = hub.path_view().path.unwrap();
+            if upper || moving {
+                let b = p.blocked.unwrap();
+                assert_eq!(b.id, 14001511);
+                let t = hub.guide_frame().unwrap().target.unwrap();
+                assert!(!t.lift_exit);
+                let player = hub
+                    .guide
+                    .lock()
+                    .unwrap()
+                    .mapper
+                    .to_local(
+                        crate::coords::BlockId::parse(&bottom.frame).unwrap(),
+                        &bottom.global.unwrap(),
+                    )
+                    .unwrap();
+                let shapes = guide::drawn(&t, player, &GuideSettings::default(), true);
+                if moving {
+                    assert!(b.says.contains("Wait"), "{b:?}");
+                    assert_eq!(t.stop, Some(guide::Cue::Break));
+                    assert!(shapes.is_empty());
+                } else if b.action.as_ref().and_then(|a| a.control) == Some(b.at) {
+                    assert_eq!(t.stop, Some(guide::Cue::Control));
+                    assert!(t.control_local.is_some() && shapes.is_empty());
+                } else {
+                    assert!(std::env::var_os("CODEX_ACADEMY_PATHS").is_none(), "{b:?}");
+                }
+            } else {
+                assert_eq!(p.via[0].kind, "lift");
+            }
+        }
+        let landing = check_line(&hub, &bottom);
+        assert!(landing.lift_exit);
+        observe(58, true, true);
+        check_line(&hub, &bottom);
+        assert!(hub.path_view().path.is_none()); // no permission to board
+        // In the middle, and at the platform's far corner.
+        for [x, y, h] in [
+            [1808.7, 4796.7, 322.],
+            [1808.7, 4796.7, 330.],
+            [1802.5, 4803., 335.],
+            [1802.5, 4803., 340.],
+            [1814.9, 4790.6, 350.],
+            [1808.7, 4796.7, 358.],
+        ] {
+            let p = walking_at([x, y, h]);
+            step(&mut f, &p);
+            assert!(hub.path_view().path.is_none(), "searched from {x} {y} {h}");
+            let ride = check_line(&hub, &p);
+            assert!(ride.lift_exit);
+            assert!(
+                guide::drawn(&ride, ride.path_local[0], &GuideSettings::default(), true).is_empty()
+            );
+            assert_eq!(ride.path_local, landing.path_local);
+            assert!(ride.path_local[0][1] > 355.);
+        }
+        observe(57, true, false);
+        check_line(&hub, &top);
+        step(&mut f, &top);
+        let after = check_line(&hub, &top);
+        assert!(!after.lift_exit && after.path_local.len() >= 2);
+        assert_eq!(after.path_local.last(), landing.path_local.last());
+        assert!(hub.path_view().path.unwrap().via.is_empty());
+    }
+
+    /// From the Academy staircase to the Spellproof Dried Liver, above
+    /// Crystal Cave. The same fog must still close the cave's own path.
+    #[test]
+    #[ignore = "requires the rebuilt Academy graph in CODEX_ACADEMY_PATHS"]
+    fn academy_crystal_cave_fog_replay() {
+        let dir = PathBuf::from(std::env::var_os("CODEX_ACADEMY_PATHS").unwrap());
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(dir.clone()));
+        let graph = graphs.raw(MapName::Overworld, &|_| {}).unwrap();
+        let cave = graph.dungeon("m31_06").unwrap();
+        let gates = graph.gates();
+        let edges: Vec<_> = gates
+            .edges
+            .iter()
+            .filter(|&&(_, _, k)| gates.gates[k as usize].id == 31061801)
+            .collect();
+        assert_eq!(edges.len(), 2);
+        let mut world = crate::ways::WorldState::observed();
+        let closed = graph.with_state(&world).unwrap();
+        for &&(a, b, _) in &edges {
+            assert!((cave.range[0]..cave.range[1]).contains(&a));
+            assert!(graph.edges(a).contains(&b));
+            assert!(!closed.edges(a).contains(&b));
+        }
+        let hub = live_walk(
+            "academy-fog",
+            dir,
+            serde_json::json!([{"x":1818.2,"y":4880.2,"h":356.}]),
+        );
+        let watch = hub.gate_watch().unwrap();
+        let p = walking_at([1859.5, 4855., 348.5]);
+        hub.publish(p);
+        hub.observe_world(&watch, world.clone());
+        let mut f = Follower::default();
+        let start = Instant::now();
+        path_step(&hub, &mut f, start);
+        let path = hub.path_view().path.unwrap();
+        assert!(path.found && path.blocked.is_none() && path.points.len() > 4);
+        world.flags.insert(31060800);
+        let cleared = graph.with_state(&world).unwrap();
+        for &(a, b, _) in edges {
+            assert!(cleared.edges(a).contains(&b));
+        }
+        hub.observe_world(&watch, world);
+        path_step(&hub, &mut f, start);
+        let open = hub.path_view().path.unwrap();
+        assert_eq!(open.points, path.points);
+    }
+
+    /// The first leg is still reachable when a later connection is closed.
+    /// The recorded mounting sample has no position, so use the start node
+    /// reproducing the 25-point, 180 m approach. The bridge position is
+    /// mapped from the tracker frame after the jump.
+    #[test]
+    #[ignore = "requires the Academy graph in CODEX_ACADEMY_PATHS"]
+    fn academy_spring_then_grand_lift() {
+        let dir = PathBuf::from(std::env::var_os("CODEX_ACADEMY_PATHS").unwrap());
+        let hub = live_walk(
+            "academy-spring",
+            dir,
+            serde_json::json!([{"x":3831.2,"y":3723.9,"h":802.8}]),
+        );
+        let w = hub.gate_watch().unwrap();
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let approach = walking_at([2301., 4460.75, 241.5]);
+        let bridge = walking_at([2089.904, 4325.586, 323.454]);
+        for (i, (p, mounted)) in [
+            (&approach, false),
+            (&approach, true),
+            (&approach, false),
+            (&approach, true),
+            (&bridge, true),
+            (&bridge, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hub.publish(p.clone());
+            let mut s = crate::ways::WorldState::observed();
+            s.mounted = Some(mounted);
+            s.count_item(crate::paths::asks::WHISTLE, 1);
+            hub.observe_world(&w, s);
+            if i != 0 && i != 4 {
+                assert!(hub.path_view().path.unwrap().found);
+                check_line(&hub, p);
+            }
+            path_step(&hub, &mut f, start);
+            hub.update_guide(p);
+            let t = check_line(&hub, p);
+            let walk = hub.path_view().path.unwrap();
+            let b = walk.blocked.unwrap();
+            if i < 4 {
+                let m = crate::paths::length(&walk.points);
+                assert!((170. ..190.).contains(&m), "{m}");
+                if mounted {
+                    assert_eq!(walk.via.len(), 1);
+                    assert_eq!(walk.via[0].kind, "spring");
+                    assert_eq!(walk.parts.len(), 2);
+                    assert_eq!(b.id, 1038501500);
+                    assert_eq!(t.stop, Some(guide::Cue::Up));
+                } else {
+                    assert_eq!(walk.via[0].stance, Some(crate::ways::actions::MOUNT));
+                }
+            } else {
+                assert_eq!(b.id, 1038501500);
+                // Without the medallion there is nothing to do there.
+                assert!(b.stance.is_none() && !b.go_only);
+            }
+        }
+    }
+
+    /// Finding 13: the owner's ride to the Cemetery Shade in the Caelid
+    /// Catacombs. The path leads to the door and stays there, mounted or
+    /// not, until the door is open, then on to the lever inside.
+    #[test]
+    #[ignore = "set CODEX_SHADE_PATHS to a paths directory beside items.json"]
+    fn caelid_catacombs_door_replay() {
+        let dir = PathBuf::from(std::env::var_os("CODEX_SHADE_PATHS").unwrap());
+        let hub = live_walk(
+            "shade",
+            dir,
+            serde_json::json!([{"name":"Cemetery Shade","x":5373.7,"y":7038.0,"h":24.2,"dungeon":"m30_15"}]),
+        );
+        let w = hub.gate_watch().unwrap();
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let world = |mounted, flags: &[u32]| {
+            let mut s = crate::ways::WorldState::observed();
+            s.mounted = Some(mounted);
+            s.flags.extend(flags);
+            hub.observe_world(&w, s);
+        };
+        let step = |f: &mut Follower, at: [f32; 3]| {
+            let p = walking_at(at);
+            hub.publish(p.clone());
+            path_step(&hub, f, start);
+            hub.update_guide(&p);
+            let path = hub.path_view().path.unwrap();
+            let t = hub.guide_frame().unwrap().target.unwrap();
+            (path, t.closed.clone().unwrap_or_default())
+        };
+        let door = [5341.5, 7229., 54.5];
+        // On the ground just before it.
+        let at_door = |p: &crate::navigate::PathInfo| {
+            let end = p.points.last().unwrap();
+            let off = (end[0] - door[0]).hypot(end[1] - door[1]);
+            assert!(off < 2.5 && (end[2] - door[2]).abs() < 1., "{end:?}");
+        };
+        let far = "Ride to the door of Caelid Catacombs.";
+        for mounted in [false, true] {
+            world(mounted, &[]);
+            for at in [[5340., 7225., 126.], [5354.2, 7208.6, 126.7]] {
+                let (p, says) = step(&mut f, at);
+                assert!(p.found && p.ends_off_m.is_none() && !p.ends_short);
+                at_door(&p);
+                assert_eq!(p.blocked.unwrap().id, 1048363600);
+                assert_eq!(
+                    says,
+                    if mounted {
+                        far
+                    } else {
+                        "Go to the door of Caelid Catacombs."
+                    }
+                );
+            }
+        }
+        // Down the whole way, with a jump off every tenth point.
+        let ride = hub.path_view().path.unwrap().points;
+        for (i, &q) in ride.iter().enumerate() {
+            let up = if i % 10 == 5 { 7. } else { 0. };
+            let (p, says) = step(&mut f, [q[0], q[1], q[2] + up]);
+            assert!(p.found, "{i} {q:?}");
+            at_door(&p);
+            let rest = crate::navigate::rest_of(&p.points, q, true).unwrap();
+            let near = "Dismount first. Open the door";
+            assert_eq!(says, if rest > 15. { far } else { near }, "{i} {rest}");
+        }
+        // Beside the line and over it: where a search finds no ground or no
+        // way (119 of these spots), the line stays.
+        let mut lost = 0;
+        let clock = std::cell::Cell::new(start);
+        for q in ride.windows(2) {
+            for k in 0..4 {
+                let at = |x: f32, y: f32, h: f32| -> [f32; 3] {
+                    let o = [x, y, h];
+                    std::array::from_fn(|i| q[0][i] + k as f32 / 4. * (q[1][i] - q[0][i]) + o[i])
+                };
+                // On the door itself no line is left to keep.
+                let here = at(0., 0., 0.);
+                if (here[0] - door[0]).hypot(here[1] - door[1]) < 3. {
+                    continue;
+                }
+                for o in [
+                    [0., 0., 6.],
+                    [10., 0., 0.],
+                    [-10., 0., 0.],
+                    [0., 10., 0.],
+                    [0., -10., 0.],
+                ] {
+                    // A follower of its own starts from the line.
+                    let mut f = Follower::default();
+                    for at in [at(0., 0., 0.), at(o[0], o[1], o[2])] {
+                        clock.set(clock.get() - Duration::from_secs(10));
+                        hub.publish(walking_at(at));
+                        path_step(&hub, &mut f, clock.get());
+                        let p = hub.path_view().path.unwrap();
+                        assert!(p.found, "{at:?} {:?}", p.reason);
+                    }
+                    lost += usize::from(f.kept_a_line());
+                }
+            }
+        }
+        assert!(lost > 20, "{lost}");
+        let (mounted, _) = step(&mut f, door);
+        at_door(&mounted);
+        world(false, &[]);
+        let (p, says) = step(&mut f, door);
+        at_door(&p);
+        assert_eq!(says, "Open the door");
+        // The door opens: on to the lever, not to the gate it opens.
+        world(false, &[1048368600]);
+        for at in [door, [5337., 7225., 54.5]] {
+            let (p, says) = step(&mut f, at);
+            let b = p.blocked.unwrap();
+            let [x, y, h] = b.lever.unwrap();
+            let end = p.points.last().unwrap();
+            assert_eq!(b.id, 30151540);
+            assert!((end[0] - x).hypot(end[1] - y) < 3. && (end[2] - h).abs() < 1.);
+            assert_eq!(says, "Go to the lever.");
+        }
+        let (_, says) = step(&mut f, [5321., 7096.5, 29.25]);
+        assert_eq!(says, "Pull the lever before crossing");
+    }
+
+    /// A hill at height 60 over a small dungeon at 10, whose door stands
+    /// at the hill's foot (finding 13).
+    #[test]
+    fn a_path_stays_at_a_dungeons_shut_door_and_over_a_jump() {
+        use crate::ways::{Gate, GateKind, GateTable, WorldState};
+        let root = test_dir("dungeon-door-graph");
+        let dir = root.join("paths");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = crate::paths::GraphBuilder::default();
+        // The hill (0..=20), its slope and foot (21..=40), the dungeon.
+        for i in 0..=20 {
+            b.add_node([1000. + 5. * i as f32, 1000., 60.]);
+        }
+        for i in 1..=20 {
+            b.add_node([1100., 1000. + 5. * i as f32, 60. - 2.5 * i as f32]);
+        }
+        for i in 0..20 {
+            b.add_node([1095. - 5. * i as f32, 1100. - 5. * i as f32, 10.]);
+        }
+        for i in 1..61 {
+            b.add_two_way(i - 1, i);
+        }
+        let mut door = Gate::transition(GateKind::OneWay, 7, [1097.5, 1097.5, 10.], String::new());
+        door.flags = vec![7];
+        door.front = Some([std::f32::consts::FRAC_1_SQRT_2; 2]);
+        b.set_gates(GateTable {
+            edges: vec![(40, 41, 0), (41, 40, 0)],
+            gates: vec![door],
+            nodes: vec![],
+        });
+        std::fs::write(
+            dir.join("overworld.bin"),
+            b.finish(MapName::Overworld).to_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("paths.json"),
+            r#"{"maps":{"overworld":{"legacy":{"m30_15_00_00":[41,61]}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"dungeons":[{"id":"m30_15","name":"Test Catacombs","map":"overworld","x":1096,"y":1096,"h":10}]}"#,
+        )
+        .unwrap();
+        let hub = live_walk(
+            "dungeon-door",
+            dir,
+            serde_json::json!([{"x":1000,"y":1005,"h":10,"dungeon":"m30_15"}]),
+        );
+        let w = hub.gate_watch().unwrap();
+        let mut f = Follower::default();
+        let start = Instant::now();
+        let mut world = WorldState::observed();
+        world.mounted = Some(true);
+        hub.observe_world(&w, world.clone());
+        let step = |f: &mut Follower, at: [f32; 3], s: u64| {
+            let p = walking_at(at);
+            hub.publish(p.clone());
+            path_step(&hub, f, start - Duration::from_secs(s));
+            hub.update_guide(&p);
+            let path = hub.path_view().path.unwrap();
+            let t = hub.guide_frame().unwrap().target;
+            (path, t.and_then(|t| t.closed.clone()).unwrap_or_default())
+        };
+        let foot = [1100., 1100., 10.];
+        let (first, says) = step(&mut f, [1050., 1000., 60.], 0);
+        assert_eq!(first.points.last(), Some(&foot));
+        assert_eq!(first.blocked.as_ref().unwrap().id, 7);
+        assert_eq!(says, "Ride to the door of Test Catacombs.");
+        // High over the hill: no ground there, yet the line stays.
+        let searches = f.searches;
+        let (jump, _) = step(&mut f, [1055., 1000., 67.], 10);
+        assert!(f.searches > searches);
+        assert_eq!(jump, first);
+        // Back on the ground it is followed as before.
+        assert_eq!(step(&mut f, [1060., 1000., 60.], 20).0, first);
+        // Far from it the old line is no help.
+        assert!(!step(&mut f, [1300., 1000., 60.], 30).0.found);
+        let (_, says) = step(&mut f, [1100., 1090., 15.], 40);
+        assert_eq!(says, "Dismount first. Open the door");
+        world.mounted = Some(false);
+        hub.observe_world(&w, world.clone());
+        let (p, says) = step(&mut f, foot, 50);
+        assert_eq!(
+            (p.points.last(), says.as_str()),
+            (Some(&foot), "Open the door")
+        );
+        world.flags.insert(7);
+        hub.observe_world(&w, world);
+        let (p, _) = step(&mut f, foot, 60);
+        assert!(p.blocked.is_none() && p.entrance.is_none());
+        assert_eq!(p.points.last(), Some(&[1000., 1005., 10.]));
+    }
+
+    #[test]
+    fn live_paths_wait_for_a_current_snapshot_and_expire_on_player_loss() {
+        use crate::ways::WorldState;
+        let hub = Hub::default();
+        let map = MapName::Overworld;
+        let dir = path_graph_dir("world-snapshot");
+        let install = || {
+            hub.set_live_paths(
+                PathsStatus {
+                    state: MapState::Ready,
+                    maps: vec![map],
+                    ..Default::default()
+                },
+                dir.clone(),
+            )
+        };
+        install();
+        let stale = hub.gate_watch().unwrap();
+        assert!(hub.graph(map).0.is_none());
+        assert!(hub.world().is_none());
+        assert!(hub.path_view().world_epoch % 2 == 1);
+        install();
+        hub.observe_world(&stale, WorldState::fresh());
+        assert!(!hub.take_world_state());
+        assert!(hub.graph(map).0.is_none());
+        let watch = hub.gate_watch().unwrap();
+        hub.observe_world(&watch, WorldState::fresh());
+        assert!(hub.graph(map).0.is_none());
+        assert!(hub.take_world_state());
+        assert!(hub.world_state().known);
+        assert!(hub.graph(map).0.is_some());
+        let first = hub.path_view().world_epoch;
+        hub.observe_world(&watch, WorldState::fresh());
+        assert!(!hub.take_world_state());
+        assert_eq!(hub.path_view().world_epoch, first);
+        hub.observe_world(&watch, WorldState::default());
+        assert!(hub.graph(map).0.is_none());
+        assert!(!hub.world_state().known);
+        assert!(hub.take_world_state());
+        assert!(hub.graph(map).0.is_none());
+        hub.observe_world(&watch, WorldState::read([1], []));
+        hub.observe_world(&watch, WorldState::read([2], []));
+        assert!(hub.take_world_state());
+        assert_eq!(hub.world_state(), WorldState::read([2], []));
+        assert!(hub.path_view().world_epoch > first);
+        let preview = Hub::default();
+        preview.set_paths(Default::default(), Some(dir.clone()));
+        assert!(preview.graph(map).0.is_some());
+    }
+
     fn on_overworld(x: f32, y: f32) -> Position {
         let mut p = Position::with_status(Status::Tracking, 1);
         p.map = Some(MapPoint {
@@ -4709,6 +8889,50 @@ mod tests {
         onward_step(&hub, Here::of(&near).as_ref());
         hub.update_guide(&near);
         assert_eq!(target(&hub).onward_legs.len(), 1);
+    }
+
+    #[test]
+    fn a_report_is_shown_then_saved_as_shown() {
+        let hub = Hub::new();
+        hub.attach_store(store("report"));
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        assert_eq!(call(addr, "GET", "/api/report", "").0, 404);
+        let dir = path_graph_dir("report-files");
+        let log = dir.join("a.log");
+        std::fs::write(&log, "[1] Wayfarer’s Codex 1 loaded\n[2] at /home/jo/x\n").unwrap();
+        hub.set_problem_report(crate::report::Source {
+            log: log.clone(),
+            mod_dir: dir.clone(),
+            data_dir: dir.clone(),
+            version: "1.2.3",
+        });
+        assert_eq!(call(addr, "POST", "/api/report", "{}").0, 404);
+        hub.publish(pos(5.0));
+        let (st, v) = call(addr, "GET", "/api/report", "");
+        let text = v["text"].as_str().unwrap();
+        assert_eq!(st, 200);
+        assert!(text.starts_with("Wayfarer’s Codex 1.2.3 ("), "{text}");
+        assert!(
+            text.contains("Position: {") && text.contains("Path: {"),
+            "{text}"
+        );
+        assert!(text.contains("at /home/<user>/x"), "{text}");
+        // Saved as it was shown, whatever happened since.
+        std::fs::write(&log, "other").unwrap();
+        let (st, saved) = call(addr, "POST", "/api/report", r#"{"note":" up a wall "}"#);
+        assert_eq!(st, 200, "{saved}");
+        let file = std::fs::read_to_string(saved["file"].as_str().unwrap()).unwrap();
+        assert_eq!(file, format!("What happened: up a wall\n\n{text}"));
+        let place =
+            serde_json::json!({ "map": { "name": "dlc", "x": 10.4, "y": 20.6 }, "block": "m20" });
+        assert_eq!(
+            report_place(&place, Some("Grace")),
+            "dlc 10, 21, m20; next waypoint: Grace"
+        );
+        assert_eq!(
+            report_place(&serde_json::Value::Null, None),
+            "no live position"
+        );
     }
 
     #[test]
@@ -4853,6 +9077,139 @@ mod tests {
         assert_eq!(code, 200, "{i}");
         assert_eq!(i["at"], 2);
         assert_eq!(i["from"], "player");
+        // Travel (stage 60): a lit grace at the far corner. Asked for, the
+        // leg there travels and the walk-only length comes along; not
+        // asked for (old pages), the answer is as before.
+        hub.set_places(PlacesData {
+            list: Some(Arc::new(
+                br#"{"places":[{"id":"b42","kind":"boss","flags":[530042],"dungeon":"m30_42"},
+                    {"id":"g42","kind":"grace","map":"overworld","x":1200,"y":1000,"flags":[71042]},
+                    {"id":"g43","kind":"grace","map":"overworld","x":1000,"y":1000,"flags":[71043],"dungeon":"m30_00"}]}"#
+                    .to_vec(),
+            )),
+            ..Default::default()
+        });
+        hub.set_picked(vec![71042, 71043]);
+        let far = r#"{"from":{"map":"overworld","x":1000,"y":1200},"points":[{"x":1200,"y":1000}]"#;
+        let (code, o) = call(
+            addr,
+            "POST",
+            "/api/path/order",
+            &format!(r#"{far},"travel":true}}"#),
+        );
+        assert_eq!(code, 200, "{o}");
+        assert_eq!(o["steps"][0]["warp"]["grace"], 42, "{o}");
+        assert!(
+            o["walk_only_m"].as_f64().unwrap() > o["length_m"].as_f64().unwrap()
+                && o["travel_m"].as_f64() == Some(crate::order::WARP_M as f64),
+            "{o}"
+        );
+        let (_, o) = call(addr, "POST", "/api/path/order", &format!("{far}}}"));
+        assert!(
+            o["steps"][0].get("warp").is_none() && o.get("walk_only_m").is_none(),
+            "{o}"
+        );
+        // Add all can start from a dungeon point instead of the live player.
+        // A lit destination does not allow leaving while the boss lives.
+        for beaten in [false, true] {
+            if beaten {
+                hub.set_picked(vec![71042, 71043, 530042]);
+            }
+            let (code, route) = call(
+                addr,
+                "POST",
+                "/api/path/order",
+                r#"{"travel":true,
+                "from":{"map":"overworld","x":1000,"y":1200,"dungeon":"m30_42"},
+                "points":[{"x":1200,"y":1000}]}"#,
+            );
+            assert_eq!(code, 200);
+            assert_eq!(route["steps"][0].get("warp").is_some(), beaten, "{route}");
+        }
+        hub.set_picked(vec![71042, 71043]);
+        // A single new waypoint (stage 62): with travel, the leg to it
+        // travels too; without (old pages), the answer is as before.
+        let ins = r#"{"from":{"map":"overworld","x":1000,"y":1200},"points":[{"x":1000,"y":1150}],
+            "insert":{"x":1200,"y":1000}"#;
+        let (code, i) = call(
+            addr,
+            "POST",
+            "/api/path/order",
+            &format!(r#"{ins},"travel":true}}"#),
+        );
+        assert_eq!(code, 200, "{i}");
+        assert_eq!(
+            (&i["at"], &i["travel_in"]["grace"]),
+            (&serde_json::json!(1), &serde_json::json!(42)),
+            "{i}"
+        );
+        let (_, plain) = call(addr, "POST", "/api/path/order", &format!("{ins}}}"));
+        assert_eq!(plain["at"], 1);
+        assert!(
+            plain.get("travel_in").is_none() && plain["added_m"].as_f64() > i["added_m"].as_f64(),
+            "{plain}"
+        );
+        hub.set_picked(vec![71043]);
+        let (code, later) = call(
+            addr,
+            "POST",
+            "/api/path/order",
+            r#"{"travel":true,"from":{"map":"overworld","x":1200,"y":1000},
+            "points":[{"x":1000,"y":1200},{"x":1200,"y":1000}],
+            "insert":{"x":1200,"y":1000,"grace":71042}}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(later["at"], 0, "{later}");
+        assert_eq!(later["travel_later"][0][0], 1, "{later}");
+        assert_eq!(later["travel_later"][0][1]["grace"], 42, "{later}");
+        hub.set_picked(vec![71042, 71043]);
+        // A point on a small dungeon's living boss (at its spot in there)
+        // beats it: travel out of that dungeon is free after that point.
+        // With a second living boss not among the points, it is not.
+        hub.set_places(PlacesData {
+            list: Some(Arc::new(
+                br#"{"places":[{"id":"b1","kind":"boss","map":"overworld","x":10,"y":10,"flags":[530000],
+                        "dungeon":"m30_00","inner":[1500.5,1500.5,3]},
+                    {"id":"b2","kind":"boss","map":"overworld","x":10,"y":10,"flags":[531000],
+                        "dungeon":"m31_00","inner":[1600,1600,3]},
+                    {"id":"b3","kind":"boss","map":"overworld","x":10,"y":10,"flags":[531001],
+                        "dungeon":"m31_00","inner":[1700,1700,3]},
+                    {"id":"g300000","kind":"grace","map":"overworld","x":10,"y":10,"h":5,"flags":[73000],
+                        "dungeon":"m30_00","inner":[1450,1450,2]},
+                    {"id":"g310000","kind":"grace","map":"overworld","x":10,"y":10,"flags":[73100],
+                        "dungeon":"m31_00"}]}"#
+                    .to_vec(),
+            )),
+            ..Default::default()
+        });
+        let points: Vec<OrderPoint> = serde_json::from_str(
+            r#"[{"x":1400,"y":1400,"dungeon":"m30_00"},{"x":1500.5,"y":1500.5,"h":3,"dungeon":"m30_00"},
+                {"x":1500.5,"y":1500.5},{"x":1600,"y":1600,"dungeon":"m31_00"}]"#,
+        )
+        .unwrap();
+        let w = order_warps(&hub, &points, false);
+        assert_eq!(
+            w.boss_alive,
+            vec!["m30_00".to_string(), "m31_00".to_string()]
+        );
+        assert_eq!(w.beaten_at, vec![("m30_00".to_string(), vec![1])]);
+        // The lit grace inside a small dungeon whose boss lives is a travel
+        // target (the game travels there, stage 62), at its spot in there;
+        // one without a known spot is left out.
+        hub.set_picked(vec![73000, 73100]);
+        let w = order_warps(&hub, &points, false);
+        assert_eq!(
+            w.graces,
+            vec![crate::order::WarpGrace {
+                id: 300000,
+                map: crate::coords::MapName::Overworld,
+                x: 1450.0,
+                y: 1450.0,
+                h: Some(2.0),
+                lit_at: None,
+            }]
+        );
+        assert_eq!(w.boss_alive.len(), 2);
         // Too many, bad points, the wrong method.
         let many: Vec<String> = (0..=crate::order::MAX_ORDER_POINTS)
             .map(|k| format!(r#"{{"x":{},"y":1000}}"#, 1000 + k))
@@ -5744,6 +10101,10 @@ mod tests {
         }
     }
 
+    /// How long a test waits for what has to come before it says that it
+    /// hangs. No measure of speed: a busy computer takes its time.
+    const HANGS: Duration = Duration::from_secs(60);
+
     /// Reads `(event, data)` pairs from an event stream until `stop` says so.
     fn read_events(
         reader: &mut BufReader<TcpStream>,
@@ -5751,7 +10112,7 @@ mod tests {
     ) -> Vec<(String, serde_json::Value)> {
         let mut out = Vec::new();
         let mut event = String::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HANGS;
         while Instant::now() < deadline {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -5891,7 +10252,7 @@ mod tests {
         let host = format!("localhost:{}", addr.port());
         let json = |path: &str| json_body(&get(addr, path, &host));
         let wait = |path: &str, f: &dyn Fn(&serde_json::Value) -> bool| {
-            let end = Instant::now() + Duration::from_secs(4);
+            let end = Instant::now() + HANGS;
             while Instant::now() < end {
                 if f(&json(path)) {
                     return true;
@@ -5932,11 +10293,22 @@ mod tests {
             let mut p = at_px(MapName::Overworld, 1000.0 + i as f32 * 0.5, 1000.0);
             p.unix_ms = t0 + i * 100;
             hub.publish(p);
-            std::thread::sleep(Duration::from_millis(3));
+            // The next one only once this one is in: a position that comes
+            // too soon takes the place of the one before, and a gap of 2 s
+            // in the walk is not counted.
+            let read = || {
+                let l = hub.logbook.lock().unwrap();
+                l.recorder.as_ref().and_then(|r| r.last_read())
+            };
+            let end = Instant::now() + HANGS;
+            while read() != Some(t0 + i * 100) {
+                assert!(Instant::now() < end, "position {i} is not read");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         assert!(wait("/api/logbook", &|v| v["totals"]["walked_m"]
             .as_f64()
-            .is_some_and(|m| m >= 25.0)));
+            .is_some_and(|m| m >= 29.0)));
         let v = json("/api/logbook");
         assert_eq!(v["character"]["key"], who.key.as_str());
         assert_eq!(v["character"]["name"], "Tester");
@@ -6113,7 +10485,7 @@ mod tests {
         let host = format!("localhost:{}", addr.port());
         let view = || json_body(&get(addr, "/api/explored", &host));
         let wait = |f: &dyn Fn(&serde_json::Value) -> bool| {
-            let end = Instant::now() + Duration::from_secs(3);
+            let end = Instant::now() + HANGS;
             while Instant::now() < end {
                 if f(&view()) {
                     return true;
@@ -6295,6 +10667,80 @@ mod tests {
         assert_eq!(diff(&[1, 2, 3], &[2, 4]), (vec![4], vec![1, 3]));
     }
 
+    /// The items' gates over the event stream: the older stops of the route
+    /// followed come with their items' flags, by the banner's own lookup,
+    /// and nothing is known of a load until its pickups are read, also
+    /// when they are the same as the last character's.
+    #[test]
+    fn the_gates_are_told_per_load_and_name_the_older_stops_items() {
+        let hub = Hub::new();
+        hub.attach_store(store("gates-stream"));
+        let item = |name: &str| serde_json::json!([{"name": name, "n": 1, "id": 1, "t": 1}]);
+        let open = |x: f32| serde_json::json!({"map": "overworld", "x": x, "y": 200.0, "h": 5.0});
+        let list = serde_json::json!({
+            "gates": [{"id": "key", "kind": "lock", "says": "Sealed", "how": "Sealed.", "flags": [[90]]}],
+            "entries": [
+                {"flag": 1, "items": item("Memory Stone"), "places": [open(100.)], "gates": ["key"]},
+                {"flag": 2, "items": item("Crystal Staff"), "gates": ["key"],
+                 "places": [{"dungeon": "m31_06", "inner": [50.0, 60.0, 7.0]}]},
+                {"flag": 3, "items": item("Hood"), "places": [open(300.)], "gates": ["key"]},
+                {"flag": 4, "items": item("Robe"), "places": [open(300.)], "gates": ["key"]}]});
+        let status = ItemsStatus::new(ItemsState::Ready);
+        hub.set_items(status, Some(Arc::new(list.to_string().into_bytes())));
+        let id = hub
+            .with_store(|s| {
+                // Unnamed (spoiler-free), in a small dungeon, one of two on
+                // the spot, and one that names its item.
+                let new = serde_json::from_value(serde_json::json!({"name": "Old", "waypoints": [
+                    {"name": "Item", "x": 100.0, "y": 200.0, "h": 5.0},
+                    {"name": "Crystal Staff", "x": 50.0, "y": 60.0, "h": 7.0},
+                    {"name": "Item", "x": 300.0, "y": 200.0, "h": 5.0},
+                    {"name": "Robe", "x": 300.0, "y": 200.0, "h": 5.0, "items": [4]}]}))
+                .unwrap();
+                let r = s.create_route(&new).unwrap();
+                s.set_active(Some(&r.id)).unwrap();
+                r.id
+            })
+            .unwrap();
+        let watch = hub.item_gate_watch().unwrap();
+        let read = |hub: &Hub| hub.observe_item_gates(&watch, Some(Default::default()));
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        let host = format!("localhost:{}", addr.port());
+        write!(s, "GET /events HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(s);
+        let mut next = || {
+            let ev = read_events(&mut reader, |e, _| e == "gates");
+            let (name, told) = ev.last().unwrap();
+            assert_eq!(name, "gates", "nothing told");
+            told.clone()
+        };
+        assert_eq!(next()["known"], false);
+        // The gates are read, the pickups not yet.
+        read(&hub);
+        assert!(!hub.item_gate_state().known);
+        hub.set_picked(vec![1]);
+        let told = next();
+        assert_eq!(told["known"], true);
+        assert_eq!(told["route"], serde_json::json!(id));
+        assert_eq!(told["stops"], serde_json::json!({"1": [1], "2": [2]}));
+        // Another character: unknown until its own pickups are there, and
+        // told although they are the same.
+        hub.begin_load(None);
+        assert_eq!(next()["known"], false);
+        read(&hub);
+        assert!(!hub.item_gate_state().known);
+        let before = hub.revs();
+        hub.set_picked(vec![1]);
+        assert_ne!(before.items, hub.revs().items, "the streams are woken");
+        assert_eq!(next()["known"], true);
+        // The route is no longer followed: its stops go.
+        hub.with_store(|s| s.set_active(None)).unwrap().unwrap();
+        hub.data_changed();
+        assert!(next().get("stops").is_none());
+    }
+
     // --- LAN access ------------------------------------------------------------
 
     /// This machine's LAN address: connections to it come from a
@@ -6442,6 +10888,7 @@ mod tests {
         assert!(lan_req(lan, "GET", "/pair.js", "", "").ends_with("// pairing"));
         // Nothing else: no page, position, data, events, tiles or export.
         for path in [
+            "/api/walls",
             "/app.js",
             "/api/position",
             "/api/data",
@@ -6476,6 +10923,7 @@ mod tests {
             assert!(!out.contains("12.5") && !out.contains("Secret"), "{path}");
         }
         for (method, path, body) in [
+            ("POST", "/api/walls", r#"{"here":true}"#),
             ("POST", "/api/routes", r#"{"name":"x"}"#),
             ("DELETE", "/api/routes/secret-run", ""),
             ("POST", "/api/lan", r#"{"enabled":false}"#),
@@ -6504,10 +10952,10 @@ mod tests {
             (&false.into(), &false.into(), &true.into())
         );
         assert_eq!(s["peer"], lan.ip().to_string());
-        assert_eq!(
-            json_body(&get(local, "/api/session", "localhost"))["local"],
-            true
-        );
+        assert!(s["version"].is_null(), "no version for a stranger: {s}");
+        let pc = json_body(&get(local, "/api/session", "localhost"));
+        assert_eq!(pc["local"], true);
+        assert_eq!(pc["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(hub.with_store(|s| s.view().routes.len()), Some(1));
     }
 
@@ -6592,6 +11040,18 @@ mod tests {
         assert_eq!(
             (&s["access"], &s["local"], &s["device"]),
             (&true.into(), &false.into(), &"Android phone".into())
+        );
+        assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status(&lan_req(lan, "GET", "/api/walls", &cookie, "")), 200);
+        assert_eq!(
+            status(&lan_req(
+                lan,
+                "POST",
+                "/api/walls",
+                &cookie,
+                r#"{"here":true}"#
+            )),
+            409
         );
         // A cross-site write is still refused for a paired device.
         let out = send(
@@ -7008,14 +11468,29 @@ mod tests {
         let mut watch = crate::store::GraceWatch::default();
         let at = [3598.745, 6970.885];
         let next = |hub: &Hub| hub.with_store(|s| s.route("cave").unwrap().next).unwrap();
-        assert!(!observe_grace(&hub, &mut watch, at, MapName::Overworld, 6));
+        assert!(!observe_grace(
+            &hub,
+            &mut watch,
+            &hub.save_look(),
+            at,
+            MapName::Overworld,
+            6
+        ));
         hub.set_picked(vec![71000, 520330]);
-        assert!(!observe_grace(&hub, &mut watch, at, MapName::Overworld, 7));
+        assert!(!observe_grace(
+            &hub,
+            &mut watch,
+            &hub.save_look(),
+            at,
+            MapName::Overworld,
+            7
+        ));
         hub.set_picked(vec![73103, 71000, 520330]);
         // Far away (another character's save loaded elsewhere): not yet.
         assert!(!observe_grace(
             &hub,
             &mut watch,
+            &hub.save_look(),
             [5000.0, 5000.0],
             MapName::Overworld,
             8
@@ -7023,12 +11498,608 @@ mod tests {
         assert_eq!(next(&hub), Some(0));
         // That look forgot the unlit sighting: seen unlit again, then lit.
         hub.set_picked(vec![71000]);
-        assert!(!observe_grace(&hub, &mut watch, at, MapName::Overworld, 9));
+        assert!(!observe_grace(
+            &hub,
+            &mut watch,
+            &hub.save_look(),
+            at,
+            MapName::Overworld,
+            9
+        ));
         hub.set_picked(vec![71000, 73103]);
-        assert!(observe_grace(&hub, &mut watch, at, MapName::Overworld, 10));
+        assert!(observe_grace(
+            &hub,
+            &mut watch,
+            &hub.save_look(),
+            at,
+            MapName::Overworld,
+            10
+        ));
         assert_eq!(next(&hub), Some(1));
-        assert!(!observe_grace(&hub, &mut watch, at, MapName::Overworld, 11));
+        assert!(!observe_grace(
+            &hub,
+            &mut watch,
+            &hub.save_look(),
+            at,
+            MapName::Overworld,
+            11
+        ));
         assert_eq!(next(&hub), Some(1));
+    }
+
+    #[test]
+    fn the_routes_travel_ends_on_a_short_walk_not_a_short_line() {
+        // Stage 72, finding 27: the travel waits while the walk from the
+        // player is longer than the grace's (100 m), however near the
+        // straight line; it ends on a walk not longer; and while the walk
+        // is searched again the last answer holds (no flicker).
+        let hub = Hub::new();
+        hub.attach_store(store("guide-travel-walk"));
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-server-tests")
+            .join("guide-travel-walk");
+        hub.attach_guide(&dir);
+        // The game allows travel (finding 31: a refused travel walks).
+        hub.set_travel(Ok(()), None);
+        assert!(hub.try_set_travel_now(Now::default()));
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        assert!(hub.try_set_graces(vec![crate::guide::Grace {
+            id: 7,
+            map: MapName::Overworld,
+            x: 3691.0,
+            y: 7217.0,
+            h: None,
+            name: Some("Church".into()),
+            text_id: 0,
+            discovered: true,
+        }]));
+        let (code, r) = call(
+            addr,
+            "POST",
+            "/api/routes",
+            r#"{"name":"Walk","waypoints":[{"x":3691,"y":7157,"travel":{"grace":7,"foot_m":100,"after":0}}]}"#,
+        );
+        assert_eq!(code, 201, "{r}");
+        call(addr, "POST", "/api/active", r#"{"route":"walk"}"#);
+        let walk = |length_m: f32| crate::navigate::PathInfo {
+            walk_nodes: Default::default(),
+            target: crate::navigate::Target {
+                route: "walk".into(),
+                waypoint: 1,
+                name: String::new(),
+                map: MapName::Overworld,
+                x: 3691.0,
+                y: 7157.0,
+                h: None,
+                dungeon: None,
+            },
+            map: MapName::Overworld,
+            from: [3761.0, 7157.0],
+            found: true,
+            reason: None,
+            points: vec![[3761.0, 7157.0, 0.0], [3691.0, 7157.0, 0.0]],
+            parts: Vec::new(),
+            via: Vec::new(),
+            ends_off_m: None,
+            ends_short: false,
+            no_way_in: false,
+            entrance: None,
+            out: None,
+            length_m,
+            risk_m: 0.0,
+            straight_m: 70.0,
+            millis: 0.1,
+            seq: 1,
+            corner: None,
+            notes: Vec::new(),
+            blocked: None,
+            shorter_closed: None,
+            world_state: false,
+        };
+        let mut p = Position::with_status(Status::Tracking, 5);
+        p.frame = "m60_42_36_00".into();
+        p.global = Some(crate::coords::px_to_global(
+            MapName::Overworld,
+            [3761.0, 7157.0],
+            90.0,
+        ));
+        p.map = Some(MapPoint {
+            name: MapName::Overworld,
+            x: 3761.0,
+            y: 7157.0,
+            live: true,
+        });
+        let waits = |path: Option<crate::navigate::PathInfo>| {
+            hub.set_path(path);
+            hub.update_guide(&p);
+            hub.guide_frame()
+                .and_then(|f| f.target)
+                .unwrap()
+                .travel_offered()
+                .is_some()
+        };
+        // 70 m straight, 60 m from the grace: by the line alone it waits.
+        assert!(waits(None));
+        // A 90 m walk is not longer than the grace's: the walk is led, and
+        // stays led while it is searched again.
+        assert!(!waits(Some(walk(90.0))));
+        assert!(!waits(None));
+        // A 400 m walk (round through a connection): the travel waits,
+        // and still does while searched again.
+        assert!(waits(Some(walk(400.0))));
+        assert!(!waits(Some(walk(100.0))));
+        // Over, it comes back only when it is worth it anew.
+        assert!(!waits(Some(walk(190.0))));
+        assert!(waits(Some(walk(400.0))));
+        assert!(waits(None));
+        // The way on foot stays lit beside it; it pauses, and stays so
+        // through a search, once the travel saves much.
+        let paused = || hub.guide_frame().unwrap().target.unwrap().travel_waits();
+        assert!(!paused());
+        assert!(waits(Some(walk(900.0))) && paused());
+        assert!(waits(None) && paused());
+        assert!(waits(Some(walk(400.0))) && !paused());
+        // A refusal (finding 31) walks meanwhile but keeps the route's
+        // travel as the answer held through the search: allowed again, it
+        // waits at once.
+        assert!(hub.try_set_travel_now(Now {
+            refusal: Some(Refusal::Fighting)
+        }));
+        assert!(!waits(None));
+        assert!(hub.try_set_travel_now(Now::default()));
+        assert!(waits(None));
+        let mut other = walk(10.0);
+        other.target.waypoint = 2;
+        assert!(waits(Some(other)));
+        // No way on foot (unreachable): the travel waits.
+        let mut none = walk(70.0);
+        none.found = false;
+        none.reason = Some("unreachable");
+        assert!(!waits(Some(walk(90.0))));
+        assert!(waits(Some(none)));
+    }
+
+    #[test]
+    fn travel_from_the_academy_uses_the_full_walk_and_waits_through_a_search() {
+        let hub = Hub::new();
+        let mut store = store("travel-academy");
+        let route = store
+            .create_route(
+                &serde_json::from_value(serde_json::json!({
+                    "name":"Caria Manor", "waypoints":[{"x":1957.8,"y":3803.4,"h":316.7}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store.set_active(Some(&route.id)).unwrap();
+        let target = Target::next(&store).unwrap();
+        hub.attach_store(store);
+        hub.set_travel(Ok(()), None);
+        assert!(hub.try_set_travel_now(Now::default()));
+
+        let map = MapName::Overworld;
+        let ravine = [2113.8, 3980.9, 237.8];
+        let isle = [1740.7, 4434.6, 240.1];
+        let stone = [1957.8, 3803.4, 316.7];
+        let grace = |id, name: &str, [x, y, h]: [f32; 3]| Grace {
+            id,
+            name: Some(name.into()),
+            map,
+            x,
+            y,
+            h: Some(h),
+            text_id: 0,
+            discovered: true,
+        };
+        assert!(hub.try_set_graces(vec![
+            grace(62364901, "The Ravine", ravine),
+            grace(62344701, "Sorcerer's Isle", isle),
+        ]));
+        let start = [1887., 4837., 465.];
+        let p = walking_at(start);
+        let mut path = Follower::default()
+            .find(Here::of(&p).unwrap(), target, None, None, 0)
+            .clone();
+        path.found = true;
+        path.reason = None;
+        path.length_m = 1962.;
+        let exit = [1887., 4803., 465.];
+        path.points = vec![start, exit];
+        path.via.push(crate::navigate::PathVia {
+            kind: "gate",
+            dir: "out",
+            name: None,
+            stance: None,
+            step_off: None,
+            needs: None,
+            from: crate::paths::LinkEnd { map, at: exit },
+            to: crate::paths::LinkEnd {
+                map,
+                at: [1887., 4800., 465.],
+            },
+        });
+        let at = |p: &Position| {
+            hub.update_guide(p);
+            hub.guide_frame().unwrap().target.unwrap()
+        };
+        // Before any graph is available use the straight estimate.
+        hub.set_path(Some(path.clone()));
+        let t = at(&p);
+        assert!(t.travel_waits());
+        let told = guide::notice::line(&t).unwrap();
+        assert!(told.starts_with("Travel to The Ravine, then 240 m on foot"));
+        assert!(hub.try_set_travel_now(Now {
+            refusal: Some(Refusal::Fighting)
+        }));
+        let t = at(&p);
+        assert!(t.via_connection && !t.travel_waits());
+        assert_eq!(t.walk_m, Some(34.));
+        check_line(&hub, &p);
+        assert!(hub.try_set_travel_now(Now::default()));
+
+        // Two directed detours with the measured lengths. Also replay
+        // against the actual graph when supplied for an offline check.
+        let dir = std::env::var_os("CODEX_ACADEMY_PATHS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let dir = test_dir("travel-graces");
+                let mut b = crate::paths::GraphBuilder::default();
+                let goal = b.add_node(stone);
+                for (a, metres) in [(ravine, 1116.), (isle, 828.)] {
+                    let direct = crate::paths::length(&[a, stone]);
+                    let (x, y) = (stone[0] - a[0], stone[1] - a[1]);
+                    let k = (metres * metres - direct * direct).sqrt() / (2. * x.hypot(y));
+                    let bend = [
+                        a[0] + x / 2. - k * y,
+                        a[1] + y / 2. + k * x,
+                        (a[2] + stone[2]) / 2.,
+                    ];
+                    let src = b.add_node(a);
+                    let mid = b.add_node(bend);
+                    b.add_edge(src, mid);
+                    b.add_edge(mid, goal);
+                }
+                std::fs::write(dir.join("overworld.bin"), b.finish(map).to_bytes()).unwrap();
+                dir
+            });
+        hub.set_paths(PathsStatus::default(), Some(dir));
+        hub.graphs
+            .lock()
+            .unwrap()
+            .set_state(crate::ways::WorldState::observed());
+        for pending in [false, true, false] {
+            hub.set_path((!pending).then(|| path.clone()));
+            let t = at(&p);
+            assert!(t.travel_waits(), "{t:?}");
+            let f = t.fast_travel.as_ref().unwrap();
+            assert_eq!((f.grace, f.foot_m), (62344701, None));
+            assert!((f.distance_m - 828.).abs() < 2., "{f:?}");
+            assert!(
+                guide::notice::line(&t)
+                    .unwrap()
+                    .starts_with("Travel to Sorcerer's Isle, then 830 m on foot")
+            );
+        }
+        // Changing the lit graces invalidates the choice. The Ravine's
+        // known walk is over half the player's, even though it looks near:
+        // it is suggested, and the way on foot is led to the gate.
+        let mut sites = (*hub.guide.lock().unwrap().graces).clone();
+        sites[1].discovered = false;
+        assert!(hub.try_set_graces(sites.clone()));
+        let t = at(&p);
+        let f = t.fast_travel.as_ref().unwrap();
+        assert!((f.distance_m - 1116.).abs() < 2., "{f:?}");
+        assert!(t.via_connection && !t.travel_waits(), "{t:?}");
+        check_line(&hub, &p);
+        sites[1].discovered = true;
+        assert!(hub.try_set_graces(sites));
+        assert!(at(&p).travel_waits());
+        // The player walked far enough to lose the big saving, then all of
+        // it, then arrived at the grace. All must allow light on the walk.
+        path.via.clear();
+        for (from, metres, offered) in [
+            (start, 1600., true),
+            (start, 880., false),
+            (isle, 828., false),
+        ] {
+            path.points = vec![from, stone];
+            path.length_m = metres;
+            hub.set_path(Some(path.clone()));
+            let p = walking_at(from);
+            let t = at(&p);
+            assert_eq!(t.fast_travel.is_some(), offered, "{t:?}");
+            assert!(!t.travel_waits());
+            check_line(&hub, &p);
+        }
+    }
+
+    #[test]
+    fn a_player_shut_in_is_sent_to_the_grace_with_a_way() {
+        // Rauh before the sealing tree can be burnt: 100 m from the stop
+        // and no way out on foot. Whatever the walk ends at, the line names
+        // the grace whose walk leads there, not a closed way.
+        let hub = Hub::new();
+        let mut store = store("travel-shut-in");
+        let [start, near, far, stone] = [
+            [2000., 2000., 100.],
+            [2100., 2060., 100.],
+            [2100., 1900., 100.],
+            [2100., 2000., 100.],
+        ];
+        let route = store
+            .create_route(
+                &serde_json::from_value(serde_json::json!({
+                    "name":"Rauh", "waypoints":[{"x":2100.0,"y":2000.0,"h":100.0}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store.set_active(Some(&route.id)).unwrap();
+        let target = Target::next(&store).unwrap();
+        hub.attach_store(store);
+        hub.set_travel(Ok(()), None);
+        assert!(hub.try_set_travel_now(Now::default()));
+        let map = MapName::Overworld;
+        let grace = |id, name: &str, [x, y, h]: [f32; 3]| Grace {
+            id,
+            name: Some(name.into()),
+            map,
+            x,
+            y,
+            h: Some(h),
+            text_id: 0,
+            discovered: true,
+        };
+        // The nearer one has no way there either.
+        let sites = vec![grace(1, "Walled In", near), grace(2, "Rauh, East", far)];
+        assert!(hub.try_set_graces(sites));
+        let dir = test_dir("travel-shut-in-graph");
+        let mut b = crate::paths::GraphBuilder::default();
+        let nodes = [start, near, far, stone].map(|p| b.add_node(p));
+        b.add_edge(nodes[2], nodes[3]);
+        std::fs::write(dir.join("overworld.bin"), b.finish(map).to_bytes()).unwrap();
+        hub.set_paths(PathsStatus::default(), Some(dir));
+        hub.graphs
+            .lock()
+            .unwrap()
+            .set_state(crate::ways::WorldState::observed());
+
+        let p = walking_at(start);
+        let mut path = Follower::default()
+            .find(Here::of(&p).unwrap(), target, None, None, 0)
+            .clone();
+        let gate = |kind| crate::ways::Blocked {
+            named: None,
+            go: None,
+            go_only: false,
+            stance: None,
+            action: None,
+            inactive: false,
+            leads_to: None,
+            id: 1,
+            kind,
+            says: "Burn the sealing tree first.".into(),
+            at: [2030., 2000., 100.],
+            map: "overworld".into(),
+            item: None,
+            item_held: None,
+            needs: Vec::new(),
+            lever: None,
+            descent: None,
+            boss: None,
+        };
+        path.found = true;
+        path.reason = None;
+        path.length_m = 30.;
+        path.points = vec![start, [2030., 2000., 100.]];
+        let line = |path: Option<&crate::navigate::PathInfo>| {
+            hub.set_path(path.cloned());
+            hub.update_guide(&p);
+            guide::notice::line(&hub.guide_frame().unwrap().target.unwrap()).unwrap_or_default()
+        };
+        let leaves = "Travel to Rauh, East, then 100 m on foot";
+        path.blocked = Some(gate(crate::ways::GateKind::Event));
+        let said = line(Some(&path));
+        assert!(said.starts_with(leaves), "{said}");
+        // The words hold while the walk is searched again.
+        let said = line(None);
+        assert!(said.starts_with(leaves), "{said}");
+        let said = line(Some(&path));
+        assert!(said.starts_with(leaves), "{said}");
+        // Only the back of a door, or no way at all.
+        path.blocked = None;
+        path.no_way_in = true;
+        let said = line(Some(&path));
+        assert!(said.starts_with(leaves), "{said}");
+        path.no_way_in = false;
+        path.found = false;
+        path.reason = Some("unreachable");
+        let said = line(Some(&path));
+        assert!(said.starts_with(leaves), "{said}");
+        // No lit grace has a way either: nothing to travel to.
+        let sites = (*hub.guide.lock().unwrap().graces).clone();
+        let mut none = sites.clone();
+        none[1].discovered = false;
+        assert!(hub.try_set_graces(none));
+        assert_eq!(line(Some(&path)), "");
+        // A lift to call is no prison: ridden, it leads on.
+        assert!(hub.try_set_graces(sites));
+        let dir = test_dir("travel-lift-graph");
+        let mut b = crate::paths::GraphBuilder::default();
+        let nodes = [start, near, far, stone].map(|p| b.add_node(p));
+        b.add_edge(nodes[2], nodes[3]);
+        b.add_edge(nodes[0], nodes[3]);
+        std::fs::write(dir.join("overworld.bin"), b.finish(map).to_bytes()).unwrap();
+        hub.set_paths(PathsStatus::default(), Some(dir));
+        path.found = true;
+        path.reason = None;
+        path.blocked = Some(gate(crate::ways::GateKind::Lift));
+        assert_eq!(line(Some(&path)), "");
+        let t = hub.guide_frame().unwrap().target.clone().unwrap();
+        assert!(t.closed.is_some() && t.fast_travel.is_none(), "{t:?}");
+    }
+
+    #[test]
+    fn a_closed_way_does_not_hide_the_routes_travel() {
+        // Stage 60: the walk from here ends at a closed gate, but the
+        // route travels past it, so the guide stays on the waypoint.
+        let hub = Hub::new();
+        hub.attach_store(store("guide-travel-closed"));
+        hub.set_travel(Ok(()), None);
+        assert!(hub.try_set_travel_now(Now::default()));
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-server-tests")
+            .join("guide-travel-closed");
+        hub.attach_guide(&dir);
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        assert!(hub.try_set_graces(vec![crate::guide::Grace {
+            id: 7,
+            map: MapName::Overworld,
+            x: 3690.0,
+            y: 7160.0,
+            h: None,
+            name: Some("Church".into()),
+            text_id: 0,
+            discovered: true,
+        }]));
+        let (code, r) = call(
+            addr,
+            "POST",
+            "/api/routes",
+            r#"{"name":"Far","waypoints":[{"x":3691,"y":7157,"travel":{"grace":7,"foot_m":10,"after":0}}]}"#,
+        );
+        assert_eq!(code, 201, "{r}");
+        call(addr, "POST", "/api/active", r#"{"route":"far"}"#);
+        hub.set_path(Some(crate::navigate::PathInfo {
+            walk_nodes: Default::default(),
+            target: crate::navigate::Target {
+                route: "far".into(),
+                waypoint: 1,
+                name: String::new(),
+                map: MapName::Overworld,
+                x: 3691.0,
+                y: 7157.0,
+                h: None,
+                dungeon: None,
+            },
+            map: MapName::Overworld,
+            from: [3771.0, 7217.0],
+            found: true,
+            reason: None,
+            points: vec![[3771.0, 7217.0, 0.0], [3760.0, 7217.0, 0.0]],
+            parts: Vec::new(),
+            via: Vec::new(),
+            ends_off_m: None,
+            ends_short: false,
+            no_way_in: false,
+            entrance: None,
+            out: None,
+            length_m: 11.0,
+            risk_m: 0.0,
+            straight_m: 100.0,
+            millis: 0.1,
+            seq: 1,
+            corner: None,
+            notes: Vec::new(),
+            blocked: Some(crate::ways::Blocked {
+                named: None,
+                go: None,
+                go_only: false,
+                stance: None,
+                action: None,
+                inactive: false,
+                leads_to: None,
+                id: 1,
+                kind: crate::ways::GateKind::Door,
+                says: "Closed".into(),
+                at: [3760.0, 7217.0, 0.0],
+                map: "overworld".into(),
+                item: None,
+                item_held: None,
+                needs: Vec::new(),
+                lever: None,
+                descent: None,
+                boss: None,
+            }),
+            shorter_closed: None,
+            world_state: false,
+        }));
+        let at = |x: f32, y: f32| {
+            let mut p = Position::with_status(Status::Tracking, 5);
+            p.frame = "m60_42_36_00".into();
+            p.global = Some(crate::coords::px_to_global(
+                MapName::Overworld,
+                [x, y],
+                90.0,
+            ));
+            p.map = Some(MapPoint {
+                name: MapName::Overworld,
+                x,
+                y,
+                live: true,
+            });
+            p
+        };
+        let target = |p: &Position| {
+            hub.update_guide(p);
+            hub.guide_frame().and_then(|f| f.target).unwrap()
+        };
+        let t = target(&at(3771.0, 7217.0));
+        assert!(t.travel_waits() && t.closed.is_none(), "{t:?}");
+        assert_eq!(t.px, [3691.0, 7157.0]);
+        assert!(hub.try_set_travel_now(Now {
+            refusal: Some(Refusal::Fighting)
+        }));
+        let t = target(&at(3771.0, 7217.0));
+        assert!(!t.travel_waits() && t.closed.is_some());
+        assert!(hub.try_set_travel_now(Now::default()));
+        let mut site = hub.guide.lock().unwrap().graces[0].clone();
+        site.discovered = false;
+        assert!(hub.try_set_graces(vec![site]));
+        let t = target(&at(3771.0, 7217.0));
+        assert!(!t.travel_waits() && t.closed.is_some());
+        assert!(t.fast_travel.as_ref().unwrap().name.is_none());
+        // At the grace: the travel is over, and the gate leads again.
+        let t = target(&at(3690.0, 7190.0));
+        assert!(!t.travel_waits(), "{t:?}");
+        assert_eq!(
+            (t.closed.as_deref(), t.px),
+            (Some("Closed"), [3760.0, 7217.0])
+        );
+        assert_eq!(t.stop, Some(guide::Cue::Stop));
+        // A hidden wall (stage 67): the guide leads there too, without
+        // the closed way's colour or mark.
+        let mut path = hub.path_view().path.unwrap();
+        path.blocked.as_mut().unwrap().kind = crate::ways::GateKind::Wall;
+        hub.set_path(Some(path));
+        let t = target(&at(3690.0, 7190.0));
+        assert_eq!((t.closed.as_deref(), t.px), (None, [3760.0, 7217.0]));
+        assert_eq!(t.stop, None);
+
+        // The waypoint on another map, the gate before the way there leaves
+        // this one: the light leads to the gate all the same.
+        let (code, r) = call(
+            addr,
+            "POST",
+            "/api/routes",
+            r#"{"name":"Down","waypoints":[{"map":"underground","x":4646,"y":3433}]}"#,
+        );
+        assert_eq!(code, 201, "{r}");
+        call(addr, "POST", "/api/active", r#"{"route":"down"}"#);
+        let mut path = hub.path_view().path.unwrap();
+        path.target.route = "down".into();
+        path.target.map = MapName::Underground;
+        path.blocked.as_mut().unwrap().kind = crate::ways::GateKind::Boss;
+        hub.set_path(Some(path));
+        let t = target(&at(3771.0, 7217.0));
+        assert_eq!((t.map, t.px), (MapName::Overworld, [3760.0, 7217.0]));
+        assert!(t.on_player_map && t.path.is_some() && t.closed.is_some());
     }
 
     #[test]
@@ -7072,6 +12143,7 @@ mod tests {
         };
         let before = hub.with_store(|s| s.next_waypoint()).flatten().unwrap();
         let to_east = crate::navigate::PathInfo {
+            walk_nodes: Default::default(),
             target: crate::navigate::Target {
                 route: "corner".into(),
                 waypoint: 1,
@@ -7095,9 +12167,11 @@ mod tests {
             via: Vec::new(),
             ends_off_m: None,
             ends_short: false,
+            no_way_in: false,
             entrance: None,
             out: None,
             length_m: 100.0,
+            risk_m: 0.0,
             straight_m: 100.0,
             millis: 0.1,
             seq: 1,
@@ -7117,6 +12191,7 @@ mod tests {
             key: crate::navigate::Onward::key_of(&before, 0),
             legs: vec![leg.clone()],
             cut: false,
+            rest: Vec::new(),
             millis: 0.1,
         });
         let p = player(3745.0);
@@ -7173,6 +12248,57 @@ mod tests {
         assert!(way.curve.nearest(east).1 < 0.1);
         assert_eq!(way.keys.1, 1);
         assert!((way.count_from - 26.0).abs() < 0.5, "{}", way.count_from);
+
+        // When the path thread catches up, the drawing may replace the
+        // onward bend. East and the approach retain their exact indices.
+        let original = hub.path_view().path.unwrap();
+        let mut north = original.clone();
+        north.seq += 1;
+        north.target.waypoint = 2;
+        north.target.x = 3691.;
+        north.target.y = 7157.;
+        north.points.extend_from_slice(&leg[1..]);
+        north.corner = Some(crate::navigate::Corner {
+            at: c,
+            keys_from: from,
+            keys_at: at,
+            passed: false,
+        });
+        let mut graph = crate::paths::GraphBuilder::default();
+        for &point in &north.points {
+            let i = graph.add_node(point);
+            if i > 0 {
+                graph.add_two_way(i - 1, i);
+            }
+        }
+        let plan = drawing_plan(&graph.finish(north.map), &north);
+        assert!(plan.locked[..c].iter().all(|&locked| locked));
+        assert_eq!(plan.locked[c..], [false, false]);
+        let mut pieces: Vec<_> = (0..c).map(|i| plan.original(i, "pin")).collect();
+        pieces.push(crate::pull::Piece {
+            first: c,
+            last: c + 2,
+            reason: "pull",
+            points: vec![plan.points[c], plan.points[c + 2]],
+            step: None,
+            tiles: vec![crate::coords::BlockId::NONE],
+        });
+        hub.set_path(Some(north.clone()));
+        hub.state.lock().unwrap().drawing = Some(Arc::new(crate::pull::Drawing { plan, pieces }));
+        for passed in [false, true] {
+            north.corner.as_mut().unwrap().passed = passed;
+            hub.set_path(Some(north.clone()));
+            hub.update_guide(&p);
+            let shown = hub.guide_frame().unwrap().target.unwrap();
+            assert_eq!(shown.path_corner, Some(c));
+            assert_eq!(shown.corner_passed, passed);
+            assert_eq!(shown.path_local[..=c], t.path_local[..=c]);
+            assert_eq!(shown.path_local.len(), c + 2);
+            assert_eq!(shown.path_local.last(), t.path_local.last());
+            assert_eq!(shown.path.as_ref().unwrap().len(), c + 3);
+        }
+        hub.set_path(Some(original));
+        assert!(hub.state.lock().unwrap().drawing.is_none());
 
         // Ticked off by hand from far away (the player 120 m back): no
         // way round it, the straight line until the path thread has one.
@@ -7237,6 +12363,7 @@ mod tests {
         assert!(t.path.is_none() && t.path_local.is_empty(), "no path yet");
 
         let path = |waypoint, found| crate::navigate::PathInfo {
+            walk_nodes: Default::default(),
             target: crate::navigate::Target {
                 route: "walk".into(),
                 waypoint,
@@ -7260,9 +12387,11 @@ mod tests {
             via: Vec::new(),
             ends_off_m: None,
             ends_short: false,
+            no_way_in: false,
             entrance: None,
             out: None,
             length_m: 160.0,
+            risk_m: 0.0,
             straight_m: 100.0,
             millis: 0.1,
             seq: 1,
@@ -7314,6 +12443,8 @@ mod tests {
             },
         ];
         down.via = vec![crate::navigate::PathVia {
+            stance: None,
+            step_off: None,
             kind: "lift",
             dir: "down",
             needs: None,
@@ -7325,10 +12456,52 @@ mod tests {
         hub.update_guide(&p);
         let t = target(&hub);
         assert!(t.via_connection && t.on_player_map);
+        assert_eq!(t.stop, Some(guide::Cue::Down));
         assert_eq!((t.map, t.px), (MapName::Overworld, [3700.0, 7260.0]));
         assert_eq!(t.waypoint, 1, "still the route's waypoint");
         assert_eq!(t.path.as_ref().map(Vec::len), Some(2));
         assert!(t.local.is_some() && t.onward.is_empty());
+    }
+
+    #[test]
+    fn ribbon_preview_settings_survive_old_pages_and_standard_builds() {
+        let hub = Hub::new();
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-server-tests/ribbon");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "[guide]\ntrail = false\n").unwrap();
+        hub.attach_guide_with_ribbon(&dir, true);
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let (_, g) = call(addr, "GET", "/api/guide", "");
+        assert_eq!(g["ribbon_supported"], true);
+        let mut s = g["settings"].clone();
+        assert_eq!(s["ground_ribbon"], false);
+        assert_eq!(s["ribbon_opacity"], 100);
+        s["ground_ribbon"] = true.into();
+        s["ribbon_opacity"] = 101.into();
+        let put = |s: &serde_json::Value| call(addr, "PUT", "/api/guide", &s.to_string());
+        assert_eq!(put(&s).0, 400);
+        s["ribbon_opacity"] = 75.into();
+        assert_eq!(put(&s).0, 200);
+        assert!(hub.guide_frame().unwrap().settings.show_ribbon());
+        hub.attach_guide(&dir);
+        assert_eq!(
+            call(addr, "GET", "/api/guide", "").1["ribbon_supported"],
+            false
+        );
+        s["ribbon_opacity"] = 50.into();
+        assert_eq!(put(&s).0, 400);
+        s.as_object_mut().unwrap().remove("ground_ribbon");
+        s.as_object_mut().unwrap().remove("ribbon_opacity");
+        s["arrow"] = false.into();
+        assert_eq!(put(&s).0, 200);
+        let (saved, errors) = GuideSettings::load(&dir);
+        assert!(errors.is_empty());
+        assert!(saved.show_ribbon() && !saved.trail && !saved.arrow);
+        assert_eq!(saved.ribbon_opacity, 75);
     }
 
     #[test]
@@ -7363,19 +12536,35 @@ mod tests {
         assert_eq!(g["settings"]["color"], guide::DEFAULT_COLOR);
         assert_eq!(g["target"], serde_json::Value::Null);
         let mut s = g["settings"].clone();
+        // A tab left open across an update may still send this key.
         s["pillar"] = false.into();
         s["color"] = "#00ff88".into();
+        s["path_ahead_m"] = 30.into();
         s["fast_travel_m"] = 800.into();
         let (code, g) = call(addr, "PUT", "/api/guide", &s.to_string());
         assert_eq!(code, 200, "{g}");
-        assert_eq!(g["settings"]["pillar"], false);
+        assert!(g["settings"].get("pillar").is_none());
+        assert_eq!(g["settings"]["path_ahead_m"], 30);
+        s["path_ahead_m"] = 81.into();
+        assert_eq!(call(addr, "PUT", "/api/guide", &s.to_string()).0, 400);
+        s.as_object_mut().unwrap().remove("path_ahead_m");
+        let (code, g) = call(addr, "PUT", "/api/guide", &s.to_string());
+        assert_eq!(code, 200);
+        assert_eq!(g["settings"]["path_ahead_m"], 30);
         assert_eq!(hub.guide_frame().unwrap().settings.color, "#00ff88");
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
         assert!(
             text.starts_with("[lan]\nenabled = false\n\n[guide]\n"),
             "{text}"
         );
-        assert!(text.contains("pillar = false") && text.contains("fast_travel_m = 800"));
+        assert!(!text.contains("pillar") && text.contains("fast_travel_from_m = 800"));
+        assert_eq!(g["settings"]["height_m"], 1.2);
+        s["height_m"] = 0.8.into();
+        assert_eq!(call(addr, "PUT", "/api/guide", &s.to_string()).0, 200);
+        assert_eq!(hub.guide_frame().unwrap().settings.height_m, 0.8);
+        s["height_m"] = 0.9.into();
+        assert_eq!(call(addr, "PUT", "/api/guide", &s.to_string()).0, 400);
+        s.as_object_mut().unwrap().remove("height_m");
         // The grace light's brightness: brighter by day until chosen; a
         // page from before the choice (no such field) leaves it there.
         assert_eq!(g["settings"]["brightness"], "day");
@@ -7383,6 +12572,7 @@ mod tests {
         s["brightness"] = "clear".into();
         let (code, g) = call(addr, "PUT", "/api/guide", &s.to_string());
         assert_eq!((code, &g["settings"]["brightness"]), (200, &"clear".into()));
+        assert_eq!(g["settings"]["height_m"], 0.8);
         assert_eq!(
             hub.guide_frame().unwrap().settings.brightness,
             guide::GraceBrightness::Clear
@@ -7428,6 +12618,7 @@ mod tests {
             x,
             y,
             name: Some(format!("Grace {id}")),
+            h: None,
             text_id: 0,
             discovered,
         };
@@ -7481,6 +12672,7 @@ mod tests {
             map: MapName::Overworld,
             x: 0.0,
             y: 0.0,
+            h: None,
             name: None,
             text_id,
             discovered: true,
@@ -7499,5 +12691,448 @@ mod tests {
         assert!(hub.try_set_graces(vec![grace(1, 10)]));
         let g = hub.guide.lock().unwrap().graces.clone();
         assert_eq!(g[0].name.as_deref(), Some("Stormhill Shack"));
+    }
+
+    /// Stage 71: in a dungeon the 30 m are walked, not measured through
+    /// the wall.
+    #[test]
+    fn a_stop_behind_a_wall_is_not_reached() {
+        let mut g = crate::paths::GraphBuilder::default();
+        // Two rooms 10 m apart, joined 100 m to the east.
+        for y in [0., 10.] {
+            for i in 0..11 {
+                g.add_node([10. * i as f32, y, 5.]);
+            }
+        }
+        for i in 0..10 {
+            g.add_two_way(i, i + 1);
+            g.add_two_way(i + 11, i + 12);
+        }
+        g.add_two_way(10, 21);
+        let g = g.finish(MapName::Overworld);
+        let w: crate::store::Waypoint =
+            serde_json::from_str(r#"{"x":0.0,"y":10.0,"h":5.0}"#).unwrap();
+        let walk = |from, w: &crate::store::Waypoint| {
+            walks_to(&g, from, true, &[w], 30., &mut Default::default())[0]
+        };
+        assert!(!walk([0., 0., 5.], &w));
+        assert!(walk([20., 10., 5.], &w));
+        assert!(walk([0., 9., 5.], &w), "standing on it");
+        assert!(
+            !walk([0., 4., 5.], &w),
+            "the ground here is the other room's"
+        );
+        // One search for several stops says the same of each.
+        let other: crate::store::Waypoint =
+            serde_json::from_str(r#"{"x":20.0,"y":0.0,"h":5.0}"#).unwrap();
+        assert_eq!(
+            walks_to(
+                &g,
+                [0., 0., 5.],
+                true,
+                &[&w, &other],
+                30.,
+                &mut Default::default()
+            ),
+            [false, true]
+        );
+    }
+
+    /// Stage 71: a wall thinner than 8 m counts like any other; only where
+    /// the graph has no ground does being 8 m away do.
+    #[test]
+    fn a_thin_wall_is_a_wall_and_missing_ground_is_none() {
+        let mut g = crate::paths::GraphBuilder::default();
+        g.add_node([0., 0., 5.]);
+        g.add_node([0., 7., 5.]);
+        g.add_node([100., 0., 5.]);
+        let g = g.finish(MapName::Overworld);
+        let stop = |x: f32, y: f32| -> crate::store::Waypoint {
+            serde_json::from_value(serde_json::json!({"x": x, "y": y, "h": 5.0})).unwrap()
+        };
+        let walk = |from, w: &crate::store::Waypoint| {
+            walks_to(&g, from, true, &[w], 30., &mut Default::default())[0]
+        };
+        assert!(!walk([0., 0., 5.], &stop(0., 7.)));
+        // 14 m and more from any ground.
+        assert!(walk([100., 0., 5.], &stop(107., 0.)), "its own ground");
+        assert!(walk([120., 0., 5.], &stop(127., 0.)), "no ground at all");
+        assert!(!walk([120., 0., 5.], &stop(129., 0.)), "nor near");
+    }
+
+    /// A hub with one followed route, an item list with a Rune Arc (flag
+    /// 7) at x 3600, and one look at the route from `x` on that line.
+    struct Walked {
+        hub: Arc<Hub>,
+        route: String,
+        watch: StopWatch,
+    }
+
+    impl Walked {
+        const LIST: &'static [u8] = br#"{"entries":[{"flag":7,"source":"treasure",
+            "items":[{"name":"Rune Arc","n":1,"id":190,"t":1}],
+            "places":[{"map":"overworld","x":3600.0,"y":7300.0,"h":100.0}]}]}"#;
+
+        fn new(tag: &str, waypoints: serde_json::Value) -> Walked {
+            let hub = Hub::new();
+            hub.attach_store(Store::open(&test_dir(tag)));
+            let new =
+                serde_json::from_value(serde_json::json!({"name": tag, "waypoints": waypoints}))
+                    .unwrap();
+            let route = hub
+                .with_store(|s| {
+                    let r = s.create_route(&new).unwrap();
+                    s.set_active(Some(&r.id)).unwrap();
+                    r.id
+                })
+                .unwrap();
+            Walked {
+                hub,
+                route,
+                watch: Default::default(),
+            }
+        }
+
+        fn list(self) -> Walked {
+            let status = ItemsStatus {
+                state: ItemsState::Ready,
+                ..Default::default()
+            };
+            self.hub
+                .set_items(status, Some(Arc::new(Self::LIST.to_vec())));
+            self
+        }
+
+        fn look(&mut self, x: f32) -> bool {
+            let mut p = at_px(MapName::Overworld, x, 7300.);
+            p.unix_ms = x as u64;
+            self.hub.publish(p);
+            self.look_again(x)
+        }
+
+        /// A look without a new position from the game.
+        fn look_again(&mut self, x: f32) -> bool {
+            let height = crate::store::Height {
+                h: Some(100.),
+                ..Default::default()
+            };
+            let (p, save) = (self.hub.latest().unwrap(), self.hub.save_look());
+            let (at, map) = ([x, 7300.], MapName::Overworld);
+            observe_stops(&self.hub, &mut self.watch, &save, &p, at, map, height)
+        }
+
+        /// The waypoints done, in order; a skipped one negative.
+        fn done(&self) -> Vec<i32> {
+            let r = self.hub.with_store(|s| s.route(&self.route).unwrap());
+            let sign = |s| match s {
+                crate::store::DoneState::Reached => 1,
+                crate::store::DoneState::Skipped => -1,
+            };
+            r.unwrap()
+                .progress
+                .iter()
+                .map(|d| sign(d.state) * d.waypoint as i32)
+                .collect()
+        }
+    }
+
+    fn rune_arc() -> serde_json::Value {
+        serde_json::json!({"name": "Rune Arc", "x": 3600.0, "y": 7300.0, "h": 100.0, "items": [7]})
+    }
+
+    fn spot_at(x: i32) -> serde_json::Value {
+        serde_json::json!({"name": "Point", "x": x, "y": 7300.0, "h": 100.0})
+    }
+
+    /// Stage 71: another character's save ticks nothing off, neither by
+    /// its flags nor by what the last one had.
+    #[test]
+    fn another_character_does_not_finish_an_item_stop() {
+        let who = |slot, name| Character::new(slot, name);
+        // The first left it, the second has it and loads 100 m away.
+        let mut w = Walked::new("other-has-it", serde_json::json!([rune_arc()])).list();
+        w.hub.begin_load(Some(&who(0, "A")));
+        w.hub.set_picked(vec![]);
+        assert!(!w.look(3500.));
+        w.hub.begin_load(None);
+        w.hub.begin_load(Some(&who(1, "B")));
+        w.hub.set_picked(vec![7]);
+        assert!(!w.look_again(3500.), "still the first one's position");
+        assert!(!w.look(3500.));
+        assert!(w.done().is_empty());
+        // At its spot what the second already has counts.
+        assert!(w.look(3600.));
+        assert_eq!(w.done(), [1]);
+
+        // The first has it, the second loads at it, its flags not read yet.
+        let mut w = Walked::new("other-lacks-it", serde_json::json!([rune_arc()])).list();
+        w.hub.begin_load(Some(&who(0, "A")));
+        w.hub.set_picked(vec![7]);
+        assert!(!w.look(3200.));
+        w.hub.begin_load(Some(&who(1, "B")));
+        assert!(!w.look(3600.));
+        w.hub.set_picked(vec![]);
+        assert!(!w.look(3600.));
+        assert!(w.done().is_empty());
+        // The same character loads again: what was seen of it stays.
+        w.hub.begin_load(Some(&who(1, "B")));
+        assert!(!w.look(3600.));
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(3650.));
+        assert_eq!(w.done(), [1]);
+
+        // A read without the gathered pickups says nothing about them.
+        let mut w = Walked::new("gathered", serde_json::json!([rune_arc()])).list();
+        let list = String::from_utf8(Walked::LIST.to_vec()).unwrap();
+        w.hub.set_items(
+            w.hub.items(),
+            Some(Arc::new(list.replace("treasure", "gathering").into_bytes())),
+        );
+        w.hub.set_picked_of(vec![7], false, true);
+        assert!(!w.look(3600.));
+        w.hub.set_picked_of(vec![7], true, true);
+        assert!(w.look(3600.));
+    }
+
+    /// Stage 71: picked up before the first look at the save, or just
+    /// before leaving: it counts, the player need not come back.
+    #[test]
+    fn a_pickup_before_the_first_read_counts_after_leaving() {
+        let stops = serde_json::json!([spot_at(3000), spot_at(3100), spot_at(3200), rune_arc()]);
+        let mut w = Walked::new("poll-late", stops.clone()).list();
+        assert!(!w.look(3600.), "not read yet");
+        assert!(w.look(3000.));
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(3100.));
+        assert_eq!(w.done(), [1, 4]);
+        assert!(w.look(3100.));
+        assert!(w.look(3200.));
+        assert_eq!(w.done(), [1, 4, 2, 3]);
+
+        // Read as still there with the player at it, picked up when they
+        // are already far away.
+        let mut w = Walked::new("poll-far", stops.clone()).list();
+        w.hub.set_picked(vec![]);
+        assert!(!w.look(3600.));
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(5000.));
+        assert_eq!(w.done(), [4]);
+
+        // Far away all the time: it waits until the player is near.
+        let mut w = Walked::new("poll-never", stops).list();
+        w.hub.set_picked(vec![]);
+        assert!(!w.look(5000.));
+        w.hub.set_picked(vec![7]);
+        assert!(!w.look(5000.));
+        assert!(!w.look(5000.));
+        assert!(w.look(3500.));
+        assert_eq!(w.done(), [4]);
+    }
+
+    /// Stage 71: a stop made before waypoints knew their items waits while
+    /// the item list is missing or not readable; it is not ticked off for
+    /// being near, and not skipped.
+    #[test]
+    fn an_older_stop_waits_for_the_item_list() {
+        let old = serde_json::json!({"name": "Rune Arc", "x": 3600.0, "y": 7300.0, "h": 100.0});
+        let boss = serde_json::json!({"name": "Boss", "x": 3700.0, "y": 7300.0, "h": 100.0});
+        let click = serde_json::json!({"name": "", "x": 3800.0, "y": 7300.0});
+        let stops = serde_json::json!([old, boss, click]);
+        let waiting = |w: &Walked| {
+            let status = ItemsStatus::new(ItemsState::Waiting);
+            w.hub.set_items(status, None);
+        };
+        let mut w = Walked::new("list-late", stops.clone());
+        waiting(&w);
+        assert!(!w.look(3600.));
+        assert!(!w.look(3700.));
+        assert!(w.look(3800.));
+        assert_eq!(w.done(), [3], "a click on the map is no item");
+        let failed = ItemsStatus::new(ItemsState::Failed);
+        w.hub
+            .set_items(failed, Some(Arc::new(b"not a list".to_vec())));
+        assert!(!w.look(3600.));
+        // The list says which is which: the boss was passed, the item is
+        // still there.
+        let mut w = w.list();
+        w.hub.set_picked(vec![]);
+        assert!(w.look(3300.));
+        assert!(!w.look(3600.));
+        assert_eq!(w.done(), [3, 2]);
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(3600.));
+        assert_eq!(w.done(), [3, 2, 1]);
+
+        // Picked up before the list was there: it counts from afar.
+        let mut w = Walked::new("list-late-picked", stops.clone());
+        waiting(&w);
+        assert!(!w.look(3600.));
+        let mut w = w.list();
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(3300.));
+        assert_eq!(w.done(), [1]);
+
+        // No item list at all: what stands on a place with its name is no
+        // item.
+        let mut w = Walked::new("no-list", stops.clone());
+        waiting(&w);
+        let places = br#"{"places":[{"name":"Boss","x":3700.0,"y":7300.0,"h":100.0}]}"#;
+        w.hub.set_places(PlacesData {
+            list: Some(Arc::new(places.to_vec())),
+            ..Default::default()
+        });
+        assert!(!w.look(3600.));
+        assert!(w.look(3700.));
+        assert_eq!(w.done(), [2]);
+
+        // Items not followed at all: the distance rule, as ever.
+        let mut w = Walked::new("items-off", stops);
+        assert!(w.look(3600.));
+        assert_eq!(w.done(), [1]);
+    }
+
+    /// Stage 71: an item picked up out of order does not let the next
+    /// stop skip all before it.
+    #[test]
+    fn an_item_out_of_order_skips_nothing() {
+        let mut stops: Vec<_> = [3000, 3100, 3200, 3300, 3400, 3500, 3580]
+            .map(spot_at)
+            .to_vec();
+        stops.push(rune_arc());
+        let mut w = Walked::new("skip-ahead", serde_json::json!(stops)).list();
+        w.hub.set_picked(vec![]);
+        assert!(!w.look(3600.));
+        w.hub.set_picked(vec![7]);
+        assert!(w.look(3600.));
+        assert!(!w.look(3600.), "the stop 20 m away is not among the next");
+        assert_eq!(w.done(), [8]);
+        // The bound of one look stays: the third next, two skipped.
+        assert!(w.look(3200.));
+        assert_eq!(w.done(), [8, -1, -2, 3]);
+    }
+
+    /// Stage 71: another route is followed, or the route is edited, while
+    /// a look at it is under way. What it found is not written to either,
+    /// and the pickup is not lost.
+    #[test]
+    fn a_look_at_one_route_ticks_nothing_off_another() {
+        let hub = Hub::new();
+        hub.attach_store(Store::open(&test_dir("look-race")));
+        let status = ItemsStatus {
+            state: ItemsState::Ready,
+            ..Default::default()
+        };
+        hub.set_items(status, Some(Arc::new(br#"{"entries":[]}"#.to_vec())));
+        let route = |name: &str, x: f32, flag: u32| {
+            let new = serde_json::from_value(serde_json::json!({"name": name, "waypoints": [
+                {"name": name, "x": x, "y": 7300.0, "h": 100.0, "items": [flag]}]}))
+            .unwrap();
+            hub.with_store(|s| s.create_route(&new).unwrap().id)
+                .unwrap()
+        };
+        let (a, b) = (route("a", 3600., 7), route("b", 600., 8));
+        let follow = |id: &str| hub.with_store(|s| s.set_active(Some(id)).unwrap());
+        let done = |id: &str| {
+            hub.with_store(|s| s.route(id).unwrap().progress.len())
+                .unwrap()
+        };
+        let mut watch = StopWatch::default();
+        let p = at_px(MapName::Overworld, 3600., 7300.);
+        let look = |watch: &mut StopWatch| {
+            let height = crate::store::Height {
+                h: Some(100.),
+                ..Default::default()
+            };
+            look_at_stops(
+                &hub,
+                watch,
+                &hub.save_look(),
+                &p,
+                [3600., 7300.],
+                MapName::Overworld,
+                height,
+            )
+        };
+        follow(&a);
+        hub.set_picked(vec![]);
+        assert!(look(&mut watch).is_none());
+        hub.set_picked(vec![7]);
+        // The store is free while the look is worked out, and b is chosen.
+        let (seen, new) = look(&mut watch).unwrap();
+        follow(&b);
+        assert!(!keep_stops(&hub, &mut watch, &seen, new));
+        assert_eq!((done(&a), done(&b)), (0, 0));
+        // Edited meanwhile: the same.
+        follow(&a);
+        let (seen, new) = look(&mut watch).unwrap();
+        hub.with_store(|s| {
+            let mut r = s.route(&a).unwrap();
+            r.waypoints[0].name = "Other".into();
+            let edit = serde_json::from_value(
+                serde_json::json!({"rev": r.rev, "name": "a", "waypoints": r.waypoints}),
+            )
+            .unwrap();
+            s.update_route(&a, &edit).unwrap();
+        });
+        assert!(!keep_stops(&hub, &mut watch, &seen, new));
+        assert_eq!(done(&a), 0);
+        let (seen, new) = look(&mut watch).unwrap();
+        assert!(keep_stops(&hub, &mut watch, &seen, new));
+        assert_eq!((done(&a), done(&b)), (1, 0));
+    }
+
+    /// Stage 71: a route made before waypoints knew their items. Passing
+    /// an item ticks nothing off; picking it up does, with the list known
+    /// and the pickup seen.
+    #[test]
+    fn an_older_routes_item_stop_goes_when_picked_up() {
+        let hub = Hub::new();
+        hub.attach_store(Store::open(&test_dir("older-item-stop")));
+        let list = br#"{"entries":[{"flag":7,"source":"treasure",
+            "items":[{"name":"Rune Arc","n":1,"id":190,"t":1}],
+            "places":[{"map":"overworld","x":3600.0,"y":7300.0,"h":100.0}]}]}"#;
+        let status = ItemsStatus {
+            state: ItemsState::Ready,
+            ..Default::default()
+        };
+        hub.set_items(status, Some(Arc::new(list.to_vec())));
+        hub.with_store(|s| {
+            let new = serde_json::from_value(serde_json::json!({"name": "Old", "waypoints": [
+                {"name": "Rune Arc", "x": 3600.0, "y": 7300.0, "h": 100.0},
+                {"name": "Spot", "x": 3605.0, "y": 7300.0}]}))
+            .unwrap();
+            let r = s.create_route(&new).unwrap();
+            s.set_active(Some(&r.id)).unwrap();
+        });
+        let mut watch = StopWatch::default();
+        let p = at_px(MapName::Overworld, 3600., 7300.);
+        let height = crate::store::Height {
+            h: Some(100.),
+            ..Default::default()
+        };
+        let mut look = || {
+            let map = MapName::Overworld;
+            observe_stops(
+                &hub,
+                &mut watch,
+                &hub.save_look(),
+                &p,
+                [3600., 7300.],
+                map,
+                height,
+            )
+        };
+        let next = || {
+            hub.with_store(|s| s.next_waypoint().map(|n| n.waypoint.id))
+                .flatten()
+        };
+        // The save not read yet: the plain stop only.
+        assert!(look());
+        assert_eq!(next(), Some(1));
+        hub.set_picked(vec![]);
+        assert!(!look());
+        hub.set_picked(vec![7]);
+        assert!(look());
+        assert_eq!(next(), None);
     }
 }

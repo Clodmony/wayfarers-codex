@@ -188,6 +188,24 @@ map.on("moveend", () => {
   const p = map._popup;
   if (p && p.isOpen() && p.getElement().querySelector(".detail-body")) trimPopup(p);
 });
+// The next-waypoint bar steps aside while a popup is open and comes back when
+// it closes, or grows a line then: the place just looked at must not end up
+// under it. Until the map is moved by hand, it glides up clear of the bar.
+const LEFT_MS = 10000;
+let leftPlace = null;
+function clearOfHud() {
+  const hud = $("hud");
+  if (!leftPlace || hud.hidden || followBox.checked || SHEET_MEDIA.matches) return;
+  if (Date.now() > leftPlace.until) { leftPlace = null; return; }
+  const b = hud.getBoundingClientRect(), m = map.getContainer().getBoundingClientRect();
+  if (!b.height) return; // still aside
+  const c = map.latLngToContainerPoint(leftPlace.at), x = m.left + c.x, y = m.top + c.y;
+  if (x < b.left - 12 || x > b.right + 12 || y < b.top - 12 || y > m.bottom) return;
+  map.panBy([0, Math.ceil(y - b.top + 24)]);
+}
+map.on("popupclose", (e) => { leftPlace = { at: e.popup.getLatLng(), until: Date.now() + LEFT_MS }; });
+map.on("popupopen dragstart zoomstart", () => { leftPlace = null; });
+new ResizeObserver(clearOfHud).observe($("hud"));
 function refitPopup() {
   const p = map._popup;
   if (!p || !p.isOpen()) return;

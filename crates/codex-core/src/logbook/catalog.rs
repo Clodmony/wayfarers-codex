@@ -190,7 +190,7 @@ impl Cond {
         self.0.iter().any(|all| all.iter().all(|l| l.holds(on)))
     }
 
-    fn flags(&self, out: &mut Vec<u32>) {
+    pub(crate) fn flags(&self, out: &mut Vec<u32>) {
         for l in self.0.iter().flatten() {
             l.flags(out);
         }

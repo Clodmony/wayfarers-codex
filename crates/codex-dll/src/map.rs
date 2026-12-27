@@ -37,6 +37,7 @@ use crate::game::{log, module_dir};
 /// The data folder next to the DLL.
 pub const DATA_DIR: &str = "wayfarers_codex";
 
+#[cfg(feature = "game-tests")]
 /// The flag file that redirects the archive reading (test runs only).
 pub const MAP_SOURCE_FLAG: &str = "wayfarers_codex_map_source.txt";
 
@@ -46,9 +47,13 @@ pub const MAP_SOURCE_FLAG: &str = "wayfarers_codex_map_source.txt";
 pub fn start(hub: Arc<Hub>, dll_dir: &Path, game_version: Option<String>) {
     let data_dir = dll_dir.join(DATA_DIR);
     let dll_dir = dll_dir.to_path_buf();
+    #[cfg(not(feature = "game-tests"))]
+    let source = None::<std::path::PathBuf>;
+    #[cfg(feature = "game-tests")]
     let source = std::fs::read_to_string(dll_dir.join(MAP_SOURCE_FLAG))
         .ok()
         .map(|s| dll_dir.join(s.trim()));
+    #[cfg(feature = "game-tests")]
     if let Some(s) = &source {
         log(&format!(
             "map: reading game files from {} (test flag)",
@@ -203,16 +208,17 @@ fn build(
             }
         }
     });
+    let mut archives = Vec::new();
     if let Some(version) = game_version {
         crate::items::build(hub, files, data_dir, dll_dir, &oodle, version);
         // The graces' names for the guide's fast travel suggestion.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        archives = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::guide::read_names(hub, files, dll_dir, &oodle)
         }))
-        .is_err()
-        {
+        .unwrap_or_else(|_| {
             log("guide: panic while reading the place names; graces are shown by number");
-        }
+            Vec::new()
+        });
     }
     if game_version.is_some() {
         build_paths(hub, data_dir, files, &oodle);
@@ -234,7 +240,69 @@ fn build(
             );
         }
     }
+    if game_version.is_some() && hub.paths_status().state == MapState::Ready {
+        // Reuse this low-priority background thread after map builds.
+        // The guide remains usable even if optional scenery fails.
+        if catch_unwind(AssertUnwindSafe(|| {
+            mist(hub, data_dir, files, &oodle, archives)
+        }))
+        .is_err()
+        {
+            log("mist: optional display worker stopped (caught)");
+        }
+    }
     Ok(())
+}
+
+fn mist(
+    hub: &Hub,
+    data_dir: &Path,
+    files: &Path,
+    oodle: &dyn codex_map::Decompress,
+    archives: crate::items::Archives,
+) {
+    use codex_map::mist::{Cache, Reader};
+    let Some(rows) = hub.conversions() else {
+        return;
+    };
+    let mapper = WorldMapper::new(rows);
+    let mods = crate::mods::files();
+    let paths = data_dir.join(PATHS_DIR);
+    let mut archives = Some(archives);
+    let mut reader = None;
+    let mut cache = Cache::default();
+    hub.draw_walks(|graph, plan, old, active| {
+        if let Some(archives) = archives.take() {
+            let started = Instant::now();
+            let reused = archives.len();
+            let catalog = match codex_map::collision::Catalog::open_reusing(files, oodle, archives)
+            {
+                Ok(catalog) => catalog,
+                Err(e) => {
+                    log(&format!(
+                        "mist: cannot open catalog, keeping original paths: {e}"
+                    ));
+                    return Vec::new();
+                }
+            };
+            log(&format!(
+                "mist: catalog ready in {:.1} ms, {reused} archives reused",
+                started.elapsed().as_secs_f32() * 1000.
+            ));
+            reader = Some(Reader {
+                catalog,
+                mods: &mods,
+                mapper: &mapper,
+                paths: &paths,
+            });
+        }
+        let Some(reader) = reader.as_mut() else {
+            return Vec::new();
+        };
+        let pieces = cache.route(reader, graph, plan, old, active);
+        log(&format!("mist: {} bytes cached", cache.resident_bytes()));
+        pieces
+    })
 }
 
 /// The small dungeons' floor plans (`codex_map::floorplan`, stage 42):
@@ -350,12 +418,14 @@ const ROWS_POLL: Duration = Duration::from_secs(1);
 /// frame task reads once the game has loaded its parameters.
 fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::Decompress) {
     let mut waited = false;
-    let rows = loop {
-        if let Some(rows) = hub.conversions() {
-            break rows;
+    let (conversions, rows) = loop {
+        if let Some(rows) = crate::game::OBJACT_ROWS.get()
+            && let Some(conversions) = hub.conversions()
+        {
+            break (conversions, rows);
         }
         if !waited {
-            log("paths: waiting for the game's map conversion rows");
+            log("paths: waiting for the game's map conversion and action rows");
             hub.set_paths(
                 PathsStatus {
                     state: MapState::Building,
@@ -368,28 +438,44 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
         }
         std::thread::sleep(ROWS_POLL);
     };
-    let mapper = WorldMapper::new(rows);
+    let mapper = WorldMapper::new(conversions);
+    // Live hits do not name their owners. Run the same body search on
+    // placed collision, excluding known moving and breakable assets.
+    if let Some(decoder) = module_dir(0).and_then(|d| codex_map::oodle::Oodle::load(&d).ok()) {
+        let root = files.to_owned();
+        let coordinates = mapper.clone();
+        hub.set_wall_verifier(move |id, link| {
+            // SAFETY: only sets the calling verification thread's priority.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            codex_map::collision::Catalog::open(&root, &decoder)
+                .map(|mut c| c.wall_backing(id, link, &coordinates, crate::params::wall_asset))
+                .unwrap_or(codex_core::walls::Backing::Absent)
+        });
+    }
     let mut last = Instant::now();
     let mut announced = false;
     // The passages (fog gates, doors, ladders, lifts): the map layouts,
     // read with the item list's reader; only when the graphs are built.
+    let mods = crate::mods::files();
     let passages = || {
-        let mods = crate::mods::files();
         let layouts = codex_items::GameFiles::open(files, &mods, oodle)?;
         let mut l = codex_items::links::read(&layouts, &mapper)?;
         // The ways the world state opens and closes (stage 57).
-        let empty = codex_items::gates::ObjActRows::new();
-        let rows = crate::game::OBJACT_ROWS.get().unwrap_or(&empty);
-        match codex_items::gates::read(&layouts, &mapper, rows) {
-            Ok(g) => {
-                log(&format!("paths: {} gates of the world state read", g.len()));
-                l.gates = g;
-            }
-            Err(e) => log(&format!("paths: no gates of the world state ({e})")),
-        }
+        l.gates = codex_items::gates::read(&layouts, &mapper, rows)?;
+        log(&format!(
+            "paths: {} gates of the world state read",
+            l.gates.len()
+        ));
         Ok(l)
     };
-    codex_map::pathgraph::ensure_paths(files, data_dir, oodle, &mapper, &passages, &mut |ev| {
+    let inputs = codex_map::pathgraph::PathInputs {
+        mapper: &mapper,
+        mods: &mods,
+        actions: &codex_items::gates::action_inputs(rows),
+    };
+    codex_map::pathgraph::ensure_paths_from(files, data_dir, oodle, inputs, &passages, &mut |ev| {
         match ev {
             PathEvent::Building(done, total) => {
                 if !announced {
@@ -439,7 +525,7 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
                     m.build_seconds
                 ));
                 let total: usize = m.maps.values().map(|s| s.blocks).sum();
-                hub.set_paths(
+                hub.set_live_paths(
                     PathsStatus {
                         state: MapState::Ready,
                         done: total,
@@ -447,7 +533,7 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
                         maps,
                         ..Default::default()
                     },
-                    Some(data_dir.join(PATHS_DIR)),
+                    data_dir.join(PATHS_DIR),
                 );
             }
             PathEvent::Failed(e) => {

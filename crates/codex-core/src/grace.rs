@@ -52,7 +52,7 @@ pub const CAP: usize = 48;
 /// At most this many ray effects at one light.
 pub const MAX_COPIES: u32 = 8;
 /// The rays start this far above the ground.
-pub const UP: f32 = 0.35;
+pub const UP: f32 = 1.2;
 /// A light that is no longer wanted fades for this many ticks' worth of
 /// frames (its rays are gone within about 5 s), is ended, and given back
 /// [`END_FRAMES`] later.
@@ -61,7 +61,6 @@ pub const END_FRAMES: u64 = 60;
 /// A standing light further than this from where it belongs is moved.
 pub const MOVE_M: f32 = 1.0;
 pub const MOVE_YAW: f32 = 0.15;
-pub const MOVE_UP: f32 = 0.2;
 
 /// How the lights of the way stand: how many, and how each is aimed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +189,8 @@ pub struct Light {
     /// it aims at.
     pub ahead: f32,
     pub hop: f32,
+    /// Near limit for new sources, reduced only for short windows.
+    pub spawn_from: f32,
 }
 
 /// The way from the player to the waypoint, with heights.
@@ -293,23 +294,192 @@ pub(crate) fn way_from(
     target: &GuideTarget,
     player: [f32; 3],
 ) -> Option<(Vec<[f32; 3]>, bool, usize)> {
+    let (points, heights, from) = approach(target, player)?;
+    (!points.is_empty()).then_some((points, heights, from))
+}
+
+/// Only the first stretch is clipped to the player's cursor. A landing
+/// starts at its own first supported point, even if it doubles back.
+pub(crate) struct Stretch {
+    pub points: Vec<[f32; 3]>,
+    pub offset: f32,
+    pub stop: Option<crate::guide::Cue>,
+}
+
+/// Two points of a line right over each other are two floors. Less than
+/// a stair's height apart they are one: a smoothed piece starts on the
+/// sampled ground, up to 25 cm off the graph's point it joins (finding
+/// 13: the light ended there without a sign).
+fn other_floor(a: [f32; 3], b: [f32; 3]) -> bool {
+    flat(a, b) < 0.05 && (a[1] - b[1]).abs() > 0.5
+}
+
+/// Keep previews off a different floor directly underfoot or overhead.
+/// Use the same four metres of height tolerance as the walking cursor.
+/// Check the inside of long segments too, including the return of a bend.
+fn stacked(a: [f32; 3], b: [f32; 3], player: [f32; 3]) -> Option<[f32; 3]> {
+    let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+    let t = (((player[0] - a[0]) * dx + (player[2] - a[2]) * dz) / (dx * dx + dz * dz).max(1e-6))
+        .clamp(0., 1.);
+    let p = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+    (flat(player, p) < 2. && (player[1] - p[1]).abs() > 4.).then_some(p)
+}
+
+/// A ledge often lands directly under the lip. Resume on that same
+/// supported segment where it comes out from under the player.
+fn trim_stacked(points: &mut Vec<[f32; 3]>, player: [f32; 3]) -> f32 {
+    let hidden = |p| stacked(p, p, player).is_some();
+    let mut skipped = 0.;
+    let mut first = 0;
+    let mut visible = 0.;
+    for i in 1..points.len() {
+        let (prev, next) = (points[i - 1], points[i]);
+        let Some(mut a) = stacked(prev, next, player) else {
+            visible += flat(prev, next);
+            if visible >= crate::line::MIN_LENGTH {
+                break;
+            }
+            continue;
+        };
+        // A long way up to the overlap is a stretch of its own.
+        if !hidden(prev) && visible + (flat(prev, a) - 2.).max(0.) >= crate::line::MIN_LENGTH {
+            break;
+        }
+        // The approach to an overlap can itself be too short to light.
+        // In that case start beyond it, including on a long single edge.
+        skipped += visible;
+        visible = 0.;
+        first = i;
+        if hidden(next) {
+            skipped += flat(prev, next);
+            continue;
+        }
+        let mut b = next;
+        for _ in 0..12 {
+            let mid = std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+            if hidden(mid) {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        first -= 1;
+        skipped += flat(prev, b);
+        points[first] = b;
+        visible = flat(b, next);
+        if visible >= crate::line::MIN_LENGTH {
+            break;
+        }
+    }
+    points.drain(..first);
+    skipped
+}
+
+pub(crate) fn stretches(
+    target: &GuideTarget,
+    player: [f32; 3],
+    reach: f32,
+) -> Option<(impl Iterator<Item = Stretch>, bool, usize)> {
+    let (points, heights, from) = approach(target, player)?;
+    let length = |ps: &[[f32; 3]]| ps.windows(2).map(|w| flat(w[0], w[1])).sum::<f32>();
+    let mut end = *points.last()?;
+    let mut distance = if heights
+        && !target.lift_exit
+        && !target.landings.is_empty()
+        && Some(&end) == target.path_local.last()
+    {
+        length(&points)
+    } else {
+        reach
+    };
+    let first = Stretch {
+        points,
+        offset: 0.,
+        stop: target.stop,
+    };
+    let following = target.landings.iter().map_while(move |landing| {
+        if distance >= reach {
+            return None;
+        }
+        let start = *landing.points.first()?;
+        // The gap spends range but is never a segment of either walk.
+        let mut offset = distance + flat(end, start).hypot(end[1] - start[1]);
+        if offset >= reach {
+            return None;
+        }
+        let mut points = landing.points.clone();
+        distance = offset + length(&points);
+        end = *points.last()?;
+        offset += trim_stacked(&mut points, player);
+        if offset >= reach {
+            return None;
+        }
+        if let Some(i) = points.windows(2).position(|w| other_floor(w[0], w[1])) {
+            points.truncate(i + 1);
+            distance = reach;
+        }
+        Some(Stretch {
+            points,
+            offset,
+            stop: landing.stop,
+        })
+    });
+    Some((std::iter::once(first).chain(following), heights, from))
+}
+
+pub(crate) fn approach(
+    target: &GuideTarget,
+    player: [f32; 3],
+) -> Option<(Vec<[f32; 3]>, bool, usize)> {
     let goal = target.local.filter(|_| target.on_player_map)?;
+    if target.path_heights {
+        // Lay light on the polyline, never on a chord from the player.
+        let path = &target.path_local;
+        if target.lift_exit {
+            // The guide already checked the player's position on the
+            // platform. Start at the landing, never at the player's feet.
+            return (path.len() >= 2).then(|| (path.clone(), true, 0));
+        }
+        let map = |p: [f32; 3]| [p[0], p[2], p[1]];
+        let points: Vec<_> = path.iter().copied().map(map).collect();
+        let mut first = 0;
+        let mut last = points.len();
+        if let Some(c) = target.path_corner.filter(|&i| i + 1 < path.len()) {
+            let xy: Vec<_> = points.iter().map(|p| [p[0], p[1]]).collect();
+            let here = [player[0], player[2]];
+            if (target.corner_passed || crate::navigate::corner_passed(&xy, c, here))
+                && !crate::navigate::corner_short_of(&xy, c, here)
+            {
+                first = c;
+            } else {
+                last = c + 1;
+            }
+        }
+        let (i, q, error) = crate::navigate::cursor(&points[first..last], map(player), true)?;
+        // A jump on the steed goes higher than a floor's tolerance: the
+        // light below stays (finding 13).
+        if error > crate::guide::WALK_OFF_M || !(-4. ..=8.).contains(&(player[1] - q[2])) {
+            return None;
+        }
+        let from = first + i + 1;
+        let mut run = vec![map(q)];
+        run.extend_from_slice(&path[from..]);
+        if let Some(i) = run.windows(2).position(|w| other_floor(w[0], w[1])) {
+            run.truncate(i + 1);
+        }
+        return Some((run, true, from));
+    }
     let mut points = vec![player];
     let flat_path: Vec<[f32; 2]> = target.path_local.iter().map(|p| [p[0], p[2]]).collect();
     let from = target.path_ahead(&flat_path, [player[0], player[2]], [goal[0], goal[2]])?;
-    let heights = target.path_heights;
     for p in &target.path_local[from..] {
-        points.push(if heights { *p } else { [p[0], player[1], p[2]] });
+        points.push([p[0], player[1], p[2]]);
     }
-    let goal_height = match target.path_local.last() {
-        Some(last) if heights => last[1],
-        _ => player[1],
-    };
     let there = flat_path.last() == Some(&[goal[0], goal[2]]) && from < flat_path.len();
-    if !target.path_ends_short && !there {
-        points.push([goal[0], goal_height, goal[2]]);
+    if !target.path_ends_short && target.stop.is_none() && !there {
+        points.push([goal[0], player[1], goal[2]]);
     }
-    Some((points, heights, from))
+    Some((points, false, from))
 }
 
 fn way_to(target: &GuideTarget, player: [f32; 3]) -> Option<(Way, bool)> {
@@ -334,70 +504,109 @@ pub fn lights(
     if !settings.enabled || copies == 0 {
         return out;
     }
-    let Some((way, on_ground)) = way_to(target, player) else {
+    let range = settings.ahead(END + KEEP_PAST);
+    let Some((walks, on_ground, _)) = stretches(target, player, range) else {
         return out;
     };
-    let length = way.len();
-    let last = length - BEFORE_WAYPOINT;
-    // Hop k runs from k steps before the waypoint to k - 1 steps before.
-    // A hop counts from its start: once the player is nearly there, its
-    // lights (the one at its start and those at its bends) go together,
-    // so none of them ever depends on where the player stands.
-    let density = look.density.clamp(1, 2);
-    let step = STEP / density as f32;
-    let first = ((length - (END + KEEP_PAST)) / step).ceil().max(1.0) as i64;
-    let mut k = ((length - KEEP_FROM) / step).floor() as i64;
-    while k >= first {
-        // Numbered in half steps whatever the density, so a light keeps
-        // its number when the look changes.
-        let half = k as u32 * (2 / density);
-        let (from, to) = (length - k as f32 * step, length - (k - 1) as f32 * step);
-        k -= 1;
-        // The hop's lights: at its start, and at each bend in it.
-        let mut s = from;
-        let mut part = 0;
-        while s < to - 0.25 && part < 8 {
-            let e = way.reach(s, to);
-            let (a, b) = (way.at(s), way.at(e));
-            let hop = e - s;
-            let wanted =
-                s <= END + KEEP_PAST && s <= last && (hop >= MIN_HOP || e >= length - 0.25);
-            if wanted {
-                let run = flat(a, b).max(0.01);
-                let yaw = (b[0] - a[0]).atan2(b[2] - a[2]);
-                let slope = ((b[1] - a[1]) / run).atan().clamp(-MAX_SLOPE, MAX_SLOPE);
-                for c in 0..copies {
-                    let key = ((half * 8 + part) << 3) | c;
-                    // What the subtle look has is always there.
-                    let further = c > 0 || half % 2 == 1;
-                    if further && look.level < comes_in(key) {
-                        continue;
+    for (i, walk) in walks.enumerate() {
+        let offset = walk.offset;
+        let way = Way::new(walk.points);
+        let length = way.len();
+        // A stock ray flies on after emission. Leave room for it to stop.
+        let last = length
+            - if walk.stop.is_some() || target.path_ends_short {
+                STEP + 1.
+            } else {
+                BEFORE_WAYPOINT
+            };
+        // Hop k runs from k steps before the waypoint to k - 1 steps before.
+        // A hop counts from its start: once the player is nearly there, its
+        // lights (the one at its start and those at its bends) go together,
+        // so none of them ever depends on where the player stands.
+        let density = look.density.clamp(1, 2);
+        // Even the 5 m window needs an eligible source at night.
+        let spawn_from = (range - STEP).clamp(KEEP_FROM, START);
+        let step = (STEP / density as f32).min(range - spawn_from);
+        let first = ((length + offset - range) / step).ceil().max(1.0) as i64;
+        let mut k = ((length - (KEEP_FROM - offset).max(0.)) / step).floor() as i64;
+        while k >= first {
+            // Numbered in half steps whatever the density, so a light keeps
+            // its number when the look changes.
+            let half = k as u32 * (2 / density);
+            let (from, to) = (length - k as f32 * step, length - (k - 1) as f32 * step);
+            k -= 1;
+            // The hop's lights: at its start, and at each bend in it.
+            let mut s = from;
+            let mut part = 0;
+            while s < to - 0.25 && part < 8 {
+                let e = way.reach(s, to);
+                let (a, b) = (way.at(s), way.at(e));
+                let hop = e - s;
+                let wanted = s + offset <= range
+                    && s <= last
+                    && (hop >= MIN_HOP.min(step) || e >= length - 0.25);
+                if wanted {
+                    let run = flat(a, b).max(0.01);
+                    let yaw = (b[0] - a[0]).atan2(b[2] - a[2]);
+                    let slope = ((b[1] - a[1]) / run).atan().clamp(-MAX_SLOPE, MAX_SLOPE);
+                    for c in 0..copies {
+                        let key = ((half * 8 + part) << 3) | c;
+                        // Each landing has its own last hop. Never move a
+                        // source across the gap to reuse its number.
+                        let key = key | ((i as u32) << 24);
+                        // What the subtle look has is always there.
+                        let further = c > 0 || half % 2 == 1;
+                        if further && look.level < comes_in(key) {
+                            continue;
+                        }
+                        // To the right, to the left, further right, ...
+                        let side = c.div_ceil(2) as f32 * if c % 2 == 1 { 1.0 } else { -1.0 };
+                        let (sy, cy) = yaw.sin_cos();
+                        out.push(Light {
+                            key,
+                            at: [
+                                a[0] + cy * side * look.apart,
+                                a[1],
+                                a[2] - sy * side * look.apart,
+                            ],
+                            on_ground,
+                            yaw: yaw + side * look.fan,
+                            pitch: slope + look.rise + c as f32 * look.lift,
+                            up: look.up + c as f32 * look.stack,
+                            ahead: s + offset,
+                            hop,
+                            spawn_from,
+                        });
                     }
-                    // To the right, to the left, further right, ...
-                    let side = c.div_ceil(2) as f32 * if c % 2 == 1 { 1.0 } else { -1.0 };
-                    let (sy, cy) = yaw.sin_cos();
-                    out.push(Light {
-                        key,
-                        at: [
-                            a[0] + cy * side * look.apart,
-                            a[1],
-                            a[2] - sy * side * look.apart,
-                        ],
-                        on_ground,
-                        yaw: yaw + side * look.fan,
-                        pitch: slope + look.rise + c as f32 * look.lift,
-                        up: look.up + c as f32 * look.stack,
-                        ahead: s,
-                        hop,
-                    });
                 }
+                s = e;
+                part += 1;
             }
-            s = e;
-            part += 1;
+        }
+        out.sort_by(|a, b| a.ahead.total_cmp(&b.ahead));
+    }
+    out
+}
+
+/// Set the sources before the trail compares them with its standing lights.
+/// The clear look stacks six copies. Count a shared origin just once.
+pub fn settle(lights: &mut Vec<Light>, sample: impl Fn(&Light) -> Option<crate::line::Column>) {
+    let same = |a: &Light, b: &Light| a.at == b.at && a.ahead == b.ahead;
+    for group in lights.chunk_by_mut(same) {
+        // The next source may already be on the other side of a crest.
+        let support = sample(&group[0]);
+        for l in group {
+            if let Some(column) = support
+                && let Some(y) = column.raw(l.up)
+            {
+                l.at[1] = column.floor;
+                l.up = y - column.floor;
+            } else {
+                l.up = 0.0;
+            }
         }
     }
-    out.sort_by(|a, b| a.ahead.total_cmp(&b.ahead));
-    out
+    lights.retain(|l| l.up > 0.);
 }
 
 /// What the DLL does with one effect instance.
@@ -405,8 +614,8 @@ pub fn lights(
 pub enum Act {
     /// Make an instance for `slot` at the light.
     Spawn { slot: u32, light: Light },
-    /// Place the slot's instance again; `ground`: it moved over the
-    /// ground, so its height is looked up anew.
+    /// Place the slot's instance again. `ground` distinguishes a change
+    /// in the source placement from a shift of the game's origin.
     Move {
         slot: u32,
         light: Light,
@@ -501,10 +710,9 @@ impl Trail {
             match wanted.filter(|_| same_way) {
                 Some(l) => {
                     let far = flat(st.light.at, l.at) > MOVE_M
-                        || (st.light.at[1] - l.at[1]).abs() > MOVE_M
+                        || (st.light.at[1] + st.light.up) != (l.at[1] + l.up)
                         || angle(st.light.yaw - l.yaw).abs() > MOVE_YAW
-                        || (st.light.pitch - l.pitch).abs() > MOVE_YAW
-                        || (st.light.up - l.up).abs() > MOVE_UP;
+                        || (st.light.pitch - l.pitch).abs() > MOVE_YAW;
                     if far || reframed {
                         st.light = *l;
                         acts.push(Act::Move {
@@ -534,7 +742,7 @@ impl Trail {
         }
         // New lights, nearest first, as far as the cap allows.
         for l in lights {
-            if !(START..=END).contains(&l.ahead)
+            if !(l.spawn_from..=END).contains(&l.ahead)
                 || self.standing.iter().any(|s| s.light.key == l.key)
             {
                 continue;
@@ -630,6 +838,31 @@ mod tests {
             Act::Fade { slot } => Some(*slot),
             _ => None,
         })
+    }
+
+    /// Finding 13: a smoothed piece starts up to 25 cm off the graph's
+    /// point it joins. That is no other floor, and a jump keeps the light.
+    #[test]
+    fn a_seam_in_the_height_or_a_jump_does_not_end_the_light() {
+        let path = vec![
+            [0., 10., 0.],
+            [0., 10., 20.],
+            [0., 9.8, 20.],
+            [0., 10., 40.],
+        ];
+        let mut t = on_map_target([0., 10., 40.], path);
+        t.path_heights = true;
+        let len = |t: &GuideTarget, player| {
+            approach(t, player).map(|(p, ..)| p.windows(2).map(|w| flat(w[0], w[1])).sum::<f32>())
+        };
+        assert_eq!(len(&t, [0., 10., 5.]), Some(35.));
+        assert_eq!(len(&t, [0., 17., 5.]), Some(35.));
+        // Far over it, or under it: another floor.
+        assert_eq!(len(&t, [0., 19., 5.]), None);
+        assert_eq!(len(&t, [0., 5., 5.]), None);
+        t.path_local[2][1] = 7.;
+        t.path_local[3][1] = 7.;
+        assert_eq!(len(&t, [0., 10., 5.]), Some(15.));
     }
 
     #[test]
@@ -830,6 +1063,56 @@ mod tests {
         );
         assert_eq!(trail.count(), (0, 0));
         assert!(trail.slots().is_empty());
+    }
+
+    #[test]
+    fn ray_sources_stay_at_the_selected_height_on_a_crest_and_in_a_dip() {
+        let t = on_map_target([0., 0., 100.], Vec::new());
+        let look = Look {
+            up: 1.2,
+            ..Look::CLEAR
+        };
+        let mut sources = lights(&t, [0.; 3], &on(), &look);
+        let i = std::cell::Cell::new(0);
+        settle(&mut sources, |_| {
+            let floor = [0., 4., 0., -4.][i.get() % 4];
+            i.set(i.get() + 1);
+            crate::line::Column::new(floor, None)
+        });
+        assert!(i.get() >= 5);
+        assert!(sources.iter().all(|l| (l.up - 1.2).abs() < 0.001));
+    }
+
+    #[test]
+    fn ray_copies_share_headroom_and_a_small_height_change_moves_the_source() {
+        let t = on_map_target([0., 0., 100.], Vec::new());
+        let mut trail = Trail::default();
+        let mut sources = lights(&t, [0.; 3], &on(), &Look::CLEAR);
+        let calls = std::cell::Cell::new(0);
+        settle(&mut sources, |_| {
+            calls.set(calls.get() + 1);
+            crate::line::Column::new(1., Some(1.72))
+        });
+        assert_eq!(sources.len(), calls.get() * Look::CLEAR.copies as usize);
+        assert!(sources.iter().all(|l| (l.up - 0.6).abs() < 0.001));
+        let count = trail.step(0, Some(("r", 1)), "a", &sources, false).len();
+        assert!(count > 0);
+        let mut lower = lights(
+            &t,
+            [0.; 3],
+            &on(),
+            &Look {
+                up: 0.5,
+                ..Look::CLEAR
+            },
+        );
+        settle(&mut lower, |_| crate::line::Column::new(1., Some(1.72)));
+        let acts = trail.step(10, Some(("r", 1)), "a", &lower, false);
+        assert_eq!(acts.len(), count);
+        assert!(
+            acts.iter()
+                .all(|a| matches!(a, Act::Move { light, .. } if light.up == 0.5))
+        );
     }
 
     #[test]

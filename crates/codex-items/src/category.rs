@@ -191,13 +191,11 @@ impl Category {
     }
 
     /// Bulk items, hidden on the map until the player asks for them.
+    /// Runes are shown: a Golden Rune is worth finding (owner, stage 72).
     pub fn hidden_at_first(self) -> bool {
         matches!(
             self,
-            Category::CraftingMaterials
-                | Category::Ammunition
-                | Category::Multiplayer
-                | Category::Runes
+            Category::CraftingMaterials | Category::Ammunition | Category::Multiplayer
         )
     }
 }
@@ -418,9 +416,6 @@ mod tests {
             .filter(|c| c.hidden_at_first())
             .map(|c| c.as_str())
             .collect();
-        assert_eq!(
-            hidden,
-            ["ammunition", "crafting_materials", "multiplayer", "runes"]
-        );
+        assert_eq!(hidden, ["ammunition", "crafting_materials", "multiplayer"]);
     }
 }

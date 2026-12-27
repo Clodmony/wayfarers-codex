@@ -93,6 +93,13 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+/// Whether a program is Elden Ring at all, in any version: its product name
+/// says so, or its file name does (a renamed game still has the product name).
+pub fn is_game(product: Option<&str>, file: Option<&str>) -> bool {
+    product.is_some_and(|p| normalize(p) == "eldenring")
+        || file.is_some_and(|f| normalize(f).starts_with("eldenring"))
+}
+
 /// Checks what the executable says. `read` is the version resource, or why
 /// it could not be read. `simulated` replaces the version (test runs only).
 pub fn check(read: Result<ExeInfo, String>, simulated: Option<&str>) -> VersionCheck {
@@ -146,6 +153,24 @@ pub fn check(read: Result<ExeInfo, String>, simulated: Option<&str>) -> VersionC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_game_starts_the_mod() {
+        assert!(is_game(Some("ELDEN RING™"), Some("eldenring.exe")));
+        // Renamed for a launcher: the product name says it.
+        assert!(is_game(
+            Some("ELDEN RING™"),
+            Some("start_protected_game.exe")
+        ));
+        // No readable resource: the file name does.
+        assert!(is_game(None, Some("eldenring.exe")));
+        assert!(!is_game(None, Some("rundll32.exe")));
+        assert!(!is_game(
+            Some("Microsoft® Windows® Operating System"),
+            Some("rundll32.exe")
+        ));
+        assert!(!is_game(None, None));
+    }
 
     fn exe(product: &str, version: &str, language: u16) -> Result<ExeInfo, String> {
         Ok(ExeInfo {

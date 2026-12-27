@@ -112,6 +112,7 @@
       const file = await res.json();
       index(file);
       places.file = file;
+      updateGuide(); // the travel hint finds its grace now
       // The Items panel names the place near each merchant from this list.
       if (window.codexItems) window.codexItems.renderItemsPanel();
     } catch {
@@ -273,6 +274,37 @@
   function dungeonInside(id) {
     return [...all().filter((q) => q.dungeon === id && q.kind === "boss"),
       ...all().filter((q) => q.dungeon === id && q.kind === "grace")].map(candidateOf);
+  }
+
+  // The game's name for the area around a spot ("Siofra River"): that of
+  // the nearest Site of Grace. Areas lie over each other, so a height
+  // counts double. Graces inside small dungeons name none. A castle or a
+  // city is a block of its own (`block`, "m11_00"), told by its own graces
+  // alone: Leyndell stands twice at one place, before and after the fire.
+  const blockOf = (p) => (/^g\d{6}$/.test(p.id || "") ? `m${p.id.slice(1, 3)}_${p.id.slice(3, 5)}` : "");
+  function areaAt(name, x, y, h, block) {
+    let graces = (places.byMap[name] || []).filter((p) => p.kind === "grace" && p.region && !p.dungeon);
+    const own = String(block || "").slice(0, 6);
+    if (own && !/^m6[01]/.test(own)) {
+      const inside = graces.filter((p) => blockOf(p) === own);
+      if (inside.length) graces = inside;
+    }
+    let best = null, least = Infinity;
+    for (const p of graces) {
+      const up = typeof h === "number" && typeof p.h === "number" ? 2 * (h - p.h) : 0;
+      const d = Math.hypot(x - p.x, y - p.y, up);
+      // Seen from outside, the city as it stands before the fire: its graces
+      // come first, those after it are the same to a few centimetres.
+      if (d < least - 1) [best, least] = [p.region, d];
+    }
+    return best;
+  }
+
+  // The bosses and graces of an area, those of its small dungeons left out.
+  function areaInside(name, area) {
+    const here = (kind) => (places.byMap[name] || []).filter((p) => p.kind === kind && !p.dungeon
+      && (p.region || areaAt(name, p.x, p.y, p.h)) === area);
+    return [...here("boss"), ...here("grace")].map(candidateOf);
   }
 
   // What the places layer shows inside `bounds` on the map shown (on a
@@ -623,6 +655,6 @@
     return p ? () => open(p) : null;
   });
 
-  window.codexPlaces = { places, layer, redraw, KINDS, goTo, open, search, dungeonPlace, dungeonInside, bossOf, symbolEl, kindLine, nameShown, wikiTitle,
+  window.codexPlaces = { places, layer, redraw, KINDS, goTo, open, search, dungeonPlace, dungeonInside, areaAt, areaInside, bossOf, symbolEl, kindLine, nameShown, spoilerFree, wikiTitle,
     candidateOf, candidatesIn, insideCandidates };
 })();

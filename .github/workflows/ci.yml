@@ -54,6 +54,12 @@ jobs:
       - name: Clippy (Windows)
         run: cargo clippy --locked -p codex-dll -p codex-map -p codex-items -p codex-core -p codex-install --all-targets --target "$WIN" -- -D warnings
 
+      - name: Clippy (Windows, test build)
+        run: cargo clippy --locked -p codex-dll --all-targets --target "$WIN" --features game-tests -- -D warnings
+
+      - name: No test code in a release
+        run: scripts/no-test-code.sh
+
       - name: Build (Windows)
         run: cargo build --locked -p codex-dll -p codex-install --release --target "$WIN"
 

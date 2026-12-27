@@ -163,6 +163,12 @@ input::placeholder { color: #91a2a9; }
   padding: 1px 6px; font-size: 12px;
 }
 .leaflet-tooltip.pin-label::before { display: none; }
+.leaflet-tooltip.travel-label {
+  background: var(--float); color: #fff; border: 1px solid #b86bff;
+  border-radius: 6px; padding: 3px 7px; font-size: 12px; font-weight: 500;
+}
+.leaflet-tooltip-top.travel-label::before { border-top-color: #b86bff; }
+.leaflet-tooltip-bottom.travel-label::before { border-bottom-color: #b86bff; }
 .labels-off .pin-label { display: none; }
 .pop { display: grid; gap: 6px; }
 .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: var(--panel); color: var(--text); }
@@ -269,6 +275,11 @@ main.pair { display: block; max-width: 420px; margin: 0 auto; padding: 24px 18px
   border: 2px solid #15130f; font: 600 11px/1 system-ui, sans-serif;
 }
 .item-cluster.done { background: rgba(138, 130, 114, 0.75); }
+/* The items' canvas under the labels of its layer (caves, groups, merchants).
+   Leaflet stacks a label by how far down the map it lies, less than nothing
+   above its top edge, and any canvas at 100: a label in the top 100 px lay
+   under it and got no click. */
+.leaflet-items-pane canvas { z-index: -1000000; }
 .item-dungeon {
   width: auto !important; height: auto !important; white-space: nowrap;
   margin-left: -18px !important; margin-top: -11px !important;
@@ -554,11 +565,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, summary:focus-visibl
 .brand-mark { color: var(--accent); width: 37px; height: 38px; }
 .brand h1 { font: 720 21px/1.1 var(--sans); letter-spacing: -.85px; }
 .brand h1 span { color: var(--accent); }
+.brand-sub { margin-top: 2px; line-height: 1.2; }
+#updated { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 14px; padding: 7px 14px; background: #2a2119; border-bottom: 1px solid var(--line); color: var(--warn); font-weight: 600; text-align: center; }
+#updated[hidden] { display: none; }
 #status { margin: 0 0 0 auto; padding: 0; background: none; font-size: 12px; max-width: 19vw; white-space: normal; line-height: 1.25; }
 #status::before { width: 7px; height: 7px; margin-right: 8px; }
 #status.pill-ok::before { box-shadow: 0 0 0 4px #80dabb15; }
 #logbook-open { margin: 0; padding: 0 15px; background: #222328; font-size: 13px; font-weight: 550; height: 38px; gap: 9px; }
 #logbook-open:hover { background: #303137; }
+.clock { flex: none; padding: 0 4px; border: 0; background: none; color: white; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* A phone shows the time itself. */
+@media (max-width: 480px) { .clock { display: none; } }
 #logbook-open svg { color: inherit; }
 #maptabs { order: 0; margin: 0; position: absolute; left: 50%; transform: translateX(-50%); height: 100%; width: auto; gap: 6px; }
 .app-header { position: relative; }
@@ -696,13 +713,76 @@ input[role=switch]:focus-visible { outline-offset: 3px; }
 #hud-text { display: block; color: white; font-size: 15px; font-weight: 620; line-height: 1.35; }
 /* What opens a closed way on the path (stage 57): the bar's line and the
    route list's, under the next waypoint. */
-.wp-gate { flex-basis: 100%; color: #b0761a; font-size: 12px; line-height: 1.3; padding: 2px 0 0 30px; }
+.wp-gate { flex-basis: 100%; color: #b0761a; font-size: 12px; line-height: 1.3; padding: 2px 0 0 var(--wp-text); }
 .wp-gate button.link { font: inherit; text-decoration: underline; padding: 0; margin-left: 4px; }
+.wp-travel { flex-basis: 100%; color: var(--muted); font-size: 12px; line-height: 1.3; padding: 2px 0 0 var(--wp-text); }
+.wp-travel button.link { font: inherit; color: inherit; text-decoration: underline; padding: 0; text-align: left; }
+.wp-travel .travel-row { margin-top: 4px; }
+/* A stop that waits on a quest (stage 72): what it waits on, "Make the
+   quest my route" and "Skip this stop". */
+.wp-tag.wp-tag-quest { color: var(--warn); text-transform: none; }
+.wp-quest { flex-basis: 100%; color: var(--warn); font-size: 12px; line-height: 1.3; padding: 2px 0 0 var(--wp-text); }
+/* What blocks a stop's item (gates.js): a lock as a quest, else quieter. */
+.wp-tag.wp-tag-gate { color: var(--muted); text-transform: none; }
+.wp-tag.wp-tag-lock { color: var(--warn); }
+/* No box beside the one of "Next", and never broken in two: a tag that
+   does not fit goes below. */
+.wp-row-next .wp-tag-gate { background: none; padding: 0; }
+.wp-sub { flex-wrap: wrap; column-gap: 6px; }
+.wp-sub > * { white-space: nowrap; }
+.wp-block:not(.wp-block-lock) { color: var(--muted); }
+.item-gate { color: var(--warn); }
+.wp-quest.lost { color: var(--muted); }
+.wp-quest-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 #hud-gate { display: block; color: #f3c77a; font-size: 13px; font-weight: 560; line-height: 1.35; }
 #hud-gate[hidden] { display: none; }
 #hud-gate button.link { color: #ffd99a; font: inherit; text-decoration: underline; padding: 0; margin-left: 4px; }
+.gate-item { display: block; margin-top: 2px; }
+#hud-gate button.link { line-height: inherit; }
 #hud-range { color: #eeeef2; font-weight: 600; font-size: 15px; font-variant-numeric: tabular-nums; border-left: 1px solid #fff3; padding: 5px 0 5px 18px; margin-left: 9px; }
 #hud-ft { flex-basis: 100%; }
+#hud-walls, #wall-answer, .wall-heading, #wall-list li { display: flex; gap: 10px; align-items: center; }
+#hud-walls { flex-shrink: 0; }
+#hud-walls button, #wall-answer button { font-size: 13px; min-height: 36px; }
+#wall-here { border-color: #ff975671; color: #ffc092; background: #ff824213; }
+#wall-here:hover { background: #ff824228; }
+#wall-answer { flex-basis: 100%; font-size: 13px; color: #f1d3a3; }
+#wall-dialog { color: inherit; background: var(--float); border: 1px solid #ffffff30; border-radius: 14px; width: min(92vw, 440px); max-height: 80dvh; padding: 18px; box-shadow: var(--shadow); }
+#wall-dialog::backdrop { background: #08090dad; }
+.wall-heading, #wall-list li { justify-content: space-between; }
+.wall-heading h2, #wall-list { padding: 0; margin: 0; }
+#wall-list li { padding: 12px 0; border-top: 1px solid #ffffff24; line-height: 1.5; font-size: 14px; }
+#wall-list small { display: block; color: #c1c1c9; }
+#wall-list button { flex-shrink: 0; }
+@media (max-width: 760px) {
+  #hud-walls { flex-basis: 100%; justify-content: space-between; }
+  #hud-walls button, #wall-answer button, #wall-dialog button { min-height: 42px; }
+}
+/* A wide map: the two buttons stack at the bar's right end, in the row of its
+   text, so the bar stays about as tall as without them (a row of their own
+   covered map points). Where the text would get too narrow they wrap to a row. */
+@container map (min-width: 820px) {
+  #hud-walls { flex-direction: column; align-items: stretch; gap: 3px; }
+  #hud-walls button { min-height: 30px; }
+  #hud-walls .link { flex: none; min-height: 20px; font-size: 12px; text-align: center; }
+  .guidance { min-width: 130px; }
+}
+/* Where that row is only just wide enough (a 1280 px window with the panel
+   open): closer together, or the buttons drop to a row of their own whenever
+   the distance gets a figure longer, and the bar jumps to half as tall again. */
+@container map (min-width: 820px) and (max-width: 920px) {
+  #hud { gap: 10px; padding-inline: 12px; }
+  #hud-range { margin-left: 0; padding-left: 12px; }
+  .guidance { min-width: 96px; }
+}
+/* The travel hint as a button, and its offer under it (finding 44). */
+#hud-ft:has(.hud-travel) { padding: 0; background: none; border: 0; }
+.hud-travel { display: block; width: 100%; min-height: 34px; padding: 6px 10px; font: inherit; font-size: 12px; line-height: 1.3; color: #ffe2b4; background: #53412e; border: 1px solid #a98a58; border-radius: 6px; text-align: left; white-space: normal; }
+.hud-travel::after, .wp-travel-hint::after { content: " ›"; }
+.hud-travel:hover, .hud-travel[aria-expanded="true"] { background: #6a5338; }
+#hud-offer { flex-basis: 100%; min-width: 0; }
+#hud-offer:empty { display: none; }
+#hud-offer .travel-row { margin: 0; }
 #where { bottom: auto; top: 78px; }
 #toast { bottom: 106px; z-index: 1025; }
 #inside-map { right: 84px; bottom: 110px; }
@@ -880,7 +960,9 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 #panel-content { scroll-padding-block: 112px 28px; }
 
 /* Dragging a waypoint in the list by its grip (stage 40). */
-#waypoints { position: relative; }
+/* `--wp-text`: where the names start, past the grip and the circle; the
+   lines under a stop start there too, clear of the dotted line. */
+#waypoints { position: relative; --wp-text: 60px; }
 .wp-grip { flex: none; align-self: stretch; width: 20px; margin: -6px 2px -6px -6px; display: grid; place-items: center; cursor: grab;
   touch-action: none; color: #6c6d75; }
 .wp-grip::before { content: ""; width: 10px; height: 15px; background: radial-gradient(circle, currentColor 1.2px, transparent 1.7px) 0 0 / 5px 5px; }
@@ -900,14 +982,16 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 #map.dungeon-open .leaflet-npcs-pane, #map.dungeon-open .leaflet-journey-pane,
 #map.dungeon-open .leaflet-via-pane, #map.dungeon-open .leaflet-explored-pane { display: none; }
 #map .leaflet-dungeon-pane img.dungeon-floor { image-rendering: auto; }
-#dungeon-bar {
+#dungeon-bar, #area-bar {
   position: absolute; left: 50%; transform: translateX(-50%); top: var(--edge, 14px); z-index: 900;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center;
   max-width: calc(100% - 120px); padding: 6px 8px 6px 14px; font-size: 13px;
   background: var(--float); border: 1px solid #ffffff1c; border-radius: 11px; box-shadow: var(--shadow);
 }
-#dungeon-bar[hidden] { display: none; }
-#dungeon-bar .dungeon-name { font-weight: 600; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+#dungeon-bar[hidden], #area-bar[hidden] { display: none; }
+/* A message stands under an open bar, so the bar's buttons stay in reach. */
+:is(#dungeon-bar, #area-bar):not([hidden]) ~ #notice { top: 76px; }
+:is(#dungeon-bar, #area-bar) .dungeon-name { font-weight: 600; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 #dungeon-bar .dungeon-floors { display: flex; align-items: center; gap: 6px; }
 #dungeon-bar .dungeon-floors[hidden] { display: none; }
 #dungeon-bar .dungeon-floor-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -917,6 +1001,13 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 .dungeon-floor-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: #ff87501a; }
 .dungeon-floor-btn.here::after { content: ""; position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: #ff6835; }
 #dungeon-bar:not([hidden]) ~ #where { top: 76px; }
+/* A narrow map (split view): a row of its own under the map's controls. */
+@container map (max-width: 775px) {
+  #dungeon-bar, #area-bar { left: var(--edge); right: var(--edge); top: calc(var(--edge) + 54px); transform: none;
+    width: fit-content; max-width: none; margin-inline: auto; }
+  #area-bar:not([hidden]) ~ #notice { top: 126px; }
+  #dungeon-bar:not([hidden]) ~ :is(#notice, #where) { top: 170px; }
+}
 .dungeon-mark { display: flex; align-items: center; }
 .dungeon-link { gap: 2px; font: 600 11px/1 system-ui, sans-serif; color: #f4f4f5; text-shadow: 0 1px 2px #000; }
 .dungeon-link .dm-sign { width: 22px; height: 22px; border-radius: 50%; background: #2d6f86; border: 2px solid #f4f4f5;
@@ -942,11 +1033,12 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 .dungeon-open-row { margin: 6px 0 0; }
 @media (max-width: 700px) {
   /* Its own row under the map's top controls, the name shortened. */
-  #dungeon-bar { left: 12px; right: 12px; top: 66px; transform: none; max-width: none; flex-wrap: nowrap;
+  #dungeon-bar, #area-bar { left: 12px; right: 12px; top: 66px; transform: none; width: auto; max-width: none; flex-wrap: nowrap;
     justify-content: flex-start; gap: 6px; padding: 5px 6px 5px 10px; }
-  #dungeon-bar .dungeon-name { flex: 1 1 auto; min-width: 0; max-width: none; }
+  :is(#dungeon-bar, #area-bar) .dungeon-name { flex: 1 1 auto; min-width: 0; max-width: none; }
   #dungeon-bar .dungeon-floor-list { overflow-x: auto; max-width: 52vw; }
-  #dungeon-bar:not([hidden]) ~ #where { top: 122px; }
+  #dungeon-bar:not([hidden]) ~ :is(#notice, #where) { top: 122px; }
+  :is(#dungeon-bar, #area-bar):not([hidden]) ~ #notice { top: 122px; }
   #dungeon-bar .dungeon-floor-label { display: none; }
 }
 
@@ -971,8 +1063,9 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 #panel button.mode.mode-select { background: none; color: var(--accent); border: 1px dashed var(--accent); }
 #panel button.mode.mode-select[aria-pressed=true] { background: var(--accent); color: #22130b; }
 #panel button.mode.mode-select::before { content: none; }
-.waypoint-heading h2 { white-space: nowrap; }
-.waypoint-tools { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.waypoint-heading { flex-wrap: wrap; }
+.waypoint-heading h2, .waypoint-tools button { white-space: nowrap; }
+.waypoint-tools { display: flex; gap: 10px; align-items: center; min-width: 0; margin-left: auto; }
 #route-best { background: none; border: 0; min-height: 32px; flex: none; color: var(--muted); padding: 0;
   display: inline-flex; align-items: center; gap: 6px; font-weight: 550; font-size: 12px; }
 #route-best-undo { min-height: 32px; font-size: 12px; }
@@ -988,3 +1081,17 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 #select-box .select-include { display: block; margin: 0 0 8px; }
 .add-all-row { margin: 8px 0 0; }
 #items-add-shown { margin: 6px 0; }
+
+/* "Report a problem" (web/report.js). */
+.report-row { margin: 18px 0 4px; }
+button#report-open { flex: none; color: var(--muted); text-decoration: underline; min-height: 30px; }
+.report { width: 560px; max-width: calc(100% - 32px); max-height: 88vh; overflow: auto; padding: 22px; color: var(--text);
+  background: var(--panel); border: 1px solid #657079; border-radius: 8px; }
+.report::backdrop { background: #070d12bd; }
+.report h2 { margin: 0 0 10px; }
+.report-note { display: block; margin: 12px 0; }
+.report-note textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 5px; font: inherit; color: var(--text);
+  background: #0c0d10; border: 1px solid #676a73; border-radius: 5px; padding: 7px; }
+#report-text { max-height: 34vh; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#report-state { overflow-wrap: anywhere; user-select: text; }
+.report-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 16px; }

@@ -10,6 +10,11 @@
 //! the grid blocks alone are built. `check` then finds a few known paths
 //! (research D's proof at the Church of Elleh, and the tour's graces).
 //!
+//!   wine codex-paths-build.exe collision-pilot <game folder> <rows.json> <places.json> [probes.json]
+//!
+//! Prints a stock archive collision audit. Optional probes map block names to
+//! lists of [map X, map Y, height] in metres. No files are written.
+//!
 //!   wine codex-paths-build.exe <game folder> <out folder> dump <archive path>…
 //!
 //! writes those files out of the game's archives, out of their DCX, and a
@@ -27,6 +32,14 @@
 //! it, the path from that ground must end at the place's own height.
 //!
 //!   codex-paths-build check-inside <paths folder> <places.json> <items.json> [out.json]
+//!
+//! `INSIDE_DROPS=1` prints a DROP_ROUTE JSON line for each complete
+//! destination, with directed descents on the chosen walk. This uses
+//! original node IDs for joining to a survey, never smoothed coordinates.
+//!
+//! Compare reports from the same inputs with
+//! `python3 scripts/census-diff.py before.json after.json`. Older reports
+//! need a separate --strict-baseline (the same run rejecting short legs).
 //!
 //! (any platform) the small dungeons' census of `DEPTH=1`'s `inside`
 //! phase, offline: a planned walk from each dungeon's mark on the map to
@@ -58,21 +71,62 @@
 //! point to a waypoint at the second (in `dungeon`, when given): where it
 //! ends, and whether it leads to a dungeon's entrance in its stead.
 //!
-//!   codex-paths-build check-order <paths folder> <places.json> <items.json> <dungeon id or area name> [x,y,h]
+//!   codex-paths-build check-order <paths folder> <places.json> <items.json> <dungeon id, area name or points:<name>|<name>...> [x,y,h]
 //!
 //! (any platform) stage 53's best order on real data: every item, grace
 //! and boss of a small dungeon (`m30_02`) or a legacy dungeon's area (its
 //! name, as the item list's `areas` have it), at the place it really is,
 //! ordered from `x,y,h` (else the dungeon's mark on the map); prints the
 //! walking length in the list's order, in a straight-line order and in
-//! the best order, with the times.
+//! the best order, with the times. `points:` takes places by name from
+//! anywhere on the maps. With `ORDER_LIT=<region>|<region>` the graces of
+//! those regions are lit and the route's own graces light as it reaches
+//! them (stage 60's travel between graces).
+//! `ORDER_DUMP=<file>` writes every pair of the table (metres, how), the
+//! best order and the insert of the last point, to compare two builds;
+//! with `ORDER_VERIFY=1` (and `ORDER_WORLD=1`) every pair without a walk
+//! is searched again across the maps (stage 62).
+
+// check-actions <paths folder> <report.jsonl> (defaults to observed).
+#[path = "codex-paths-build/actions.rs"]
+mod actions;
+
+#[path = "codex-paths-build/preview.rs"]
+mod preview;
+#[path = "codex-paths-build/pull.rs"]
+mod pull;
+
+#[cfg(windows)]
+#[path = "codex-paths-build/collision.rs"]
+mod collision;
 
 #[cfg(windows)]
 fn main() -> Result<(), String> {
     use codex_core::coords::{LegacyConv, MapName, WorldMapper};
-    use codex_map::pathgraph::{PATHS_DIR, PathEvent, ensure_paths, graph_path};
+    use codex_map::pathgraph::{PATHS_DIR, PathEvent, PathInputs, ensure_paths_from, graph_path};
 
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "preview-display") {
+        return pull::display(&args[2..]);
+    }
+    if args.get(1).is_some_and(|s| s == "preview-pull") {
+        return pull::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|s| s == "preview-walks") {
+        return preview::walks(&args[2..]);
+    }
+    if args.get(1).is_some_and(|s| s == "preview-probe") {
+        return preview::stock::probe(&args[2..]);
+    }
+    if args.get(1).is_some_and(|s| s == "preview-mist") {
+        return preview::stock::run(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("check-actions") && args.len() == 4 {
+        return actions::report(&args[2], &args[3]);
+    }
+    if args.get(1).map(String::as_str) == Some("collision-pilot") {
+        return collision::run(&args[2..]);
+    }
     if args.get(1).map(String::as_str) == Some("check-links") && args.len() >= 3 {
         return check_links(&args[2], args.get(3).map(String::as_str));
     }
@@ -183,6 +237,7 @@ fn main() -> Result<(), String> {
         );
         return failed.map_or(Ok(()), |e| Err(format!("plans failed: {e}")));
     }
+    let rows = objact_rows();
     // The passages (fog gates, doors, ladders, lifts) from the map layouts.
     let passages = || {
         let files = codex_items::GameFiles::open(game_dir, &mods, &oodle)?;
@@ -191,7 +246,6 @@ fn main() -> Result<(), String> {
         // running game has, from `CODEX_OBJACT` (a JSON object: row id ->
         // {failed_msg, dummy, item_type, item}); without it only the
         // scripts' gates.
-        let rows = objact_rows();
         p.gates = codex_items::gates::read(&files, &mapper, &rows)?;
         println!(
             "{} passages, {} connections and {} gates read ({} ObjAct rows)",
@@ -202,11 +256,15 @@ fn main() -> Result<(), String> {
         );
         Ok(p)
     };
-    ensure_paths(
+    ensure_paths_from(
         game_dir,
         data_dir,
         &oodle,
-        &mapper,
+        PathInputs {
+            mapper: &mapper,
+            mods: &mods,
+            actions: &codex_items::gates::action_inputs(&rows),
+        },
         &passages,
         &mut |ev| match ev {
             PathEvent::Building(done, total) => {
@@ -697,7 +755,7 @@ fn spring_report(
     // The Sites of Grace near the Church of Elleh whose way from it
     // takes a spring, as the page's routes find it: the walk on the
     // map's own graph first, the spring where it saves the walk around.
-    const ELLEH: [f32; 3] = [3683.0, 7257.0, 120.0];
+    use codex_items::shadow::ELLEH;
     let over = codex_core::coords::MapName::Overworld;
     if let Some(g) = graphs.iter().find(|g| g.map == over) {
         let mut took = Vec::new();
@@ -758,23 +816,41 @@ fn spring_report(
 /// `check-links`: the connections, known paths across the maps, and the
 /// doors at walls (see the top of this file).
 /// The world state the checks take (stage 57), from `CODEX_STATE`:
-/// `open` or unset, every way open (as the game without a world state);
+/// `open` or unset, historical raw baseline (never a live snapshot);
 /// `fresh`, a new character's world (no flag on, no key held);
 /// `flags:<id>,<id>[;items:<id>,...]`, those flags on and keys held.
+/// `observed[;flags:...][;items:...]` applies live interaction rules.
+/// Repeat an item id to model a stack. Append `;mounted:1` or `;mounted:0`
+/// to specify a known movement mode.
 fn census_state() -> Option<codex_core::ways::WorldState> {
+    parse_census_state(&std::env::var("CODEX_STATE").unwrap_or_default())
+}
+
+fn parse_census_state(v: &str) -> Option<codex_core::ways::WorldState> {
     use codex_core::ways::WorldState;
-    let v = std::env::var("CODEX_STATE").unwrap_or_default();
-    match v.as_str() {
+    match v {
         "" | "open" => None,
         "fresh" => Some(WorldState::fresh()),
         _ => {
-            let mut s = WorldState::fresh();
-            for part in v.split(';') {
+            let mut parts = v.split(';').peekable();
+            let mut s = if parts.next_if_eq(&"observed").is_some() {
+                WorldState::observed()
+            } else {
+                WorldState::fresh()
+            };
+            for part in parts {
                 let (k, list) = part.split_once(':').unwrap_or((part, ""));
                 let ids = list.split(',').filter_map(|x| x.trim().parse::<u32>().ok());
                 match k {
                     "flags" => s.flags.extend(ids),
-                    "items" => s.items.extend(ids),
+                    "items" => ids.for_each(|id| s.count_item(id, 1)),
+                    "mounted" if s.live() => {
+                        s.mounted = match list {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -792,11 +868,54 @@ fn census_state_name() -> String {
     }
 }
 
+/// The connections the census's world state lets through (stage 57b),
+/// with what the closed ones need.
+fn stated_links(links: Vec<codex_core::paths::Link>) -> Vec<codex_core::paths::Link> {
+    let Some(s) = census_state() else {
+        return links;
+    };
+    let open = links
+        .iter()
+        .filter_map(|l| l.allowed_direction(&s))
+        .collect();
+    let closed: Vec<_> = links
+        .iter()
+        .filter(|l| !l.available(false, &s) || (l.two_way && !l.available(true, &s)))
+        .collect();
+    println!(
+        "connections closed in the {} state: {}",
+        census_state_name(),
+        closed.len()
+    );
+    for l in &closed {
+        if let Some(g) = &l.gate {
+            println!("    connection {} closed: {}", l.entity, g.says());
+        }
+    }
+    open
+}
+
+fn bind_actions(g: &mut codex_core::paths::Graph, dir: &std::path::Path) {
+    use codex_core::navigate::{LINKS_FILE, read_climbs, read_fall_ways};
+    let links: Vec<codex_core::paths::Link> = std::fs::read(dir.join(LINKS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    g.set_fall_ways(&read_fall_ways(Some(dir), g.map));
+    g.set_climbs(&read_climbs(Some(dir), g.map));
+    g.set_leaps(&codex_core::navigate::read_leaps(Some(dir), g.map));
+    g.bind_link_drops(&links);
+    let bytes = std::fs::read(codex_map::pathgraph::graph_path(dir, g.map)).unwrap_or_default();
+    if let Some(Err(said)) = codex_core::navigate::bind_drops(g, dir, &bytes) {
+        eprintln!("{said}");
+    }
+}
+
 /// A graph as the census's world state leaves it.
 fn stated(g: codex_core::paths::Graph) -> codex_core::paths::Graph {
     match census_state() {
         Some(s) => g.with_state(&s).unwrap_or(g),
-        None => g,
+        None => g.open_walk(),
     }
 }
 
@@ -811,8 +930,7 @@ fn check_links(dir: &str, places: Option<&str>) -> Result<(), String> {
         let p = codex_map::pathgraph::graph_path(dir, map);
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let mut g = Graph::from_bytes(&b)?;
-        g.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
-        g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
+        bind_actions(&mut g, dir);
         Ok(Arc::new(stated(g)))
     };
     let t = Instant::now();
@@ -830,6 +948,7 @@ fn check_links(dir: &str, places: Option<&str>) -> Result<(), String> {
     let text = std::fs::read_to_string(dir.join(codex_core::navigate::LINKS_FILE))
         .map_err(|e| format!("links: {e}"))?;
     let links: Vec<Link> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let links = stated_links(links);
     let t = Instant::now();
     let mut graphs = vec![over.clone(), under.clone()];
     graphs.extend(dlc.clone());
@@ -864,7 +983,7 @@ fn check_links(dir: &str, places: Option<&str>) -> Result<(), String> {
     // Known paths: (name, from map, pixel, height, to map, pixel, height).
     use MapName::{Dlc as D, Overworld as O, Underground as U};
     type Case<'a> = (&'a str, MapName, [f32; 3], MapName, [f32; 3]);
-    let elleh = [3683.0, 7257.0, 120.0];
+    let elleh = codex_items::shadow::ELLEH;
     let mut cases: Vec<Case> = vec![
         (
             "Elleh -> Siofra River Well Depths",
@@ -1298,8 +1417,16 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
         if let Ok(b) = std::fs::read(&p) {
             let mut g = Graph::from_bytes(&b)?;
             g.set_dungeons(inside_dungeons(Some(dir_p), map));
-            g.set_falls(&codex_core::navigate::read_falls(Some(dir_p), map));
-            g.set_climbs(&codex_core::navigate::read_climbs(Some(dir_p), map));
+            bind_actions(&mut g, dir_p);
+            // With the game's own map the measured steps must be on.
+            println!(
+                "{} the {} graph is the surveyed one",
+                if g.surveyed() { "PASS" } else { "FAIL" },
+                map.as_str()
+            );
+            if state.is_none() {
+                g = g.open_walk();
+            }
             let raw = Arc::new(g);
             let g = state
                 .as_ref()
@@ -1314,7 +1441,11 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
+    let links = stated_links(links);
     let world = World::new(graphs.values().cloned().collect(), &links);
+    for reason in &world.unplaced_reasons {
+        println!("unplaced {reason}");
+    }
     let places = read(places)?;
     let items = read(items)?;
     let f = |v: &Value| v.as_f64().map(|x| x as f32);
@@ -1392,12 +1523,20 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
             println!("{d} {name}: no mark on the map");
             continue;
         };
-        let (mut missed, mut noted) = (Vec::new(), Vec::new());
+        let (mut missed, mut noted, mut strict_missed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut conditional = Vec::new();
         for (kind, what, at) in list {
-            let why = boss_only(
-                kind,
-                why_missed(&mut graph, &world, (map, mark), map, *at, Some(d)),
-            );
+            let (why, partial, needs, drops) =
+                why_missed(&mut graph, &world, (map, mark), map, *at, Some(d));
+            let why = boss_only(kind, why);
+            if let Some(reason) = strict_failure(&why, partial) {
+                strict_missed.push(json!({"kind":kind,"name":what,"at":at,"why":reason}));
+            } else if let Some(need) = needs {
+                conditional.push(json!({"kind":kind,"name":what,"at":at,"why":need}));
+            }
+            if !partial && !matches!(why, Walk::Missed(_)) {
+                print_drops(d, kind, what, map, *at, drops);
+            }
             let k = by_kind.entry(kind.clone()).or_default();
             k[1] += 1;
             total += 1;
@@ -1436,7 +1575,7 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
             }
         );
         if let (Some(s), Some(raw)) = (state.as_ref(), raws.get(&map)) {
-            for m in &mut missed {
+            for m in missed.iter_mut().chain(&mut strict_missed) {
                 let at = [
                     m["at"][0].as_f64().unwrap_or(0.0) as f32,
                     m["at"][1].as_f64().unwrap_or(0.0) as f32,
@@ -1445,7 +1584,7 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
                 if let Some(b) = raw
                     .find(mark, true, [at[0], at[1]], Some(at[2]))
                     .ok()
-                    .and_then(|f| raw.blocked_on(&f.points, s))
+                    .and_then(|f| raw.blocked_on(&f, s))
                 {
                     m["closed"] = json!({"gate": b.id, "kind": b.kind.as_str(), "says": b.says});
                     m["why"] = json!(format!(
@@ -1476,7 +1615,8 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
         print_noted(&noted);
         report.push(json!({
             "id": d, "name": name, "map": map.as_str(), "mark": mark,
-            "places": list.len(), "missed": missed, "noted": noted,
+            "destinations": list.iter().map(|(kind,name,at)| json!({"kind":kind,"name":name,"at":at})).collect::<Vec<_>>(),
+            "places": list.len(), "missed": missed, "noted": noted, "strict_missed":strict_missed, "conditional":conditional,
         }));
     }
     if only != "legacy" {
@@ -1513,6 +1653,14 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
                     - r["missed"].as_array().map_or(0, Vec::len)
             })
             .sum();
+        let strict: usize = rows
+            .iter()
+            .map(|r| {
+                r["places"].as_u64().unwrap_or(0) as usize
+                    - r["strict_missed"].as_array().map_or(0, Vec::len)
+            })
+            .sum();
+        println!("STRICT {what}: {strict} complete final legs, {reached} historical");
         if state.is_some() {
             println!(
                 "INFO {what} ({}): {reached} places reached (all open: floor {floor})",
@@ -1548,6 +1696,23 @@ fn check_inside(dir: &str, places: &str, items: &str, out: Option<&str>) -> Resu
     );
     for d in &dead {
         println!("    {d}");
+    }
+    for row in &mut report {
+        row["world_state"] = serde_json::json!(census_state_name());
+        let mut counts = std::collections::BTreeMap::new();
+        let size = row["places"].as_u64().unwrap_or_default() as usize;
+        if !row["outside"].is_null() {
+            counts.insert("excluded", size);
+        } else {
+            let misses = row["strict_missed"].as_array().unwrap();
+            let conditional = row["conditional"].as_array().unwrap().len();
+            counts.insert("complete", size - misses.len() - conditional);
+            counts.insert("conditional", conditional);
+            for miss in misses {
+                *counts.entry(miss_class(miss)).or_default() += 1;
+            }
+        }
+        row["counts"] = serde_json::json!(counts);
     }
     if let Some(out) = out {
         std::fs::write(
@@ -1589,8 +1754,17 @@ fn gate_census(
                     GateKind::OneWay => gate.front.is_some(),
                     GateKind::Key => gate.item.is_some(),
                     GateKind::Lever => gate.lever.is_some(),
-                    GateKind::Seal => true,
-                    GateKind::Event | GateKind::StateOn | GateKind::StateOff => {
+                    GateKind::Seal
+                    | GateKind::Descent
+                    | GateKind::Door
+                    | GateKind::Ladder
+                    | GateKind::Lift
+                    | GateKind::Wall
+                    | GateKind::Scripted => true,
+                    // Its boss: the page names the boss nearest to where
+                    // the boss stands (else to the fog wall).
+                    GateKind::Boss => true,
+                    GateKind::Event | GateKind::Flood | GateKind::StateOn | GateKind::StateOff => {
                         !gate.text.is_empty()
                     }
                 };
@@ -1632,8 +1806,17 @@ fn gate_census(
 /// areas, and the open world's castles and ruins (since stage 50d without
 /// the small dungeons' graces, counted in their own census).
 const INSIDE_FLOOR_SMALL: usize = 1687;
-const INSIDE_FLOOR_LEGACY: usize = 3356;
-const INSIDE_FLOOR_OPEN: usize = 1442;
+// After 57b, 39 all-open successes relied on unsupported link gaps
+// (10.6–90.7 m) and five started 11.5 or 61.9 m above their grace.
+// The world-model status.md lists all 44 under “All-open historical losses”.
+// The three Church District pickups use a verified running jump in
+// both water states. The failed walking chord stays excluded.
+// Stormveil Stonesword Key lost its only route when protected trial-15
+// (replay-15, edge-21327-21378) landed on the wrong floor, 21327 -> 21378.
+// Strict only: Arteria Leaf now ends short after trial-04 (replay-04,
+// edge-19093-19049) lost support on 19093 -> 19049. No scan-only cuts.
+const INSIDE_FLOOR_LEGACY: usize = 3329;
+const INSIDE_FLOOR_OPEN: usize = 1427;
 
 /// The legacy dungeons' part of `check-inside` (stage 50b): every grace,
 /// boss, item and gathered pickup of each area of
@@ -1804,7 +1987,12 @@ fn check_legacy(
             println!("{block} {name}: its entrances are not in the places");
             continue;
         }
-        let (missed, noted) = walk_group(&mut graph, world, list, &entrances, &mut tally);
+        let Census {
+            missed,
+            noted,
+            strict_missed,
+            conditional,
+        } = walk_group(&mut graph, world, list, &entrances, &mut tally, Some(block));
         // Joined to the open world: the walk from the main entrance
         // reaches its nodes, and they walk back to it.
         let (m0, e0, n0) = entrances[0];
@@ -1852,8 +2040,8 @@ fn check_legacy(
         print_noted(&noted);
         report.push(json!({
             "id": block, "name": name, "legacy": true, "map": m0.as_str(),
-            "entrances": area.entrances, "entrance": n0, "joined": joined,
-            "places": list.len(), "missed": missed, "noted": noted,
+            "entrances": area.entrances, "entrance": n0, "joined": joined, "destinations": roster(list),
+            "places": list.len(), "missed": missed, "noted": noted, "strict_missed":strict_missed, "conditional":conditional,
         }));
     }
     println!(
@@ -1888,6 +2076,34 @@ impl Tally {
 /// A place the census walks to: (kind, name, map, at).
 type Want = (String, String, codex_core::coords::MapName, [f32; 3]);
 
+fn roster(list: &[Want]) -> Vec<serde_json::Value> {
+    list.iter()
+        .map(|(kind, name, map, at)| {
+            serde_json::json!({
+                "kind":kind, "name":name, "map":map.as_str(), "at":at
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Census {
+    missed: Vec<serde_json::Value>,
+    strict_missed: Vec<serde_json::Value>,
+    noted: Vec<serde_json::Value>,
+    conditional: Vec<serde_json::Value>,
+}
+
+/// The graces of the given ids, as the census walks from them.
+fn graces_at<'g>(
+    graces: &'g std::collections::BTreeMap<&str, (codex_core::coords::MapName, [f32; 3], String)>,
+    ids: &[&str],
+) -> Vec<(codex_core::coords::MapName, [f32; 3], &'g str)> {
+    ids.iter()
+        .filter_map(|e| graces.get(*e).map(|g| (g.0, g.1, g.2.as_str())))
+        .collect()
+}
+
 /// The walks to a group's places from its entrances (the first that
 /// reaches each): the missed and the noted, counted in `tally`.
 fn walk_group(
@@ -1898,16 +2114,42 @@ fn walk_group(
     list: &[Want],
     entrances: &[(codex_core::coords::MapName, [f32; 3], &str)],
     tally: &mut Tally,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    region: Option<&str>,
+) -> Census {
     use serde_json::json;
-    let (mut missed, mut noted) = (Vec::new(), Vec::new());
+    let mut census = Census::default();
+    let Census {
+        missed,
+        strict_missed,
+        noted,
+        conditional,
+    } = &mut census;
     for (kind, what, map, at) in list {
+        // Keep the first success of each metric independently. A partial
+        // result at one entrance must not hide a complete walk from another.
         let mut why = Walk::Missed("no entrance".into());
+        let mut failure = Some("no entrance".to_owned());
+        let mut requirement = None;
+        let mut chosen = None;
         for &(m, e, _) in entrances {
-            why = boss_only(kind, why_missed(graph, world, (m, e), *map, *at, None));
-            if !matches!(why, Walk::Missed(_)) {
-                break;
+            let (walk, partial, needs, drops) = why_missed(graph, world, (m, e), *map, *at, None);
+            let candidate = boss_only(kind, walk);
+            let reason = strict_failure(&candidate, partial);
+            if matches!(why, Walk::Missed(_)) {
+                why = candidate;
+                failure = reason.clone();
             }
+            if reason.is_none() {
+                failure = None;
+                requirement = needs;
+                chosen = drops;
+                if requirement.is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some(region) = region {
+            print_drops(region, kind, what, *map, *at, chosen);
         }
         let k = tally.by_kind.entry(kind.clone()).or_default();
         k[1] += 1;
@@ -1918,6 +2160,11 @@ fn walk_group(
                 "at": [at[0], at[1], at[2]], "why": w,
             })
         };
+        if let Some(reason) = failure {
+            strict_missed.push(entry(&reason));
+        } else if let Some(need) = requirement {
+            conditional.push(entry(&need));
+        }
         match why {
             Walk::Reached => {
                 k[0] += 1;
@@ -1931,7 +2178,7 @@ fn walk_group(
             Walk::Missed(w) => missed.push(entry(&w)),
         }
     }
-    (missed, noted)
+    census
 }
 
 fn print_missed(missed: &[serde_json::Value]) {
@@ -2091,16 +2338,23 @@ fn check_open(
             },
             // A ruin: from the open world's grace nearest its mark (rows
             // of eight digits; a dungeon's are of six).
+            // In a world not all open (stage 57b) the next two nearest
+            // too: the nearest may be one inside a boss's arena, lit
+            // only once the boss is beaten.
             _ => {
-                let near = graces
+                let d = |g: &[f32; 3]| (g[0] - mark[0]).hypot(g[1] - mark[1]);
+                let mut near: Vec<(&str, f32)> = graces
                     .iter()
                     .filter(|(gid, g)| g.0 == *map && gid.len() == 9)
-                    .min_by(|a, b| {
-                        let d = |g: &[f32; 3]| (g[0] - mark[0]).hypot(g[1] - mark[1]);
-                        d(&a.1.1).total_cmp(&d(&b.1.1))
-                    })
-                    .map(|(gid, _)| *gid);
-                (RUINS_RADIUS_M, RUINS_HEIGHT_M, near.into_iter().collect())
+                    .map(|(gid, g)| (*gid, d(&g.1)))
+                    .collect();
+                near.sort_by(|a, b| a.1.total_cmp(&b.1));
+                near.truncate(if census_state().is_some() { 3 } else { 1 });
+                (
+                    RUINS_RADIUS_M,
+                    RUINS_HEIGHT_M,
+                    near.into_iter().map(|n| n.0).collect(),
+                )
             }
         };
         let list: Vec<Want> = all
@@ -2115,23 +2369,57 @@ fn check_open(
         if list.is_empty() {
             continue;
         }
-        let ent: Vec<(MapName, [f32; 3], &str)> = entrances
-            .iter()
-            .filter_map(|e| graces.get(e).map(|g| (g.0, g.1, g.2.as_str())))
-            .collect();
+        let to_ent = |es: &[&str]| graces_at(graces, es);
+        let (mut ent, others) = if kind == "castle" {
+            (to_ent(&entrances), Vec::new())
+        } else {
+            (
+                to_ent(&entrances[..entrances.len().min(1)]),
+                entrances.iter().skip(1).copied().collect(),
+            )
+        };
         if ent.is_empty() {
             println!("{id} {name}: its graces are not in the places");
             continue;
         }
+        // The nearest grace shut in by a closed way (the world state's: a
+        // grace inside a boss's arena): from the one of the nearest three
+        // that reaches the most, said so.
+        let mut shut_in = None;
+        if !others.is_empty() {
+            let Census { missed: m, .. } =
+                walk_group(graph, world, &list, &ent, &mut Tally::default(), None);
+            let mut best = m.len();
+            if best > 0 {
+                for o in &others {
+                    let e = to_ent(&[o]);
+                    if e.is_empty() {
+                        continue;
+                    }
+                    let Census { missed: m2, .. } =
+                        walk_group(graph, world, &list, &e, &mut Tally::default(), None);
+                    if m2.len() < best {
+                        best = m2.len();
+                        shut_in.get_or_insert(ent[0].2);
+                        ent = e;
+                    }
+                }
+            }
+        }
         groups += 1;
-        let (missed, noted) = walk_group(graph, world, &list, &ent, &mut tally);
+        let Census {
+            missed,
+            noted,
+            strict_missed,
+            conditional,
+        } = walk_group(graph, world, &list, &ent, &mut tally, Some(id));
         let main_ok = !missed
             .iter()
             .any(|m| m["kind"] == "grace" || m["kind"] == "boss");
         main += usize::from(main_ok);
         whole += usize::from(missed.is_empty());
         println!(
-            "{id} {name} ({kind}, {radius:.0} m): {} of {} reached{} (from {})",
+            "{id} {name} ({kind}, {radius:.0} m): {} of {} reached{} (from {}{})",
             list.len() - missed.len(),
             list.len(),
             if main_ok {
@@ -2140,13 +2428,16 @@ fn check_open(
                 " (a grace or boss missed)"
             },
             ent.iter().map(|e| e.2).collect::<Vec<_>>().join(", "),
+            shut_in.map_or(String::new(), |g| format!(
+                "; {g}, nearer, reaches less: shut in by a closed way"
+            )),
         );
         print_missed(&missed);
         print_noted(&noted);
         report.push(json!({
             "id": id, "name": name, "open": kind, "map": map.as_str(),
-            "entrances": entrances, "radius": radius,
-            "places": list.len(), "missed": missed, "noted": noted,
+            "entrances": entrances, "radius": radius, "destinations": roster(&list),
+            "places": list.len(), "missed": missed, "noted": noted, "strict_missed":strict_missed, "conditional":conditional,
         }));
     }
     println!(
@@ -2158,6 +2449,7 @@ fn check_open(
 }
 
 /// How a planned walk to a place of the census ends.
+#[derive(Clone)]
 enum Walk {
     /// On its floor, near it.
     Reached,
@@ -2174,6 +2466,26 @@ enum Walk {
 /// the map (metres): no node this near at its height means it lies off
 /// the ground.
 const OFF_GROUND_NEAR_M: f32 = 6.0;
+
+fn miss_class(miss: &serde_json::Value) -> &'static str {
+    if !miss["closed"].is_null() {
+        return "blocked";
+    }
+    match miss["why"].as_str().unwrap_or_default() {
+        "partial final leg" | "leads to the entrance" => "partial",
+        "start_off_mesh" | "no entrance" | "no_graph" | "other_map" | "no path" => "unplaced",
+        s if s.contains("off its floor") || s.contains("off the ground") => "off_floor",
+        _ => "unreachable",
+    }
+}
+
+fn strict_failure(w: &Walk, partial: bool) -> Option<String> {
+    match w {
+        Walk::Missed(reason) => Some(reason.clone()),
+        _ if partial => Some("partial final leg".into()),
+        _ => None,
+    }
+}
 
 /// A record off the ground counts only for a boss.
 fn boss_only(kind: &str, w: Walk) -> Walk {
@@ -2194,6 +2506,24 @@ fn print_noted(noted: &[serde_json::Value]) {
     }
 }
 
+type Drops = Vec<(codex_core::coords::MapName, u32, u32)>;
+
+fn print_drops(
+    region: &str,
+    kind: &str,
+    name: &str,
+    map: codex_core::coords::MapName,
+    at: [f32; 3],
+    drops: Option<Drops>,
+) {
+    if let Some(edges) = drops {
+        println!(
+            "DROP_ROUTE {}",
+            serde_json::json!({ "region":region,"kind":kind,"name":name,"map":map,"at":at,"edges":edges })
+        );
+    }
+}
+
 /// How a planned walk from `from` to the place `at` on `map` (inside the
 /// small dungeon `dungeon`, when given) ends, as the page and the guide
 /// plan it.
@@ -2206,8 +2536,8 @@ fn why_missed(
     map: codex_core::coords::MapName,
     at: [f32; 3],
     dungeon: Option<&str>,
-) -> Walk {
-    use codex_core::navigate::{PlanPoint, plan};
+) -> (Walk, bool, Option<String>, Option<Drops>) {
+    use codex_core::navigate::{PlanPoint, plan, plan_with_runs};
     let pts = [
         PlanPoint {
             map: from.0,
@@ -2222,9 +2552,29 @@ fn why_missed(
             dungeon,
         },
     ];
-    let legs = plan(graph, Some(world), &pts);
+    let mut drops = None;
+    let legs = if std::env::var("INSIDE_DROPS").as_deref() == Ok("1") {
+        let mut runs = Vec::new();
+        let legs = plan_with_runs(graph, Some(world), &pts, |m, nodes| {
+            runs.push((m, nodes.to_vec()))
+        });
+        let mut edges = Vec::new();
+        for (m, nodes) in runs {
+            let g = graph(m).expect("planned walk has a graph");
+            for pair in nodes.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if (3.0..=15.5).contains(&(g.position(a)[2] - g.position(b)[2])) {
+                    edges.push((m, a, b));
+                }
+            }
+        }
+        drops = Some(edges);
+        legs
+    } else {
+        plan(graph, Some(world), &pts)
+    };
     let missed = |w: String| Walk::Missed(w);
-    match legs.last() {
+    let historical = match legs.last() {
         None => missed("no path".to_string()),
         Some(_) if !legs.iter().all(|l| l.found) => missed(
             legs.iter()
@@ -2236,7 +2586,12 @@ fn why_missed(
         Some(l) if l.map != map => missed(format!("ends on {}", l.map.as_str())),
         Some(l) => {
             let end = *l.points.last().unwrap_or(&[0.0, 0.0]);
-            let far = (end[0] - at[0]).hypot(end[1] - at[1]);
+            // Historical result used a synthetic last point at the goal.
+            let far = if l.ends_short {
+                0.0
+            } else {
+                (end[0] - at[0]).hypot(end[1] - at[1])
+            };
             match l.end_h {
                 Some(h) if (h - at[2]).abs() > INSIDE_AT_M => {
                     let off = h - at[2];
@@ -2256,7 +2611,17 @@ fn why_missed(
                 _ => Walk::Reached,
             }
         }
-    }
+    };
+    let needs = legs
+        .iter()
+        .filter_map(|leg| leg.then.as_ref())
+        .find_map(|via| via.needs.clone());
+    (
+        historical,
+        legs.last().is_some_and(|l| l.ends_short),
+        needs,
+        drops,
+    )
 }
 
 /// `INSIDE_PIECES`: a dungeon's pieces of graph (nodes joined by edges
@@ -2316,7 +2681,7 @@ fn pieces_report(
         x
     }
     for n in a..b {
-        for &m in g.edges(n) {
+        for m in g.edges(n) {
             if m >= a && m < b {
                 let (x, y) = (root(&mut up, a, n), root(&mut up, a, m));
                 if x != y {
@@ -2374,7 +2739,7 @@ fn pieces_report(
         // Edges leaving the range (to the land, or other blocks).
         let out_edges = nodes
             .iter()
-            .flat_map(|&n| g.edges(n).iter().map(move |&m| (n, m)))
+            .flat_map(|&n| g.edges(n).map(move |m| (n, m)))
             .filter(|&(_, m)| m < a || m >= b)
             .count();
         let mut gap = String::new();
@@ -2424,7 +2789,7 @@ fn pieces_report(
                 if seen(n) {
                     continue;
                 }
-                for &m in g.edges(n) {
+                for m in g.edges(n) {
                     if seen(m) {
                         let (p, q) = (g.position(n), g.position(m));
                         let k = (
@@ -2572,7 +2937,7 @@ fn check_area(args: &[String]) -> Result<(), String> {
     // drop leaves is a piece of its own.
     let mut both: Vec<u32> = (0..g.node_count() as u32).collect();
     for n in 0..g.node_count() as u32 {
-        for &m in g.edges(n) {
+        for m in g.edges(n) {
             let (a, b) = (root(&mut up, n), root(&mut up, m));
             if a != b {
                 up[a as usize] = b;
@@ -2631,7 +2996,7 @@ fn check_near(args: &[String]) -> Result<(), String> {
     };
     let mut into: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
     for n in 0..g.node_count() as u32 {
-        for &m in g.edges(n) {
+        for m in g.edges(n) {
             if near(m) {
                 into.entry(m).or_default().push(n);
             }
@@ -2644,7 +3009,7 @@ fn check_near(args: &[String]) -> Result<(), String> {
     let mut ns: Vec<u32> = (0..g.node_count() as u32).filter(|&n| near(n)).collect();
     ns.sort_by(|&a, &b| g.position(a)[2].total_cmp(&g.position(b)[2]));
     for n in ns {
-        let out: Vec<String> = g.edges(n).iter().map(|&m| show(m)).collect();
+        let out: Vec<String> = g.edges(n).map(show).collect();
         let inn: Vec<String> = into
             .get(&n)
             .into_iter()
@@ -2674,21 +3039,11 @@ fn check_path(args: &[String]) -> Result<(), String> {
     let mut g =
         Graph::from_bytes(&std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)?;
     g.set_dungeons(inside_dungeons(Some(dir), map));
-    g.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
-    g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
-    let raw = g;
-    let g = census_state()
-        .and_then(|s| raw.with_state(&s))
-        .unwrap_or_else(|| {
-            Graph::from_bytes(&raw.to_bytes())
-                .map(|mut h| {
-                    h.set_dungeons(inside_dungeons(Some(dir), map));
-                    h.set_falls(&codex_core::navigate::read_falls(Some(dir), map));
-                    h.set_climbs(&codex_core::navigate::read_climbs(Some(dir), map));
-                    h
-                })
-                .unwrap_or_else(|_| unreachable!())
-        });
+    bind_actions(&mut g, dir);
+    let state = census_state();
+    let raw = if state.is_some() { g } else { g.open_walk() };
+    let filtered = state.as_ref().and_then(|s| raw.with_state(s));
+    let g = filtered.as_ref().unwrap_or(&raw);
     println!("world state: {}", census_state_name());
     let target = Target {
         route: "check".into(),
@@ -2726,10 +3081,13 @@ fn check_path(args: &[String]) -> Result<(), String> {
     }
     let world = graphs.world(&|_| {});
     let mut info = Follower::default()
-        .find(here, target, Some(&g), world.as_deref(), 1)
+        .find(here, target, Some(g), world.as_deref(), 1)
         .clone();
     if let Some(s) = census_state() {
         codex_core::navigate::explain_closed(&mut info, &raw, &here, &s);
+        if let Some(all) = graphs.world_all(&|_| {}) {
+            codex_core::navigate::explain_closed_link(&mut info, &all, graphs.links(), &here, &s);
+        }
     }
     if let Some(b) = info.blocked.as_ref() {
         println!(
@@ -2789,7 +3147,7 @@ fn check_path(args: &[String]) -> Result<(), String> {
 fn check_order(args: &[String]) -> Result<(), String> {
     use codex_core::coords::MapName;
     use codex_core::navigate::{Here, inside_dungeons};
-    use codex_core::order::{SOLVE_BUDGET, Stop, order};
+    use codex_core::order::{SOLVE_BUDGET, Stop, WarpGrace, Warps, order_with};
     use codex_core::paths::Graph;
     use serde_json::Value;
     use std::collections::HashMap;
@@ -2818,7 +3176,25 @@ fn check_order(args: &[String]) -> Result<(), String> {
             .cloned()
             .unwrap_or_default()
     };
-    if small {
+    if let Some(names) = what.strip_prefix("points:") {
+        // Named places anywhere on the maps (stage 60's cross-region set).
+        for name in names.split('|') {
+            let p = list(&places, "places")
+                .into_iter()
+                .find(|p| p["name"] == name && p.get("dungeon").is_none() && p.get("x").is_some())
+                .ok_or(format!("no place {name}"))?;
+            stops.push((
+                format!("{} {name}", p["kind"].as_str().unwrap_or("?")),
+                Stop {
+                    map: map_of(&p["map"]),
+                    x: f(&p["x"]).unwrap_or(0.0),
+                    y: f(&p["y"]).unwrap_or(0.0),
+                    h: f(&p["h"]),
+                    dungeon: None,
+                },
+            ));
+        }
+    } else if small {
         let d = list(&items, "dungeons")
             .into_iter()
             .find(|d| d["id"] == what)
@@ -2946,8 +3322,7 @@ fn check_order(args: &[String]) -> Result<(), String> {
                 let p = codex_map::pathgraph::graph_path(dir, m);
                 let mut g = Graph::from_bytes(&std::fs::read(p).ok()?).ok()?;
                 g.set_dungeons(inside_dungeons(Some(dir), m));
-                g.set_falls(&codex_core::navigate::read_falls(Some(dir), m));
-                g.set_climbs(&codex_core::navigate::read_climbs(Some(dir), m));
+                bind_actions(&mut g, dir);
                 Some(Arc::new(stated(g)))
             })
             .clone()
@@ -2958,7 +3333,72 @@ fn check_order(args: &[String]) -> Result<(), String> {
         have_height: true,
     });
     let only: Vec<Stop> = stops.iter().map(|s| s.1.clone()).collect();
-    let o = order(&mut graph, None, here, "point", &only, 0, SOLVE_BUDGET);
+    // Stage 62: ORDER_WORLD=1 joins every map at its connections, as the
+    // server does (walks across the maps, from graces of other maps too).
+    let world = std::env::var_os("ORDER_WORLD").map(|_| {
+        let all: Vec<Arc<Graph>> = MapName::ALL.into_iter().filter_map(&mut graph).collect();
+        let links: Vec<codex_core::paths::Link> =
+            std::fs::read_to_string(dir.join(codex_core::navigate::LINKS_FILE))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        codex_core::paths::World::new(all, &stated_links(links))
+    });
+    // Stage 60: ORDER_LIT names the regions whose graces are lit; the
+    // route's own graces outside them are lit once reached.
+    let mut warps = Warps::default();
+    if let Ok(lit) = std::env::var("ORDER_LIT") {
+        let regions: Vec<&str> = lit.split('|').collect();
+        for p in list(&places, "places") {
+            // Stage 62: a grace inside a dungeon stands at its spot in
+            // there (`inner`).
+            let dungeon = p["dungeon"].as_str();
+            let spot = if dungeon.is_some() { &p["inner"] } else { &p };
+            let (sx, sy, sh) = if dungeon.is_some() {
+                (f(&spot[0]), f(&spot[1]), f(&spot[2]))
+            } else {
+                (f(&p["x"]), f(&p["y"]), f(&p["h"]))
+            };
+            let id = p["id"]
+                .as_str()
+                .and_then(|i| i.strip_prefix('g')?.parse::<u32>().ok());
+            let (Some(id), Some(x), Some(y)) = (id, sx, sy) else {
+                continue;
+            };
+            if p["kind"] != "grace" {
+                continue;
+            }
+            let lit_now = p["region"].as_str().is_some_and(|r| regions.contains(&r));
+            let at = only.iter().position(|s| {
+                s.dungeon.as_deref() == dungeon && (s.x - x).abs() < 0.5 && (s.y - y).abs() < 0.5
+            });
+            if lit_now || at.is_some() {
+                warps.graces.push(WarpGrace {
+                    id,
+                    map: map_of(&p["map"]),
+                    x,
+                    y,
+                    h: sh,
+                    lit_at: if lit_now { None } else { at },
+                });
+            }
+        }
+        println!(
+            "  lit graces: {} now, {} on the route",
+            warps.graces.iter().filter(|g| g.lit_at.is_none()).count(),
+            warps.graces.iter().filter(|g| g.lit_at.is_some()).count()
+        );
+    }
+    let o = order_with(
+        &mut graph,
+        world.as_ref(),
+        here,
+        "point",
+        &only,
+        0,
+        SOLVE_BUDGET,
+        &warps,
+    );
     println!(
         "{what}: {} points ({} items, {} graces, {} bosses), from {:?}",
         only.len(),
@@ -2979,16 +3419,108 @@ fn check_order(args: &[String]) -> Result<(), String> {
     for s in &o.steps {
         *how.entry(format!("{:?}", s.how)).or_default() += 1;
     }
+    let warped = o.steps.iter().filter(|s| s.warp.is_some()).count();
+    if warped > 0 {
+        println!("  legs by travel: {warped}");
+    }
     println!("  legs: {how:?}; unreachable {}", o.unreachable.len());
     if std::env::var_os("ORDER_LIST").is_some() {
         for s in &o.steps {
+            let via = s.warp.as_ref().map_or(String::new(), |v| {
+                format!(" (travel to grace {}, {:.0} m on foot)", v.grace, v.foot_m)
+            });
             println!(
-                "    {:>6} {:?} {}",
+                "    {:>6} {:?} {}{via}",
                 s.m.map_or("-".to_string(), |m| format!("{m:.0}")),
                 s.how,
                 stops[s.index].0
             );
         }
+    }
+    // Stage 62: ORDER_DUMP=<file> writes every pair of the table (from,
+    // to, metres, how), the best order and the insert of the last point
+    // among the others, to compare two builds; ORDER_VERIFY=1 searches
+    // the world again for every pair the table has no walk for.
+    if let Some(path) = std::env::var_os("ORDER_DUMP") {
+        use std::fmt::Write as _;
+        let t = codex_core::order::table_with(&mut graph, world.as_ref(), here, &only, &warps);
+        let mut out = String::new();
+        for a in 0..t.n {
+            for b in usize::from(t.has_start)..t.n {
+                if a != b {
+                    let _ = writeln!(out, "pair {a} {b} {:?} {:?}", t.get(a, b), t.how(a, b));
+                }
+            }
+        }
+        let mut answer = serde_json::to_value(&o).map_err(|e| e.to_string())?;
+        if let Some(m) = answer.as_object_mut() {
+            m.retain(|k, _| !k.ends_with("_ms") && k != "searches");
+        }
+        let _ = writeln!(out, "order {answer}");
+        if let Some((last, rest)) = only.split_last() {
+            let i = codex_core::order::insert_with(
+                &mut graph,
+                world.as_ref(),
+                None,
+                here,
+                rest,
+                0,
+                last,
+                &warps,
+            );
+            let _ = writeln!(
+                out,
+                "insert {}",
+                serde_json::to_string(&i).map_err(|e| e.to_string())?
+            );
+        }
+        if let (Some(w), Some(_)) = (world.as_ref(), std::env::var_os("ORDER_VERIFY")) {
+            let (mut checked, mut found) = (0, 0);
+            let sources: Vec<(MapName, [f32; 3], bool)> = here
+                .iter()
+                .map(|h| (h.map, h.at, h.have_height))
+                .chain(
+                    only.iter()
+                        .map(|s| (s.map, [s.x, s.y, s.h.unwrap_or(0.0)], s.h.is_some())),
+                )
+                .collect();
+            let k = usize::from(t.has_start);
+            for (a, &(map, p, have_h)) in sources.iter().enumerate() {
+                if t.row_reason[a].is_some() {
+                    continue;
+                }
+                for b in k..t.n {
+                    if a == b
+                        || t.get(a, b).is_some()
+                        || t.how(a, b) != codex_core::order::How::None
+                    {
+                        continue;
+                    }
+                    let s = &only[b - k];
+                    checked += 1;
+                    if let Ok(r) = w.find(map, p, have_h, s.map, [s.x, s.y], s.h)
+                        && !r.parts.iter().any(|l| l.ends_short)
+                        && r.parts
+                            .last()
+                            .and_then(|l| l.points.last())
+                            .is_some_and(|e| {
+                                s.h.is_none_or(|h| {
+                                    (e[2] - h).abs() <= codex_core::navigate::OFF_FLOOR_M
+                                })
+                            })
+                    {
+                        found += 1;
+                        let _ = writeln!(out, "verify-found {a} {b} {}", r.length_m);
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "verify {checked} pairs without a walk searched again, {found} found"
+            );
+            println!("  verify: {checked} pairs without a walk searched again, {found} found");
+        }
+        std::fs::write(&path, out).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -3086,6 +3618,27 @@ fn objact_rows() -> codex_items::gates::ObjActRows {
 #[cfg(not(windows))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "preview-pull") {
+        if let Err(e) = pull::run(&args[2..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|s| s == "preview-walks") {
+        if let Err(e) = preview::walks(&args[2..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("check-actions") && args.len() == 4 {
+        if let Err(e) = actions::report(&args[2], &args[3]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("check-links") && args.len() >= 3 {
         if let Err(e) = check_links(&args[2], args.get(3).map(String::as_str)) {
             eprintln!("{e}");
@@ -3137,4 +3690,73 @@ fn main() {
         "codex-paths-build needs the game's Oodle library: build it for Windows and run it under Wine"
     );
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+    use codex_core::{
+        coords::MapName,
+        paths::{GraphBuilder, World},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn observed_diagnostics_count_keys_and_keep_historical_modes() {
+        use codex_core::ways::WorldState;
+        assert_eq!(parse_census_state("open"), None);
+        assert_eq!(parse_census_state("fresh"), Some(WorldState::fresh()));
+        let fields = "flags:5,9;items:40,40,2";
+        let expected = WorldState::read([5, 9], [40, 2]);
+        assert_eq!(parse_census_state(fields).as_ref(), Some(&expected));
+        assert_eq!(parse_census_state("observed"), Some(WorldState::observed()));
+        let live = parse_census_state(&format!("observed;{fields}")).unwrap();
+        assert_eq!(
+            parse_census_state("observed;mounted:1").unwrap().mounted,
+            Some(true)
+        );
+        assert_eq!(live.flags, expected.flags);
+        assert_eq!(live.items, expected.items);
+        assert_eq!(live.inventory.unwrap(), [(40, 2), (2, 1)].into());
+    }
+
+    #[test]
+    fn strict_tries_the_next_entrance_after_a_partial_success() {
+        let map = MapName::Overworld;
+        let mut builder = GraphBuilder::default();
+        for x in [0., 10., 19.5, 30.] {
+            builder.add_node([x, 0., 0.]);
+        }
+        builder.add_two_way(0, 1);
+        builder.add_two_way(2, 3);
+        let g = Arc::new(builder.finish(map));
+        let world = World::new(vec![g.clone()], &[]);
+        let places = [("item".into(), "test".into(), map, [19., 0., 0.])];
+        let entrances = [(map, [0.; 3], "west"), (map, [30., 0., 0.], "east")];
+        for n in [1, 2] {
+            let mut tally = Tally::default();
+            let report = walk_group(
+                &mut |_| Some(g.clone()),
+                &world,
+                &places,
+                &entrances[..n],
+                &mut tally,
+                None,
+            );
+            assert_eq!((tally.total, tally.reached), (1, 1));
+            assert!(report.missed.is_empty());
+            assert_eq!(report.strict_missed.len(), 2 - n);
+            if n == 1 {
+                assert_eq!(miss_class(&report.strict_missed[0]), "partial");
+            }
+        }
+    }
+
+    #[test]
+    fn boss_exception_never_converts_a_partial_walk_to_a_strict_success() {
+        let off = || Walk::OffGround("off the ground".into());
+        assert!(strict_failure(&boss_only("boss", off()), true).is_some());
+        assert!(strict_failure(&boss_only("boss", off()), false).is_none());
+        assert!(strict_failure(&boss_only("item", off()), false).is_some());
+    }
 }

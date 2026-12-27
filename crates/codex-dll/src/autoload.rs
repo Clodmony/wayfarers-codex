@@ -31,7 +31,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    SetForegroundWindow,
 };
 
 use crate::game::log;
@@ -77,7 +78,65 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
+/// Only used by explicitly enabled hidden WALK trials. A lost player or
+/// window releases all directions. Never switch focus for a trial.
+#[derive(Default)]
+pub struct Movement {
+    held: [bool; 5],
+    jump_on_f: bool,
+}
+
+impl Movement {
+    #[cfg(feature = "walk-trial-guard")]
+    pub fn jump_on_f(&mut self) {
+        self.jump_on_f = true;
+    }
+
+    pub fn set(&mut self, keys: [i8; 2]) -> bool {
+        self.set_trial(keys, false)
+    }
+    pub fn set_trial(&mut self, [f, r]: [i8; 2], jump: bool) -> bool {
+        let mut want = [f > 0, f < 0, r > 0, r < 0, jump];
+        let mut ok = true;
+        if want.contains(&true)
+            && !game_window().is_some_and(|w| unsafe { GetForegroundWindow() } == w)
+        {
+            want = [false; 5];
+            ok = false;
+        }
+        let keys = if self.jump_on_f { *b"WSDAF" } else { *b"WSDA " };
+        for ((held, down), vk) in self.held.iter_mut().zip(want).zip(keys) {
+            if down != *held {
+                let sent = unsafe {
+                    SendInput(
+                        1,
+                        &key(vk as u16, !down),
+                        std::mem::size_of::<INPUT>() as i32,
+                    )
+                };
+                if sent == 1 {
+                    *held = down;
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+}
+
+impl Drop for Movement {
+    fn drop(&mut self) {
+        self.set([0, 0]);
+    }
+}
+
 pub(crate) fn press(vk: VIRTUAL_KEY) {
+    hold(vk, 80);
+}
+
+/// Holds the key down for `ms` milliseconds. Test runs only.
+pub(crate) fn hold(vk: VIRTUAL_KEY, ms: u64) {
     if let Some(hwnd) = game_window() {
         unsafe { SetForegroundWindow(hwnd) };
     }
@@ -85,7 +144,7 @@ pub(crate) fn press(vk: VIRTUAL_KEY) {
     unsafe {
         SendInput(1, &key(vk, false), size);
     }
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(ms));
     unsafe {
         SendInput(1, &key(vk, true), size);
     }

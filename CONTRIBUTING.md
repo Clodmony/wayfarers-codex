@@ -7,7 +7,7 @@ the issue form asks for your version, your system and the mod's log.
 ## What you need
 
 Everything is built on a **Linux** host: the tools, the unit tests and the
-page run on Linux, and the DLL and the Windows installer are cross-built
+page run on Linux, and the DLL (and the Windows installer) are cross-built
 for Windows.
 
 - **Rust** (stable, edition 2024) from [rustup](https://rustup.rs/), with
@@ -23,7 +23,8 @@ for Windows.
   Ubuntu `gcc-mingw-w64-x86-64` and `binutils-mingw-w64-x86-64`, on Arch
   `mingw-w64-gcc`. Another `windres` can be named with `WINDRES=`.
 - **Python 3** and `git` for the release scripts; `zip` is not needed.
-- For the page tests: **Node.js** and the **Brave** browser (headless).
+- For the page tests: **Node.js** and a browser (headless): Brave,
+  Playwright's Chromium, or the one `PAGE_BROWSER` names (Firefox too).
 - For the tests under Wine and the Windows installer test: **Wine**.
 
 ## Building
@@ -34,13 +35,33 @@ cargo build -p codex-dll -p codex-install --release --target x86_64-pc-windows-g
 ```
 
 The second line gives `wayfarers_codex.dll` (the mod) and `install.exe`
-under `target/x86_64-pc-windows-gnu/release/`.
+under `target/x86_64-pc-windows-gnu/release/`. Code that only the scripted
+game tests use (flag files, key presses, warps) sits behind codex-dll's
+`game-tests` feature, which only `scripts/run-test.sh` turns on: a normal
+build does not contain it. `scripts/check-release.py` refuses a zip with test
+code in it, and `scripts/no-test-code.sh` checks that it does.
 
-`scripts/package.sh` builds both release zips from the committed source
+`scripts/package.sh` builds the release zip from the committed source
 (`git archive HEAD`, so commit first), the same way every time: local paths
 are remapped out of the DLL, the zip entries are sorted and dated to the
-commit, and `scripts/check-release.py` checks what is inside. The zips and
-their `.sha256` files go to `$CODEX_SCRATCH/dist`.
+commit, and `scripts/check-release.py` checks what is inside. The zip and
+its `.sha256` file go to `$CODEX_SCRATCH/dist`. It is one zip for Windows and
+Linux with the DLL as its only program: no installer and no script, since
+players unpack it themselves. The installers in this repository are not
+released any more. `INSTALLERS=1 scripts/package.sh` also builds the two zips
+their tests need, into `$CODEX_SCRATCH/dist-installers`; those are never for
+players.
+
+**Ground ribbon (a preview, never in a release).** Build the DLL with
+`--features ground-ribbon`. In **Guide**, turn on the guide, choose
+**Grace light** and **Flow**, then tick **Show a ribbon on the ground**.
+The ribbon starts off. **Ribbon opacity** sets how much of its normal
+opacity to keep (25%, 50%, 75% or 100%). It leaves the grace light
+unchanged. The ribbon follows **Path shown ahead** up to 20 m. Gaps can
+appear where the floor is uncertain, and grass can cover the ribbon.
+It needs a path with known heights. Drawn, Both, Line and Rays leave it
+off. The page saves `ground_ribbon` and `ribbon_opacity` under `[guide]`.
+Standard builds keep those choices for the next preview and hide the controls.
 
 The test and release scripts keep their work in one scratch folder, never
 in the repository: `CODEX_SCRATCH`, by default
@@ -52,13 +73,17 @@ in the repository: `CODEX_SCRATCH`, by default
 - **Everything that needs no game:** `QUICK=1 scripts/verify.sh` runs the
   format check, clippy for Linux and for Windows, the unit tests, the
   Windows build and its imports, the scripts' syntax and the page tests.
-  Without `QUICK=1` it also runs the tests under Wine, builds the zips
-  twice and compares them, and runs the installer tests
+  Without `QUICK=1` it also runs the tests under Wine, builds the zip
+  twice and compares both, and runs the installer tests
   (`scripts/install-test.sh` against made-up Steam folders,
   `scripts/install-test-windows.sh` with `install.exe` under Wine).
   Scripts that run Wine or Proton hide its windows in a headless gamescope
   of their own and fail if a Wine process reaches the desktop's display
   (`scripts/desktop-guard.sh`; `CODEX_TEST_SHOW=1` shows them).
+- **A test game counts as yours in Steam:** while one runs, Steam shows
+  Elden Ring as running and will not start your own. Setting up a test
+  prefix does not count: it runs without Proton's `steam.exe`
+  (`proton_prefix` in `scripts/run-test.sh`).
 - **Page tests:** `scripts/page-test.sh` drives the page in a headless
   browser against `page-preview`, a made-up player walking near the Church
   of Elleh. It needs the maps built once from your game by a game run;
@@ -88,7 +113,10 @@ zips into a draft release. No game tests run there.
   web server that serves the page.
 - `crates/codex-map`: reads the game's archives (BHD/BDT, DCX, binders,
   textures, Oodle) and builds the map tiles, the walking paths from the
-  game's navigation meshes and the small dungeons' floor plans.
+  game's navigation meshes and the small dungeons' floor plans. The ways
+  the mod shows come from the calculated network laid over them
+  (`crates/codex-core/src/paths/exact.rs` and its `exact_*.bin`, one per
+  map, each made for exactly one build of that map's path file).
 - `crates/codex-items`: the item list, places, quests, merchants, details
   and map symbols, read from the game's params, map layouts, event
   scripts and texts; tools such as `codex-paths-build` and
@@ -96,7 +124,8 @@ zips into a draft release. No game tests run there.
 - `crates/codex-dll`: the DLL me3 loads into the game. It reads the game
   through [fromsoftware-rs](https://github.com/vswarte/fromsoftware-rs)
   and runs the server.
-- `crates/codex-install`: `install.exe`, the optional Windows installer.
+- `crates/codex-install`: `install.exe`, the Windows installer of releases up
+  to 0.5.6 (not released any more).
 - `web/`: the page (plain JavaScript, Leaflet), embedded in the DLL.
 - `dist/`: the me3 profiles and the Linux installer and Steam launcher
   that go into the zips.

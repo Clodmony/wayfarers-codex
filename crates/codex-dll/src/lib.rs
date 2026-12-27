@@ -10,10 +10,17 @@ pub use codex_core::web::PAGE as ASSETS;
 /// Port of the local web server.
 pub const PORT: u16 = 47811;
 
+/// In every build with the scripted tests' code, so `scripts/check-release.py`
+/// can refuse to pack one.
+#[cfg(feature = "game-tests")]
+pub const TEST_BUILD: &str = "wayfarers_codex_TEST_BUILD";
+
+#[cfg(feature = "game-tests")]
 /// Test flag next to the DLL (never in a player install): another port, so
 /// scripted runs of several games at once do not share 47811.
 pub const PORT_FLAG: &str = "wayfarers_codex_port.txt";
 
+#[cfg(feature = "game-tests")]
 /// The port to serve on: the test flag's number when it holds a valid
 /// port, else [`PORT`].
 pub fn port_from_flag(flag: Option<&str>) -> u16 {
@@ -22,7 +29,7 @@ pub fn port_from_flag(flag: Option<&str>) -> u16 {
         .unwrap_or(PORT)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "game-tests"))]
 mod tests {
     use super::*;
 
@@ -42,16 +49,16 @@ mod character;
 #[cfg(windows)]
 mod game;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod autoload;
 
 #[cfg(windows)]
 mod travel;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod warp;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod frame_test;
 
 #[cfg(windows)]
@@ -60,7 +67,7 @@ mod fx;
 #[cfg(windows)]
 mod guide;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod guide_test;
 
 #[cfg(windows)]
@@ -75,7 +82,7 @@ mod items;
 #[cfg(windows)]
 mod geom;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod gather_test;
 
 #[cfg(windows)]
@@ -86,9 +93,9 @@ mod mods;
 
 #[cfg(windows)]
 mod death;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod defeat_test;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod kill_test;
 #[cfg(windows)]
 mod kills;
@@ -96,7 +103,7 @@ mod kills;
 mod logbook;
 #[cfg(windows)]
 mod lookup;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "game-tests"))]
 mod pickup;
 
 /// Public for the scratch tools, like [`params`].

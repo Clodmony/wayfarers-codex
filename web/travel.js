@@ -4,21 +4,62 @@
 // the game; when the game says no (enemies near, a place without travel,
 // multiplayer, a menu open) the button is disabled with the reason.
 //
+// The same row opens under the travel hint of the bar and of the route's
+// list (plan.js). One offer is live at a time: another one, or the travel
+// itself, takes the one before away.
+//
 // `GET /api/travel`: { offered, why, button, can, code, reason };
 // `POST /api/travel { grace }` travels; `PUT /api/travel { button }` is
 // the setting (Places tab) that hides the button.
 (() => {
-  const T = { view: null, row: null, timer: null, armed: null, busy: false };
+  const T = { view: null, row: null, timer: null, armed: null, busy: false, readAt: 0 };
   const POLL_MS = 2000;
   const ARM_MS = 6000;
+  const FRESH_MS = 10000;
 
-  async function read() {
-    try { T.view = await api("GET", "/api/travel"); } catch { /* the server is away: keep the last */ }
-    paint();
-    setting();
+  // Offered and not switched off, as last read.
+  const usable = () => !!(T.view && T.view.offered && T.view.button);
+
+  // For a hint on show (called with every redraw of the bar): whether it
+  // can be a button, asked again now and then. The game may not have been
+  // read yet when the page opened; another device may switch it off.
+  function ready() {
+    if (Date.now() - T.readAt > FRESH_MS) read();
+    return usable();
   }
 
-  // The row in the open popup, as the game stands now.
+  // A new answer: the hints become buttons or text.
+  function took(view) {
+    const was = usable();
+    T.view = view;
+    if (usable() !== was) updateGuide();
+  }
+
+  // A read that was on its way when the switch was set tells of the time
+  // before it: its answer is dropped, or the travel would be back on until
+  // the next read.
+  let reads = 0, stale = 0, saving = 0;
+  async function read() {
+    T.readAt = Date.now();
+    const n = ++reads;
+    try {
+      const view = await api("GET", "/api/travel");
+      if (!saving && n > stale) took(view);
+    } catch { /* the server is away: keep the last */ }
+    paint();
+    if (!saving) setting();
+  }
+  async function save(button) {
+    saving++;
+    try {
+      const view = await api("PUT", "/api/travel", { button });
+      stale = reads;
+      took(view);
+    } catch (e) { toast(e.message); }
+    saving--;
+  }
+
+  // The live offer, as the game stands now.
   function paint() {
     const r = T.row;
     if (!r) return;
@@ -27,7 +68,14 @@
     r.el.hidden = !v || !v.offered || !v.button;
     if (r.el.hidden) return;
     const can = !!v.can && !T.busy;
+    // A disabled button loses the focus: given back when it is possible
+    // again, unless the focus went elsewhere.
+    if (!can && document.activeElement === r.button) r.held = true;
     r.button.disabled = !can;
+    if (can && r.held) {
+      if (document.activeElement === document.body) r.button.focus({ preventScroll: true });
+      r.held = false;
+    }
     if (!can) disarm();
     r.why.textContent = T.busy ? "Travelling…" : v.can ? (T.armed ? "Press again to travel, as the game’s map asks." : "") : (v.reason || "Not possible right now");
     r.why.hidden = !r.why.textContent;
@@ -37,7 +85,17 @@
     clearInterval(T.timer);
     T.timer = null;
     disarm();
+    const r = T.row;
     T.row = null;
+    if (!r) return;
+    const a = document.activeElement;
+    if (r.ended) r.ended(r.el.contains(a) || (!!r.held && a === document.body));
+    r.el.remove();
+  }
+
+  // Takes the offer `node` away, if it is still the live one.
+  function close(node) {
+    if (node && T.row && T.row.el === node) stop();
   }
 
   function disarm() {
@@ -47,12 +105,14 @@
   }
 
   async function go(p, name) {
+    const from = T.row;
     T.busy = true;
     paint();
     try {
       await api("POST", "/api/travel", { grace: p.flags[0] });
       toast(`Travelling to ${name}.`);
       map.closePopup();
+      if (T.row === from) stop();
       // The page follows the character to where it arrives.
       backToPlayer();
     } catch (e) {
@@ -62,12 +122,13 @@
     read();
   }
 
-  // The popup's row for the grace `p` (lit: its flag is set), or null.
-  // Two presses travel: the first asks, as the game's map does.
-  function row(p, lit, name) {
+  // The offer for the grace `p` (lit: its flag is set), or null. Two
+  // presses travel: the first asks, as the game's map does. `ended` is
+  // called just before the row is taken away, with whether it had the focus.
+  function row(p, lit, name, ended) {
     stop();
     if (!p || p.kind !== "grace" || !lit || !p.flags || !p.flags[0]) return null;
-    if (T.view && (!T.view.offered || !T.view.button)) return null;
+    if (T.view && !usable()) return null;
     const button = el("button", { class: "travel-here", type: "button", textContent: "Travel here" });
     const why = el("p", { class: "muted small travel-why", hidden: true });
     why.setAttribute("aria-live", "polite");
@@ -83,7 +144,7 @@
       go(p, name);
     });
     const node = el("div", { class: "travel-row", hidden: true }, button, why);
-    T.row = { el: node, button, why, shown: false };
+    T.row = { el: node, button, why, shown: false, ended };
     // Read now and while the popup is open (the game's answer changes
     // with the fight, the place, the menus).
     setTimeout(() => { if (T.row && T.row.el === node) T.row.shown = true; }, 500);
@@ -107,12 +168,14 @@
   }
   if (box) {
     box.addEventListener("change", async () => {
-      try { T.view = await api("PUT", "/api/travel", { button: box.checked }); } catch (e) { toast(e.message); }
+      await save(box.checked);
       setting();
       map.closePopup();
     });
   }
-  read();
+  hooks.open.push(read);
+  hooks.picked.push(() => updateGuide()); // a grace was lit
 
-  window.codexTravel = { row, view: () => T.view, read };
+  window.codexTravel = { row, close, ready, view: () => T.view, read };
+  read();
 })();

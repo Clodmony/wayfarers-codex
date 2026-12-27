@@ -659,6 +659,12 @@ impl Recorder {
         self.book.as_ref().map(|b| &b.who)
     }
 
+    /// The time of the last position read in the world.
+    #[cfg(test)]
+    pub(crate) fn last_read(&self) -> Option<u64> {
+        self.book.as_ref().and_then(|b| b.last_t)
+    }
+
     /// Whether the character in the game is recorded (the DLL reads its
     /// stats only then); true before a character is known.
     pub fn recording(&self) -> bool {

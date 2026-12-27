@@ -3,12 +3,12 @@
 # a clean test folder, start the game through the installed profile, and
 # check that the map builds and the position shows with no manual steps.
 #
-#   scripts/fresh-install-test.sh [release.zip]   # default: newest in dist/
-#   MANUAL=1 scripts/fresh-install-test.sh [release.zip]
-#       without the installer: the zip is only unpacked and its profile
-#       opened. A -windows.zip goes the Windows way (run-test.sh WIN_ME3=1
-#       WIN_MANUAL=1: me3's Windows programs under Proton); a -linux.zip
-#       (the default) runs as below.
+#   MANUAL=1 scripts/fresh-install-test.sh [release.zip]   # default: newest in dist/
+#       as players do it: the zip is only unpacked and its profile opened.
+#       WINDOWS=1 goes the Windows way (run-test.sh WIN_ME3=1 WIN_MANUAL=1:
+#       me3's Windows programs under Proton), else as below.
+#   scripts/fresh-install-test.sh [installer test's zip]   # default: newest
+#       -linux.zip in dist-installers/ (INSTALLERS=1 scripts/package.sh)
 #
 # install.sh runs with --dir <test folder>, so it writes only there; it reads
 # the real Steam folder (read only) to find the game and the Proton choice.
@@ -16,15 +16,19 @@
 # install.sh through a small wrapper on PATH. The game is started by
 # scripts/run-test.sh with the installed profile, the installed DLL and the
 # test save (given on me3's command line, checked before any input). The
-# test flags (autoload, self-test, warp) are put next to the installed DLL,
-# as in every scripted run. Prints PASS/FAIL lines; exit 1 if any failed.
+# installed DLL is the release's, without test code: the test flags put next
+# to it must do nothing (run-test.sh RELEASE_DLL=1). Prints PASS/FAIL lines; exit 1 if any failed.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 F=$S/fresh-install
 MANUAL=${MANUAL:-0}
-ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*-linux.zip 2> /dev/null | head -1)}
+if [[ $MANUAL == 1 ]]; then
+  ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*[0-9].zip 2> /dev/null | head -1)}
+else
+  ZIP=${1:-$(ls -t "$S"/dist-installers/wayfarers-codex-*-linux.zip 2> /dev/null | head -1)}
+fi
 [[ -f $ZIP ]] || { echo "fresh-install-test: no release zip (run scripts/package.sh)"; exit 1; }
 [[ -z $(blocking_games) ]] || { echo "fresh-install-test: an Elden Ring is running; not starting"; exit 1; }
 
@@ -39,10 +43,10 @@ pass() {
   if [[ $1 == 1 ]]; then echo "PASS  $2"; else echo "FAIL  $2"; failed=1; fi
 }
 
-if [[ $MANUAL == 1 && $ZIP == *-windows.zip ]]; then
+if [[ $MANUAL == 1 && ${WINDOWS:-0} == 1 ]]; then
   WIN_ME3=1 WIN_MANUAL=1 WIN_ZIP="$ZIP" "$ROOT/scripts/run-test.sh" > "$F/run.out" 2>&1
   rc=$?
-  pass "$([[ $rc == 0 ]] && grep -q '^result: self-test finished' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out" || tail -1 "$F/run.out")"
+  pass "$([[ $rc == 0 ]] && grep -q '^result: release checked' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out" || tail -1 "$F/run.out")"
   for what in "me3's installer registered .me3 files" "the data folder was made beside the DLL" "nothing of the mod's in the game folder" \
     "Windows me3 loaded the profile's DLL" "live position: tracking" "map: ready"; do
     pass "$(grep -qF "PASS  $what" "$F/run.out" && echo 1)" "unpacked, no installer: $what"
@@ -97,7 +101,7 @@ fi
 
 # 2. Start the game through the profile.
 PROFILE="$DIR/wayfarers-codex.me3" RUN="$DIR" STAGE_DLL=0 "$ROOT/scripts/run-test.sh" > "$F/run.out" 2>&1
-pass "$(grep -q '^result: self-test finished' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out")"
+pass "$(grep -q '^result: release checked' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out")"
 pass "$(grep -qF 'savefile: Some("CodexTest.sl2")' <(sed 's/\x1b\[[0-9;]*m//g' "$DIR/launch.out") \
   && grep -q 'first save the game opened was CodexTest.sl2 (me3 redirect)' "$DIR/save.out" && echo 1)" "game run: the test save, checked before any input"
 pass "$(grep -q '^map overworld: ready' "$F/run.out" && grep -q '^map underground: ready' "$F/run.out" \
@@ -108,7 +112,7 @@ pass "$(grep -q 'PASS  /api/items: ready' "$F/run.out" && [[ -f $DIR/wayfarers_c
   "item list built: $(grep -o '/api/items: [^,]*, [0-9]* entries' "$F/run.out" | head -1)"
 pass "$(grep -q 'PASS  Church of Elleh block' "$F/run.out" && echo 1)" "item list: the Church of Elleh block matches"
 pass "$(grep -q '^position: tracking overworld' "$F/run.out" && echo 1)" "position shows: $(grep '^position:' "$F/run.out" | cut -c1-80)"
-pass "$(grep -q '^self-test: passed=True' "$F/run.out" && echo 1)" "self-test: $(grep -c '^  hop.* PASS ' "$F/run.out") of 8 hops"
+pass "$(grep -q '^  PASS  the game.s real version' "$F/run.out" && ! grep -q '^  FAIL' "$F/run.out" && echo 1)" "the release checks, the test flags beside the DLL ignored"
 pass "$(grep -q 'PASS  no save file other than' "$F/run.out" && echo 1)" "only the test save written"
 pass "$([[ $(sha256sum < "$DIR/wayfarers_codex.dll") == "$dll_sum" ]] && echo 1)" "the DLL that ran is the installed one from the zip"
 pass "$(grep -qF "ModFile(\"$DIR/wayfarers_codex.dll\")" <(sed 's/\x1b\[[0-9;]*m//g' "$DIR/launch.out") && echo 1)" \

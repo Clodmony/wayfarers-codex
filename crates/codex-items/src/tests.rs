@@ -397,6 +397,7 @@ fn church_of_elleh_places_names_and_flags() {
             h: Some(92.9),
             dungeon: None,
             inner: None,
+            was: None,
         }]
     );
     assert_eq!(e.items.len(), 1);
@@ -436,11 +437,12 @@ fn dead_lots_missing_parts_and_chains() {
     );
     assert_eq!((e.items[0].id, e.items[0].lot_category), (5000, 6));
     assert!(!f.entries.iter().any(|e| e.flag == 1042367300));
-    assert_eq!(f.stats.entries_without_items, 1);
+    assert_eq!(f.stats.treasures_without_items, 1);
+    assert_eq!(f.stats.entries_without_items, 0);
     assert_eq!(f.stats.treasures_without_lot_row, 1);
     assert_eq!(f.stats.treasures_without_part, 1);
     // A weapon, then the chained row without its own flag; the row after
-    // it has its own flag and is another pickup.
+    // it has its own flag and is another pickup at the same spot.
     let e = entry(&f, 1042367100);
     let got: Vec<_> = e
         .items
@@ -455,7 +457,47 @@ fn dead_lots_missing_parts_and_chains() {
         ]
     );
     assert_eq!((f.stats.lot_chains, f.stats.lot_chains_own_flag), (2, 1));
-    assert!(!f.entries.iter().any(|e| e.flag == 1042367102));
+    let other = entry(&f, 1042367102);
+    assert_eq!(other.lot, 1042360102);
+    assert_eq!(other.items.len(), 1);
+    assert_eq!(other.items[0].id, 10101);
+    assert_eq!(
+        (other.kind, other.source, &other.places),
+        (e.kind, e.source, &e.places)
+    );
+    assert_eq!(f.stats.chained_pickups, 1);
+    // After everything listed before it: an older list's order stays.
+    assert_eq!(f.entries.last().unwrap().flag, 1042367102);
+}
+
+#[test]
+fn a_treasure_of_a_cut_item_does_not_take_the_flag_of_the_real_one() {
+    let mut p = params();
+    // One flag: goods without a row and a name, then a real item.
+    p.lots
+        .insert(942360400, row(1042367400, vec![slot(401, 1, 1)]));
+    p.lots
+        .insert(1042360400, row(1042367400, vec![slot(1190, 1, 1)]));
+    let f = build(
+        &Fake(vec![(
+            "m60_42_36_00",
+            msb(
+                &[("宝死体", 0, 942360400), ("宝死体", 1, 1042360400)],
+                &[
+                    asset("AEG003_336_9000", [0.0; 3]),
+                    asset("AEG099_620_9001", [40.0, 0.0, 40.0]),
+                ],
+            ),
+        )]),
+        &p,
+        &names(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let e = entry(&f, 1042367400);
+    assert_eq!((e.lot, e.items[0].id), (1042360400, 1190));
+    assert_eq!(e.places.len(), 1);
+    assert_eq!(f.stats.treasures_without_items, 1);
 }
 
 #[test]
@@ -509,13 +551,13 @@ fn alternates_unmapped_blocks_and_dungeons() {
 fn counts_by_map_kind_and_category() {
     let f = built();
     assert_eq!(f.stats.entries, f.entries.len());
-    assert_eq!(f.entries.len(), 7);
-    assert_eq!(f.stats.by_map.get("overworld"), Some(&6));
+    assert_eq!(f.entries.len(), 8);
+    assert_eq!(f.stats.by_map.get("overworld"), Some(&7));
     assert_eq!(f.stats.by_map.get("overworld_dungeons"), Some(&1));
     assert_eq!(f.stats.by_kind.get("enemy"), Some(&1));
     assert_eq!(f.stats.by_kind.get("chest"), Some(&1));
     assert_eq!(f.stats.by_category.get("runes"), Some(&3));
-    assert_eq!(f.flags().len(), 7);
+    assert_eq!(f.flags().len(), 8);
     assert_eq!(f.categories.len(), Category::ALL.len());
 }
 
@@ -547,7 +589,7 @@ fn unreadable_layouts_fail_only_in_numbers() {
     s.0.push(("m60_43_36_00", b"MSB broken".to_vec()));
     let f = build(&s, &params(), &names(), &mut |_, _| {}).unwrap();
     assert_eq!(f.stats.msb_files, 26);
-    assert_eq!(f.entries.len(), 7);
+    assert_eq!(f.entries.len(), 8);
     let all_bad = Fake(vec![("m60_42_36_00", b"nope".to_vec())]);
     let err = build(&all_bad, &params(), &names(), &mut |_, _| {}).unwrap_err();
     assert!(err.contains("could not be read"), "{err}");
@@ -682,7 +724,7 @@ fn items_carry_their_icons_and_the_games_texts() {
         vec![700, 51]
     );
     assert_eq!(entry(&f, 1042367200).items[0].icon, 700);
-    assert_eq!(f.icon_ids(), vec![50, 51, 52, 120, 300, 400, 700]);
+    assert_eq!(f.icon_ids(), vec![50, 51, 52, 120, 300, 301, 400, 700]);
     // An item without a row has no icon, and the file leaves it out.
     let mut p = params();
     p.goods.remove(&10100);
@@ -735,7 +777,6 @@ fn categories_come_in_groups_with_an_icon_each() {
             Category::Ammunition,
             Category::CraftingMaterials,
             Category::Multiplayer,
-            Category::Runes
         ]
     );
     // The icon most of a category's items have (the lowest id among
@@ -745,7 +786,7 @@ fn categories_come_in_groups_with_an_icon_each() {
     assert_eq!(f.category_icons.get(&Category::Weapons), Some(&700));
     assert_eq!(f.category_icons.get(&Category::BellBearings), Some(&400));
     assert_eq!(f.category_icons.get(&Category::Armour), None);
-    assert_eq!(f.stats.by_category.get("smithing_stones"), Some(&2));
+    assert_eq!(f.stats.by_category.get("smithing_stones"), Some(&3));
 }
 
 /// Icons of one colour each: the red value is the icon id.
@@ -807,7 +848,7 @@ fn the_icon_set_holds_the_listed_items_icons() {
     for (sheet, png) in set.sheets.iter().zip(&pngs) {
         assert_eq!(sheet.bytes as usize, png.len());
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        // 7 icons, 3 a row: 3 x 3 cells.
+        // 8 icons, 3 a row: 3 x 3 cells.
         let size = (sheet.cell as u32 * 3).to_be_bytes();
         assert_eq!(&png[16..20], &size);
         assert_eq!(&png[20..24], &size);
@@ -834,7 +875,7 @@ fn the_icon_set_holds_the_listed_items_icons() {
     };
     let e = icons::build(&lost, &ids).unwrap_err();
     assert!(
-        e.contains("2 of 7") && e.contains("no picture for 50"),
+        e.contains("2 of 8") && e.contains("no picture for 50"),
         "{e}"
     );
     assert!(icons::build(&src, &[]).is_err());
@@ -929,14 +970,14 @@ fn large_grid_blocks_to_small_ones() {
     let (b, p) = to_level0(BlockId::from_parts(60, 10, 9, 2), [171.22, 105.83, -24.41]);
     assert_eq!(b, BlockId::from_parts(60, 42, 37, 0));
     assert!(
-        (p[0] - 171.22).abs() < 0.01 && (p[2] - 231.59).abs() < 0.01,
+        (p[0] - 43.22).abs() < 0.01 && (p[2] - 103.59).abs() < 0.01,
         "{p:?}"
     );
     // A 512 m block: its origin is the corner of four small ones.
     let (b, p) = to_level0(BlockId::from_parts(60, 21, 18, 1), [-112.0, 0.0, -100.0]);
     assert_eq!(b, BlockId::from_parts(60, 42, 36, 0));
     assert!(
-        (p[0] - 144.0).abs() < 0.01 && (p[2] - 156.0).abs() < 0.01,
+        (p[0] - 16.0).abs() < 0.01 && (p[2] - 28.0).abs() < 0.01,
         "{p:?}"
     );
     // Small blocks and other areas stay.
@@ -944,6 +985,48 @@ fn large_grid_blocks_to_small_ones() {
     assert_eq!(to_level0(small, [1.0, 2.0, 3.0]), (small, [1.0, 2.0, 3.0]));
     let dungeon = BlockId::from_parts(30, 0, 0, 0);
     assert_eq!(to_level0(dungeon, [1.0, 2.0, 3.0]).0, dungeon);
+}
+
+/// Where things of the large blocks stand on the map. The positions are the
+/// layouts' own, the places those where the game's collision has its floor
+/// (0.5 m under the chest, at the ladder's foot, 0.1 m over Radahn's feet):
+/// 128 m farther east and north, where they stood before format 20, it has
+/// none.
+#[test]
+fn large_grid_blocks_stand_on_the_ground() {
+    let mapper = codex_core::coords::WorldMapper::new(vec![]);
+    for (what, block, pos, floor) in [
+        // m60_10_09_02, m60_42_37_00-AEG100_101_1000.
+        (
+            "the carriage chest by the Church of Elleh",
+            (10, 9, 2),
+            [171.2236, 105.8295, -24.4069],
+            [3755.2, 6936.4],
+        ),
+        // m60_24_20_01, m60_49_41_00-AEG005_100_1000, ladder 1049411580.
+        (
+            "a ladder in Caelid",
+            (24, 20, 1),
+            [190.8732, 231.3, 131.2923],
+            [5566.9, 6012.7],
+        ),
+        // m60_13_09_02, m60_52_38_00-c4730_9002.
+        (
+            "Starscourge Radahn",
+            (13, 9, 2),
+            [-433.688, 34.595, 106.308],
+            [6222.3, 6805.7],
+        ),
+    ] {
+        let (b, p) = to_level0(BlockId::from_parts(60, block.0, block.1, block.2), pos);
+        assert!(p[0].abs() <= 128.0 && p[2].abs() <= 128.0, "{what}: {p:?}");
+        let [x, y] = map_px(MapName::Overworld, &mapper.to_global(b, p).unwrap()).unwrap();
+        assert!(
+            (x - floor[0]).abs() < 0.1 && (y - floor[1]).abs() < 0.1,
+            "{what}: {x} {y}"
+        );
+        assert_eq!(p[1], pos[1]);
+    }
 }
 
 // --- rewards (phase B) ---------------------------------------------------------
@@ -1959,6 +2042,76 @@ fn pickups_that_grow_back_inside_a_dungeon_are_listed_each_at_its_spot() {
     assert_eq!(t.len(), 2);
 }
 
+/// Plants inside a rock are no spot of their group; the keys stay.
+#[test]
+fn plants_nobody_can_pick_are_left_out() {
+    let mut p = gather_params();
+    let row = p.asset_pickups[&99651];
+    p.asset_pickups.insert(99720, row);
+    let list = |inside: &'static str| {
+        let parts = [
+            asset("AEG099_720_9001", [10.0, 90.0, 10.0]),
+            asset(inside, [20.0, 90.0, 10.0]),
+            asset("AEG099_920_9000", [30.0, 90.0, 10.0]),
+        ];
+        let source = Fake(vec![("m60_43_34_00", msb(&[], &parts))]);
+        build(&source, &p, &names(), &mut |_, _| {}).unwrap()
+    };
+    let (all, without) = (list("AEG099_720_9002"), list("AEG099_720_9088"));
+    let of = |f: &ItemsFile| -> Vec<(u32, usize)> {
+        let gathered = f.entries.iter().filter(|e| e.kind == Kind::Gathered);
+        gathered.map(|e| (e.flag, e.places.len())).collect()
+    };
+    let (a, b) = (of(&all), of(&without));
+    assert_eq!(a.len(), 2);
+    for ((key, places), (kept, left)) in a.iter().zip(&b) {
+        assert_eq!(key, kept);
+        assert!(*left == if *places == 2 { 1 } else { *places });
+    }
+    assert_eq!(without.stats.gathering.out_of_reach, 1);
+    assert_eq!(all.stats.gathering.out_of_reach, 0);
+}
+
+/// The first plant of a group and one with an entry of its own can be left
+/// out too: no key moves, and no entry is without a place.
+#[test]
+fn plants_left_out_take_their_keys_with_them() {
+    let mut p = gather_params();
+    let row = p.asset_pickups[&99651];
+    for id in [99720, 99780] {
+        p.asset_pickups.insert(id, row);
+    }
+    let list = |plant: &'static str, crystal: &'static str| {
+        let first = [
+            asset(plant, [10.0, 90.0, 10.0]),
+            asset("AEG099_720_9001", [20.0, 90.0, 10.0]),
+        ];
+        let tunnel = [
+            asset(crystal, [5.0, 2.0, 3.0]),
+            asset("AEG099_780_9001", [25.0, 2.0, 30.0]),
+        ];
+        let source = Fake(vec![
+            ("m60_43_34_00", msb(&[], &first)),
+            ("m32_02_00_00", msb(&[], &tunnel)),
+        ]);
+        let f = build(&source, &p, &names(), &mut |_, _| {}).unwrap();
+        let gathered = f.entries.iter().filter(|e| e.kind == Kind::Gathered);
+        let of: Vec<_> = gathered
+            .map(|e| (e.flag, e.places.len(), e.respawns))
+            .collect();
+        (of, f.stats.gathering)
+    };
+    let (all, a) = list("AEG099_720_9002", "AEG099_780_9007");
+    let (left, b) = list("AEG099_720_9088", "AEG099_780_9075");
+    let [group, crystal, other] = all[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!((group.1, crystal.1, other.1), (2, 1, 1));
+    assert_eq!(left, [(group.0, 1, group.2), other]);
+    assert_eq!((a.out_of_reach, b.out_of_reach), (0, 2));
+    assert_eq!((a.respawning_entries, b.respawning_entries), (3, 2));
+}
+
 #[test]
 fn limited_gathered_pickups_keep_their_layout_instance() {
     // The catacomb's glovewort has InstanceID 9003 though its name ends
@@ -2079,6 +2232,7 @@ fn a_boss_the_events_move_in_stands_at_their_point() {
         ],
         jumps: Vec::new(),
         yaws: Vec::new(),
+        scales: Vec::new(),
         objacts: Vec::new(),
     };
     assert_eq!(stands_at(11050800, &msb), Some([1.0, 2.0, 3.0]));

@@ -292,11 +292,13 @@ impl WorldMapper {
     /// to global grid metres. Follows up to four conversion steps for blocks
     /// that are tied to another non-grid block first.
     ///
-    /// Grid blocks with a non-zero index (`m60_11_09_02`: the game's 512 m
-    /// and 1 km blocks of distant terrain) have no known origin yet and
+    /// Grid blocks of index 16 (`m61_45_46_16`, seen on arrival at four
+    /// graces of the DLC) are a second name of the same tile, with the same
+    /// origin. Those of any other non-zero index (`m60_11_09_02`: the game's
+    /// 512 m and 1 km blocks of distant terrain) have no known origin yet and
     /// give `None`, so the page never shows a position kilometres off.
     pub fn to_global(&self, frame: BlockId, local: [f32; 3]) -> Option<Global> {
-        if frame.is_grid() && frame.index() != 0 {
+        if frame.is_grid() && !matches!(frame.index(), 0 | 16) {
             return None;
         }
         let mut key = (frame.area(), frame.block(), frame.region());
@@ -393,6 +395,29 @@ mod tests {
         ] {
             assert_eq!(BlockId::parse(bad), None, "{bad}");
         }
+    }
+
+    /// The body's place on arrival at four graces of the DLC, as the game's
+    /// log had it, against the graces' own places on the map.
+    #[test]
+    fn a_tiles_second_name_has_the_same_origin() {
+        let table = WorldMapper { convs: vec![] };
+        for (name, local, grace) in [
+            ("m61_45_46_16", [79.362, 292.71, -119.041], [4560.1, 4852.8]),
+            ("m61_47_45_16", [5.733, 398.80, -59.587], [4996.0, 5051.7]),
+            ("m61_44_46_16", [-47.709, 625.51, -54.833], [4176.5, 4792.5]),
+            ("m61_44_45_16", [110.795, 636.61, 35.489], [4334.3, 4954.7]),
+        ] {
+            let block = BlockId::parse(name).unwrap();
+            let g = table.to_global(block, local).unwrap();
+            let first = BlockId::from_parts(61, block.block(), block.region(), 0);
+            assert_eq!(table.to_global(first, local), Some(g));
+            let px = map_px(MapName::Dlc, &g).unwrap();
+            let off = (px[0] - grace[0]).hypot(px[1] - grace[1]);
+            assert!(off < 3., "{name}: {px:?} is {off} m from {grace:?}");
+        }
+        let far = BlockId::from_parts(61, 11, 10, 2);
+        assert_eq!(table.to_global(far, [0.; 3]), None);
     }
 
     #[test]

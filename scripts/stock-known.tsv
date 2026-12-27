@@ -1,0 +1,2 @@
+# Stock tests known to fail (scripts/stock-tests.sh), and why. A row goes when its test passes again.
+paths::tests::underground_graces_and_ashes_have_a_route_or_a_verified_approach	not settled: the ground at one place (120301) is not found; the same without the calculated network

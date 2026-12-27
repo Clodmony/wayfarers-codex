@@ -24,9 +24,24 @@
 //! circle at the Siofra River grace, reached as by the lift: no load
 //! screen) or `dlc` (a circle at the Gravesite Plain grace, after a load
 //! screen), so a test can move the player between maps.
+//! While the file named by `PREVIEW_HOLD_FILE` exists, the walk stands still.
 //! `PREVIEW_NO_CAVE=1` leaves out the cave: the walk stays on the circle
 //! and live, so a test of what the page shows from the live position does
 //! not depend on when it runs.
+//!
+//! `PREVIEW_REAL_PATHS=<folder>` serves the walking paths of a folder as
+//! the DLL builds it (`overworld.bin` ..., `paths.json`, `links.json`), to
+//! time `/api/path/order` on the real graphs (stage 62); the dungeons'
+//! marks come from the data folder's `items.json`, if there.
+//!
+//! With it the flags of `PREVIEW_GATES_FILE` are the world the doors and
+//! lifts of the paths are read against too, read again every step, and the
+//! place `at <x> <y> <height>` stands on that point of the overworld's map
+//! (reached by a load screen when it is over 400 m away).
+//!
+//! `PREVIEW_REPORTS=<folder>` answers `/api/guidetest` with that folder's
+//! `guidetest.json`, read again every step, and writes the lines of the
+//! game's banner into its `banner.txt`: a game script's dry run.
 //!
 //! `PREVIEW_PATHS=1` gives the overworld a made-up walking-path graph
 //! (written into the data folder's `paths/`): open ground from pixel
@@ -60,7 +75,9 @@
 //! one built in scratch); the flags in the file `PREVIEW_PICKED_FILE` (one
 //! number per line or separated by spaces, read again every step) are the
 //! items picked up; while the file `PREVIEW_GATHERED_FILE` exists, the
-//! gathered pickups' state counts as read (stage 45). `PREVIEW_ICONS=<icons folder>` serves that folder's
+//! gathered pickups' state counts as read (stage 45); while the file
+//! `PREVIEW_GATES_FILE` exists, it is what the items' gates are read
+//! against: flags that are on, and key items held as `<id>x<count>`. `PREVIEW_ICONS=<icons folder>` serves that folder's
 //! icon set (`items.json` and its sheets) for the list; without it the
 //! page shows dots. `PREVIEW_DETAILS=<details.json>` serves that file as
 //! the items' and bosses' details. `PREVIEW_PLACES=<folder>` serves the places of that
@@ -226,10 +243,23 @@ fn main() {
     }
     let picked_file = std::env::var_os("PREVIEW_PICKED_FILE").map(PathBuf::from);
     let gathered_file = std::env::var_os("PREVIEW_GATHERED_FILE").map(PathBuf::from);
+    let gates_file = std::env::var_os("PREVIEW_GATES_FILE").map(PathBuf::from);
     // LAN access as in the DLL: `config.toml` and `devices.json` in the
     // data folder, switched on the page's Devices tab.
     hub.set_log(|m| println!("{m}"));
     hub.attach_lan(Lan::open(&data_dir));
+    // A made-up log for "Report a problem".
+    let log = data_dir.join("preview.log");
+    let _ = std::fs::write(
+        &log,
+        "[1] Wayfarer’s Codex 0 loaded\n[2] running from C:\\Users\\Preview\\codex\n[3] listening on 192.168.1.70\n",
+    );
+    hub.set_problem_report(codex_core::report::Source {
+        log,
+        mod_dir: data_dir.clone(),
+        data_dir: data_dir.clone(),
+        version: codex_core::profile::VERSION,
+    });
     hub.attach_guide(&data_dir);
     hub.attach_explored(&data_dir);
     hub.attach_logbook(&data_dir);
@@ -255,6 +285,7 @@ fn main() {
         map,
         x,
         y,
+        h: None,
         name: Some(name.to_string()),
         text_id: 0,
         discovered,
@@ -315,7 +346,8 @@ fn main() {
         _ => {}
     }
     server::start_progress(hub.clone()).unwrap();
-    if std::env::var("PREVIEW_PATHS").as_deref() == Ok("1") {
+    let preview_paths = std::env::var("PREVIEW_PATHS").as_deref() == Ok("1");
+    if preview_paths {
         let dir = data_dir.join("paths");
         std::fs::create_dir_all(&dir).unwrap();
         let (graph, cave) = made_up_graph();
@@ -367,6 +399,8 @@ fn main() {
             needs: None,
             entity: 1,
             name: None,
+            gate: None,
+            doubtful: false,
         };
         use codex_core::paths::{Link, LinkKind};
         // Stage 23a: a way with a need that is much shorter than the
@@ -381,6 +415,8 @@ fn main() {
             needs: Some("a key nobody has".into()),
             entity: 2,
             name: None,
+            gate: None,
+            doubtful: false,
         };
         let hidden = Link {
             kind: LinkKind::Dungeon,
@@ -390,6 +426,8 @@ fn main() {
             needs: Some("the Secret Medallion (both halves)".into()),
             entity: 0,
             name: Some("the Hidden Path".into()),
+            gate: None,
+            doubtful: false,
         };
         let forge = Link {
             kind: LinkKind::Warp,
@@ -399,6 +437,8 @@ fn main() {
             needs: None,
             entity: 0,
             name: Some("rest at the forge and talk to the maiden".into()),
+            gate: None,
+            doubtful: false,
         };
         // Stage 39: two spiritsprings under the ledge north of the
         // field (the second sealed by a cairn), placed on the graph as
@@ -443,14 +483,36 @@ fn main() {
             serde_json::to_string(&links).unwrap(),
         )
         .unwrap();
-        hub.set_paths(
+        hub.set_live_paths(
             PathsStatus {
                 state: MapState::Ready,
                 maps: vec![MapName::Overworld, MapName::Underground],
                 ..Default::default()
             },
-            Some(dir),
+            dir,
         );
+        // The preview simulates its own working lift and spiritsprings.
+        // Supply that state explicitly, as the game supplies a snapshot; the
+        // springs lift the steed only, so his whistle (goods 130) is held.
+        let watch = hub.gate_watch().expect("preview path watch");
+        let mut world = codex_core::ways::WorldState::fresh();
+        world.count_item(130, 1);
+        hub.observe_world(&watch, world);
+        assert!(hub.take_world_state());
+    }
+    if let Some(dir) = std::env::var_os("PREVIEW_REAL_PATHS").map(PathBuf::from) {
+        hub.set_live_paths(
+            PathsStatus {
+                state: MapState::Ready,
+                maps: MapName::ALL.to_vec(),
+                ..Default::default()
+            },
+            dir,
+        );
+        if let Some(watch) = hub.gate_watch() {
+            hub.observe_world(&watch, codex_core::ways::WorldState::fresh());
+            hub.take_world_state();
+        }
     }
     // A folder of floor plans as the DLL builds them (stage 42): its
     // `plans.json` and the plans' files.
@@ -497,13 +559,19 @@ fn main() {
     let siofra = BlockId::from_parts(12, 2, 0, 0).0;
     let gravesite = BlockId::from_parts(61, 45, 41, 0).0;
     let place_file = std::env::var_os("PREVIEW_PLACE_FILE").map(PathBuf::from);
+    let hold_file = std::env::var_os("PREVIEW_HOLD_FILE").map(PathBuf::from);
+    let mut banner = String::new();
+    let reports = std::env::var_os("PREVIEW_REPORTS").map(PathBuf::from);
+    let real_paths = std::env::var_os("PREVIEW_REAL_PATHS").is_some();
     let no_cave = std::env::var("PREVIEW_NO_CAVE").as_deref() == Ok("1");
     let mut place = String::from("overworld");
     let mut player_ptr = 1usize;
     // Runs until stopped (Ctrl+C).
     let mut step = 0u64;
     loop {
-        step += 1;
+        if step < 2 || !hold_file.as_ref().is_some_and(|f| f.exists()) {
+            step += 1;
+        }
         if let Some(t) = &travel {
             hub.try_set_travel_now(codex_core::travel::Now {
                 refusal: t.refusal(),
@@ -515,13 +583,36 @@ fn main() {
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map_or("overworld".to_string(), |s| s.trim().to_string());
         // Into or out of the DLC: a load screen (a new player object).
-        let load = step == 1 || (want != place && (want == "dlc" || place == "dlc"));
+        let load = step == 1
+            || (want != place && (want == "dlc" || place == "dlc"))
+            || far_apart(&place, &want);
         if load {
             player_ptr += 1;
         }
         place = want;
         let circle = |cx: f32, y: f32, cz: f32| [cx + 40.0 * t.cos(), y, cz + 40.0 * t.sin()];
+        // `at <x> <y> <height>`: standing on a point of the overworld's map
+        // (the chunk's origin, 8 m, is taken off below).
+        let at: Vec<f32> = place
+            .strip_prefix("at ")
+            .map(|p| {
+                p.split_whitespace()
+                    .filter_map(|w| w.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         let (block, local) = match place.as_str() {
+            _ if at.len() == 3 => {
+                let (col, row) = ((at[0] / 256.0).floor(), (at[1] / 256.0).floor());
+                (
+                    BlockId::from_parts(60, 28 + col as u8, 64 - row as u8, 0).0,
+                    [
+                        at[0] - col * 256.0 - 120.0,
+                        at[2],
+                        row * 256.0 + 136.0 - at[1],
+                    ],
+                )
+            }
             // After a load the frame is the block loaded into: the Elleh
             // tile, then down to Siofra.
             "underground" if load => (tile, circle(1314.0, -600.0, 1011.0)),
@@ -535,6 +626,11 @@ fn main() {
             _ if !no_cave && (step / 200) % 3 == 2 => (cave, [-65.0, 100.0, 250.0]),
             _ => (tile, [-40.7 + 60.0 * t.cos(), 91.0, 79.3 + 60.0 * t.sin()]),
         };
+        // Keep the simulated player on the fixture graph's actual floor.
+        let mut local = local;
+        if preview_paths && place == "overworld" && block == tile {
+            local[1] = 100.0;
+        }
         let sample = RawSample {
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -558,6 +654,29 @@ fn main() {
             hub.try_set_live(codex_core::logbook::preview::live(14, play, deaths));
         }
         hub.publish(tracker.update(&sample, &mapper));
+        if let Some(json) = reports
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join("guidetest.json")).ok())
+        {
+            hub.set_report("guidetest", json);
+        }
+        // The line of the game's banner, each time it is another one.
+        if let Some(dir) = &reports
+            && let Some(t) = hub.guide_frame().and_then(|f| f.target)
+        {
+            let line = codex_core::guide::notice::line(&t).unwrap_or_default();
+            if line != banner {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("banner.txt"))
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+                banner = line;
+            }
+        }
         if let Some(text) = picked_file
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
@@ -568,10 +687,51 @@ fn main() {
                     .collect(),
             );
         }
+        // The world of the real paths' doors and lifts.
+        if real_paths
+            && let Some(watch) = hub.gate_watch()
+            && let Some(text) = gates_file
+                .as_ref()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+        {
+            let flags = text.split_whitespace().filter_map(|w| w.parse().ok());
+            hub.observe_world(&watch, codex_core::ways::WorldState::read(flags, []));
+        }
+        // The items' gates: without the file their state is not known.
+        if let Some(watch) = hub.item_gate_watch()
+            && let Some(f) = &gates_file
+        {
+            let now = std::fs::read_to_string(f).ok().map(|text| {
+                let mut now = codex_core::itemgates::Observed::default();
+                for w in text.split_whitespace() {
+                    if let Some((id, n)) = w.split_once('x') {
+                        if let (Ok(id), Ok(n)) = (id.parse(), n.parse()) {
+                            now.items.insert(id, n);
+                        }
+                    } else if let Ok(f) = w.parse() {
+                        now.flags.insert(f);
+                    }
+                }
+                now
+            });
+            hub.observe_item_gates(&watch, now);
+        }
         if let Some(f) = &gathered_file {
             hub.set_gathered_read(f.exists());
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Two `at` places a load screen apart (over 400 m on the map).
+fn far_apart(a: &str, b: &str) -> bool {
+    let xy = |p: &str| -> Option<[f32; 2]> {
+        let mut w = p.strip_prefix("at ")?.split_whitespace();
+        Some([w.next()?.parse().ok()?, w.next()?.parse().ok()?])
+    };
+    match (xy(a), xy(b)) {
+        (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) > 400.0,
+        _ => a.starts_with("at ") != b.starts_with("at "),
     }
 }
 
@@ -638,13 +798,11 @@ fn made_up_graph() -> (codex_core::paths::Graph, [u32; 2]) {
     let mouth = land[31 * 76 + 30].expect("the field's node at (3640, 7248)");
     let mut prev = mouth;
     let mut range = [0, 0];
-    for i in 0..=15 {
-        // Down from the mouth over the first three nodes.
-        let h = (100.0 - 20.0 * i as f32).max(60.0);
-        if i == 0 {
-            continue;
-        }
-        let n = b.add_node([3640.0 + 8.0 * i as f32, 7248.0, h]);
+    // Split each 20 m descent in half, keeping the mouth and passage.
+    for i in 1..=17 {
+        let x = if i <= 4 { 4 * i } else { 8 * (i - 2) };
+        let h = (100.0 - 10.0 * i as f32).max(60.0);
+        let n = b.add_node([3640.0 + x as f32, 7248.0, h]);
         if i == 1 {
             range[0] = n;
         }

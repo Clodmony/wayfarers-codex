@@ -46,7 +46,7 @@ use crate::{
 use crate::{category, to_level0};
 
 /// Bumped when the file's layout or its contents' rules change.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 /// The quests file in the data folder.
 pub const FILE: &str = "quests.json";
 
@@ -311,6 +311,9 @@ impl QuestsFile {
             for r in &l.rewards {
                 out.insert(r.flag);
                 out.extend(r.rel);
+                if let Some(from) = &r.from {
+                    from.flags(&mut out);
+                }
             }
         }
         out.remove(&0);

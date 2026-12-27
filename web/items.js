@@ -319,7 +319,7 @@ function index(file) {
         }
         home = home || (dg && dg.d.map) || null;
       } else if (p.map && items.markers[p.map] && p.x != null) {
-        items.markers[p.map].push({ e, x: p.x, y: p.y, h: p.h });
+        items.markers[p.map].push({ e, x: p.x, y: p.y, h: p.h, block: p.block });
         home = home || p.map;
       }
     }
@@ -354,6 +354,7 @@ async function loadList(build) {
     items.loading = null; // tried again on the next status
   }
   redraw();
+  if (window.codexGates) window.codexGates.refresh();
 }
 
 function onStatus(st) {
@@ -549,9 +550,7 @@ function redraw(panel = true) {
   // on the floor shown, and nothing of the land.
   const D = window.codexDungeon && window.codexDungeon.shown();
   if (D) {
-    for (const m of insideMarkers(D.id)) {
-      if (visible(m.e) && window.codexDungeon.here(m.x, m.y, m.h)) addMarker(m);
-    }
+    addMarkers(insideMarkers(D.id).filter((m) => visible(m.e) && window.codexDungeon.here(m.x, m.y, m.h)));
     return;
   }
   const inView = (x, y) => bounds.contains(ll(x, y));
@@ -580,7 +579,7 @@ function redraw(panel = true) {
       else addCluster(group);
     }
   } else {
-    for (const m of shown) addMarker(m);
+    addMarkers(shown);
     for (const dg of dungeons) addDungeon(dg);
   }
   // The merchants (merchants.js), over the items.
@@ -601,8 +600,22 @@ function insideMarkers(id) {
   return out;
 }
 
-function addMarker(m) {
-  const mk = new ItemMarker(ll(m.x, m.y), markerStyle(m.e));
+// The markers of one spot side by side, up to four in a row: a chest with
+// two pickups, all an NPC gives. On top of each other only the last would
+// be seen.
+function addMarkers(list) {
+  const step = (markerSize(map.getZoom()) + 5) / Math.pow(2, map.getZoom());
+  const taken = new Map();
+  for (const m of list) {
+    const spot = `${Math.round(m.x)}_${Math.round(m.y)}`;
+    const k = taken.get(spot) || 0;
+    taken.set(spot, k + 1);
+    addMarker(m, (k % 4) * step, Math.floor(k / 4) * step);
+  }
+}
+
+function addMarker(m, dx = 0, dy = 0) {
+  const mk = new ItemMarker(ll(m.x + dx, m.y + dy), markerStyle(m.e));
   mk.flag = m.e.flag;
   mk.on("click", () => openEntry(m.e, m));
   mk.on("contextmenu", () => openEntry(m.e, m));
@@ -666,13 +679,17 @@ function addDungeon(dg) {
 
 // An entry as a place to add (`m`: where it is drawn; in a small dungeon
 // the spot inside it when known, else its entrance).
+// What says that a waypoint on the entry is done: its flag, but not of
+// what grows back.
+const stopItems = (e) => (e.respawns ? [] : [e.flag]);
+
 function candidateOf(e, m) {
   const home = items.home.get(e.flag) || {};
   const dg = home.dungeon && home.dungeon.d;
   const inner = dg && (m.inner ? { inner: [m.x, m.y, m.h] } : e.places.find((q) => q.dungeon === dg.id && q.inner));
   const at = inner ? { x: inner.inner[0], y: inner.inner[1], h: inner.inner[2], map: dg.map, dungeon: dg.id }
     : { x: m.x, y: m.y, h: m.h, map: m.map || shownMap };
-  return { kind: "item", name: namesShown(e) ? entryTitle(e) : "Item", ...at, done: isPicked(e), key: `item:${e.flag}` };
+  return { kind: "item", name: namesShown(e) ? entryTitle(e) : "Item", ...at, done: isPicked(e), items: stopItems(e), key: `item:${e.flag}` };
 }
 
 // A small dungeon's items as the filters show them (its list), at their
@@ -691,6 +708,16 @@ function dungeonAll(id) {
   const P = window.codexPlaces;
   return { title: dg ? dg.d.name : place.name, candidates: [...(dg ? dungeonCandidates(dg) : []),
     ...(P && P.dungeonInside ? P.dungeonInside(id) : [])] };
+}
+
+// Everything to add for the game's area `area` on the map `name` (its items
+// as the filters show them, its graces and bosses). Its small dungeons are
+// places of their own.
+function areaAll(name, area) {
+  const P = window.codexPlaces;
+  const own = (items.markers[name] || []).filter((m) => (items.query ? matches(m.e) : passes(m.e))
+    && P.areaAt(name, m.x, m.y, m.h, m.block) === area).map((m) => candidateOf(m.e, { ...m, map: name }));
+  return { title: area, candidates: [...own, ...P.areaInside(name, area)] };
 }
 
 // What the items layer shows inside `bounds` on the map shown: markers,
@@ -834,6 +861,8 @@ function entryBody(e, m, back) {
       onclick: later(() => window.codexPlaces.goTo(boss)) }));
   }
   parts.push(source, itemList(e), pickedLine(e));
+  // What blocks it now (gates.js), areas far ahead included.
+  if (window.codexGates) parts.push(window.codexGates.gateLines(e));
   if (home.dungeon) parts.push(el("p", { class: "muted", textContent: `In ${home.dungeon.d.name}` }));
   const onMaps = e.places.filter((p) => p.map || p.dungeon).length;
   if (onMaps > 1) {
@@ -850,7 +879,7 @@ function entryBody(e, m, back) {
       : dg && m.x === dg.x && m.y === dg.y ? e.places.find((q) => q.dungeon === dg.id && q.inner) : null;
     const to = at ? { x: at.inner[0], y: at.inner[1], h: at.inner[2], map: dg.map, dungeon: dg.id } : { x: m.x, y: m.y, h: m.h, map: m.map || shownMap };
     if (at && !m.inner) parts.push(el("p", { class: "muted small go-inside", textContent: "“Go here” leads through the entrance to it." }));
-    parts.push(routeButtons({ name: shown ? entryTitle(e) : "Item", ...to }, "item"));
+    parts.push(routeButtons({ name: shown ? entryTitle(e) : "Item", ...to, items: stopItems(e) }, "item"));
     const plan = dg && !m.inner && window.codexDungeon && window.codexDungeon.button(dg.id);
     if (plan) parts.push(el("p", { class: "dungeon-open-row" }, plan));
   }
@@ -1264,4 +1293,4 @@ waypointFinders.push((w) => {
 });
 
 window.codexItems = { items, itemLayer, redraw, ItemMarker, renderItemsPanel, isPicked, namesShown, tracked, counts, countText, dungeonCounts, entryRow, showEntry, showItem, itemBody, iconEl, popupHead, textOf, wikiUrl, english,
-  candidateOf, candidatesIn, dungeonCandidates, dungeonAll };
+  candidateOf, candidatesIn, dungeonCandidates, dungeonAll, areaAll };

@@ -1,0 +1,54 @@
+# What events open, for the count as a first-time player: flag, map, where he has to have been (all of these spots: x,y,height), what it is. With tabs.
+105	overworld	3699.2,7350.5,90.7	the Roundtable Hold, open to everybody early
+182	overworld	3095.7,6462.0,347.4 6222.3,6805.7,34.6	common event 730: two great runes, these two for example
+310	overworld	6222.3,6805.7,34.6	common event 910: the star falls once Radahn is beaten (9130) and the area is loaded again
+330	dlc	4151.6,4959.1,638.5 5384.2,4270.8,782.8	common event 916: the sealing tree, with the kindling Messmer leaves
+4927	dlc	5359.6,4526.5,588.1	event 2048462490 (or 2051442490): the region before the Shadow Keep
+9112	underground	5544.3,6788.7,-131.0	boss
+9130	overworld	6222.3,6805.7,34.6	boss
+9410	overworld	1733.9,3794.2,416.5	common event 3040: Ranni's quest (1034499224) or two others that come by themselves on the way
+3063	overworld	2385.9,3518.6,656.4	common event 3044: the first grace of the Altus Plateau or Mt. Gelmir
+9413	overworld	6222.3,6805.7,34.6	common event 3040: the festival is over once Radahn is beaten (9130) and Jerren has spoken
+9440	dlc	5921.0,5000.2,472.0	Count Ymir's quest: taken as done at his chair
+76422	overworld	6222.3,6805.7,34.6	the grace where he fell
+400001	overworld	4538.5,3742.5,1152.5	the medallion is given in a talk after Morgott (t000003000)
+11000600	underground	4461.2,3119.5,546.8	m12_03 event 12032500, at the gate behind them
+12010590	underground	2055.7,4670.0,-48.2	the plate in region 12012590
+12010591	underground	2015.5,4748.1,-48.2	the plate in region 12012591
+12010593	underground	2063.6,4847.1,-48.0	the plate in region 12012593
+12010594	underground	2021.8,4937.2,-48.5	the plate in region 12012594
+12010595	underground	2218.8,4840.0,-48.2	the plate in region 12012595
+12020609	underground	4985.5,6931.8,-404.9 4882.9,6799.9,-380.4 5133.4,6790.6,-398.8 5330.6,6874.0,-387.7 5280.6,6728.6,-401.3 5194.6,6658.4,-393.3 5352.8,6473.9,-375.8 5264.9,6489.1,-365.3	the fire pillars (deeds.rs)
+12020629	underground	4966.0,6754.1,-203.8 4899.6,6696.8,-191.7 4930.9,6593.6,-191.1 4791.2,6602.1,-179.6 4831.6,6476.8,-166.5 5031.0,6708.1,-204.3	the fire pillars (deeds.rs)
+12030800	underground	4461.2,3119.5,546.8	boss
+12080800	underground	5387.8,7141.8,-1317.6	boss
+12090800	underground	5025.5,6283.3,-1120.0	boss
+21010576	dlc	5993.9,5155.9,304.9	event 21012576: the gesture O Mother, found north of Bonny Village
+30080540	overworld	3321.4,3182.1,777.0 3372.6,3265.7,766.1	the enemy, and the circle it is lured into (foes.rs)
+30170540	overworld	5635.9,2979.9,1472.0	the enemy (foes.rs)
+42007000	dlc	5182.8,5745.4,277.8	the anvil at the end
+42027000	dlc	5382.1,5324.2,340.8	the anvil at the end
+42037000	dlc	5266.5,4330.5,347.2	the anvil at the end
+1033400615	overworld	1418.1,6232.0,236.1 1998.0,6110.2,279.5	the message and the beast in reach; the other two stand off the net (deeds.rs)
+1033460610	overworld	1522.5,4642.5,341.9	event 1033462611: the gate itself, an Imbued Sword Key in hand
+1034430580	overworld	1577.2,5578.7,268.3	event 1034432580: the gesture, in this region
+1034500739	overworld	1733.9,3794.2,416.5	talks with Ranni and her three followers
+1034510739	overworld	1733.9,3794.2,416.5	common event 3759: Ranni, with the treasure of Nokron
+1035470215	overworld	1813.1,4407.1,254.1 1837.2,4443.3,246.6 1822.2,4366.8,258.3	the message and the beasts in reach (deeds.rs)
+1039480610	overworld	2923.8,4179.0,466.3	event 1039482610: the gesture, at the door
+1039530510	overworld	3056.2,3013.6,754.2 2996.8,3094.3,749.1 3269.9,3050.8,772.1	the three phantom crests
+1045330205	overworld	4416.8,8101.2,89.0 4417.3,8089.9,86.8 4420.0,8109.6,91.0 4391.7,8134.0,89.0	the message and the beasts (deeds.rs)
+1048570350	overworld	5235.7,1901.7,1305.0 5274.7,1933.8,1313.1 5319.9,1903.9,1316.2 5316.9,1930.7,1293.6	the four flames (deeds.rs)
+1049390200	overworld	5610.2,6615.3,97.9	flame of the south-west tower
+1049390201	overworld	5619.3,6527.1,103.7	flame of the north tower
+1050390200	overworld	5610.2,6615.3,97.9	flame of the south-west tower, sets both
+1050390201	overworld	5670.9,6591.8,105.1	flame of the south-east tower
+1050560250	overworld	5660.3,2248.3,1326.0	the imps (deeds.rs)
+1051360230	overworld	6097.4,7274.8,91.4 6096.9,7267.1,91.8	event 1051362230: this region, after the festival or once the two bosses of the plaza are beaten
+1051569206	overworld	6005.9,2128.3,1660.0	the jellyfish (deeds.rs)
+1052570210	overworld	6340.1,1968.4,1683.8	event 1052572210: this region on the balcony
+1252380800	overworld	6222.3,6805.7,34.6	boss
+2047440610	dlc	5096.4,5145.5,406.1	event 2047442611: the gate itself, a key in hand
+2051450180	dlc	5921.0,5000.2,472.0	Count Ymir's quest: taken as done at his chair
+2051458570	dlc	5921.0,5000.2,472.0	the chair in the cathedral
+11109358	overworld	2858.3,7599.9,66.2	talks at the Table of Lost Grace: taken as done at its grace

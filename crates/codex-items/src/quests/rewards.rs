@@ -17,6 +17,11 @@
 //!    `NpcParam` row named so): a gift is the line's as a whole, an item
 //!    dropped by the NPC lies on its body.
 //!
+//! Stage 72: what the line's own NPC drops (not in the table) is tied to
+//! the first end where that NPC dies ([`super::lines::End::dies`]),
+//! whatever rules 2 to 4 found: it exists only from then on. It is
+//! locked only by the ends where the NPC lives on.
+//!
 //! Shop stock: a ware the game adds to a shop once a flag is set
 //! (`ShopLineupParam`'s release flag, stage 24a) is the line's when that
 //! flag is one of the line's steps' or ends' flags, when the table names
@@ -56,9 +61,15 @@ pub enum Fix {
     Not(u32),
     /// The wares a shop adds once this flag is set are the line's.
     Sold(u32, Tie),
+    /// The item list's entry of this flag can be had while the condition
+    /// holds. For a step that is done only by the pickup itself: such a
+    /// step cannot tell when the thing is there. The tie stays. The
+    /// condition is that it lies at the entry's own spot, not only that
+    /// it was dropped somewhere: when in doubt it waits.
+    From(u32, When),
 }
 
-use Fix::{At, Not, Sold};
+use Fix::{At, From, Not, Sold};
 use Tie::{Dead, End as E, Step as S};
 
 /// The rewards the rules above would get wrong or miss. Flags are the
@@ -102,9 +113,28 @@ pub const TABLE: &[(&str, &[Fix])] = &[
         ],
     ),
     ("jerren", &[At(400400, E(1)), At(400401, E(2))]),
-    // His staff lies at his desk in the academy.
-    ("thops", &[At(400361, E(1))]),
-    ("latenna", &[At(1051587800, S(3))]),
+    // His staff lies at his desk in the academy. The scarab comes once he
+    // is gone from the church, either way (m60_39_39, event 1039392200).
+    ("thops", &[At(400361, E(1)), From(540_206, &[&[3803]])]),
+    // Old Albus is there, and hands it over, from the start.
+    ("latenna", &[At(1051587800, S(3)), From(400_130, &[&[]])]),
+    // D's body in the Hold (m11_10, event 90005750): killed in Limgrave
+    // (4043) he lies there, not here. His brother's sword (400348) has two
+    // spots, the aqueduct when he is killed (4063) and the throne after
+    // his revenge (4067): one condition would free both, so it has none
+    // and waits until it is picked up.
+    ("d-brother", &[From(400_349, &[&[4048]])]),
+    // The finger once he lies at the canyon (m61_52_40, event 2052400700);
+    // the other bow and armour (their own flag) only on his body at the
+    // road (4265; m61_48_42, event 2048420700).
+    (
+        "igon",
+        &[
+            From(400_710, &[&[4267, -4263]]),
+            At(400_711, Dead),
+            From(400_711, &[&[4263, 4265]]),
+        ],
+    ),
     // Ensha's attack and what he leaves.
     ("gideon", &[At(11107900, S(3)), At(400490, S(3))]),
     // The hunts' targets leave their things; Bernahl's reward is his
@@ -227,6 +257,10 @@ pub struct QuestReward {
     /// The ends that rule it out (indices into the line's ends).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub locked_by: Vec<usize>,
+    /// It can be had while this holds, whatever its step says (the step
+    /// is done by nothing but the pickup itself).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub from: Option<super::Cond>,
     /// Who gives, drops or sells it, in the game's language.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub who: Option<String>,
@@ -316,6 +350,8 @@ fn positive(when: When) -> impl Iterator<Item = u32> {
 enum At0 {
     Step(usize),
     End(usize),
+    /// The first end where the line's NPC dies (stage 72).
+    Died(usize),
     Dead,
     Line,
 }
@@ -345,6 +381,16 @@ pub fn for_line(
         .chain([line.name.to_string()])
         .collect();
     let npc_ids: BTreeSet<i32> = line.npcs.iter().copied().collect();
+    // The line's own NPC (its first, or the line's name) and the first
+    // end where it dies.
+    let own: BTreeSet<String> = line
+        .npcs
+        .first()
+        .and_then(|&id| (ctx.name)(id))
+        .into_iter()
+        .chain([line.name.to_string()])
+        .collect();
+    let died = line.ends.iter().position(|e| e.dies).map(At0::Died);
     // By flag: a done end's flags, then the steps'.
     let mut by_flag: HashMap<u32, At0> = HashMap::new();
     for (i, e) in line.ends.iter().enumerate() {
@@ -394,9 +440,15 @@ pub fn for_line(
                 .and_then(|n| ctx.npc_names.get(&n))
                 .is_some_and(|id| npc_ids.contains(id));
         let anyone = e.who.is_none() && e.npc.is_none();
+        let own_body = e.source == EntrySource::Enemy
+            && (e.who.as_ref().is_some_and(|w| own.contains(w))
+                || e.npc
+                    .and_then(|n| ctx.npc_names.get(&n))
+                    .is_some_and(|id| line.npcs.first() == Some(id)));
         let at = match fixed(e.flag) {
             Some(Some(at)) => Some(at),
             Some(None) => None,
+            None if own_body && died.is_some() => died,
             None => by_flag.get(&e.flag).copied().or_else(|| {
                 let name = e
                     .items
@@ -414,6 +466,10 @@ pub fn for_line(
         if !seen.insert(e.flag) {
             continue;
         }
+        let from = fixes.iter().find_map(|f| match *f {
+            Fix::From(g, when) if g == e.flag => Some(super::Cond::from_lists(when)),
+            _ => None,
+        });
         let how = match e.source {
             EntrySource::Npc => How::Gift,
             EntrySource::Enemy => How::Body,
@@ -432,6 +488,7 @@ pub fn for_line(
                 end: None,
                 dead: false,
                 locked_by: Vec::new(),
+                from,
                 who: e.who.clone(),
                 runes: None,
                 rel: None,
@@ -487,6 +544,7 @@ pub fn for_line(
                     end: None,
                     dead: false,
                     locked_by: Vec::new(),
+                    from: None,
                     who: who.map(str::to_string),
                     runes: (w.runes > 0).then_some(w.runes),
                     rel: Some(rel),
@@ -498,7 +556,9 @@ pub fn for_line(
     // The table's flags the item list does not have.
     for f in fixes {
         let missing = match *f {
-            Fix::At(flag, _) => !ctx.items.entries.iter().any(|e| e.flag == flag),
+            Fix::At(flag, _) | Fix::From(flag, _) => {
+                !ctx.items.entries.iter().any(|e| e.flag == flag)
+            }
             Fix::Sold(rel, _) => !ctx
                 .items
                 .shops
@@ -508,7 +568,7 @@ pub fn for_line(
             Fix::Not(_) => false,
         };
         let flag = match *f {
-            Fix::At(g, _) | Fix::Sold(g, _) | Fix::Not(g) => g,
+            Fix::At(g, _) | Fix::Sold(g, _) | Fix::From(g, _) | Fix::Not(g) => g,
         };
         if missing {
             not_found.push(format!("{} {flag}", line.id));
@@ -538,6 +598,10 @@ pub fn for_line(
                 At0::End(i) if i < ends => {
                     r.end = Some(i);
                     r.locked_by = (0..ends).filter(|&j| j != i).collect();
+                }
+                At0::Died(i) if i < ends => {
+                    r.end = Some(i);
+                    r.locked_by = (0..ends).filter(|&j| !line.ends[j].dies).collect();
                 }
                 At0::Dead => r.dead = true,
                 At0::Line => {}

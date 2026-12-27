@@ -277,6 +277,7 @@ impl OpenCastle {
             at: self.mark,
             radius_m: self.radius_m,
             height_m: 2.0 * CASTLE_HEIGHT_M,
+            ruin: false,
         }
     }
 }
@@ -313,6 +314,7 @@ impl OpenRuin {
             at: self.mark,
             radius_m: RUINS_RADIUS_M,
             height_m: 2.0 * RUINS_HEIGHT_M,
+            ruin: true,
         }
     }
 }

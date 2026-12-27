@@ -1,18 +1,17 @@
 // Opens the demo site from disk (file://) and checks it works: no script
 // errors, no failed loads, every server request answered, the page live.
 // Usage: node check.mjs <site dir> <profile dir> <shots dir>
-import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { launchBrowser } from "../headless-browser.mjs";
 
 const [site, profile, shots] = process.argv.slice(2);
 mkdirSync(shots, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const proc = spawn("brave", ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-  `--user-data-dir=${profile}`, "--window-size=1440,900", "--remote-debugging-port=0", "about:blank"],
-{ stdio: ["ignore", "ignore", "pipe"] });
+const { proc, kill } = launchBrowser(process.env.PAGE_BROWSER || "brave", profile, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+  `--user-data-dir=${profile}`, "--window-size=1440,900", "--remote-debugging-port=0", "about:blank"]);
 let fails = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`); if (!ok) fails++; };
-const stop = (code) => { proc.kill(); process.exit(code); };
+const stop = (code) => { kill(); process.exit(code); };
 setTimeout(() => { console.log("FAIL  timed out"); stop(1); }, 240000).unref();
 const port = await new Promise((resolve) => {
   let buf = "";

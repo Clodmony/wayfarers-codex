@@ -177,8 +177,7 @@
       $("map").classList.add("dungeon-open");
       backdrop.addTo(map);
       marks.addTo(map);
-      trail.remove();
-      trailPastLine.remove();
+      setTrailShown(trailShown);
     }
     const at = playerAt();
     const f = floor !== null ? floor
@@ -254,18 +253,26 @@
     const floors = $("dungeon-floors");
     floors.hidden = n < 2;
     const at = playerAt();
-    const buttons = s.plan.floors.map((f, i) => {
-      const here = at && at.floor === i;
+    // Drawn on every position the game sends: the buttons stay the same ones,
+    // for a click counts only when the button pressed is still there when it
+    // is let go.
+    const list = $("dungeon-floor-list");
+    while (list.children.length > n) list.lastChild.remove();
+    while (list.children.length < n) {
+      const i = list.children.length;
       const b = document.createElement("button");
       b.type = "button";
+      b.addEventListener("click", () => setFloor(i, playerAt()?.floor === i));
+      list.append(b);
+    }
+    s.plan.floors.forEach((f, i) => {
+      const here = !!at && at.floor === i;
+      const b = list.children[i];
       b.className = `dungeon-floor-btn${here ? " here" : ""}`;
-      b.textContent = ROMAN(i);
+      if (b.textContent !== String(ROMAN(i))) b.textContent = ROMAN(i);
       b.setAttribute("aria-pressed", String(i === s.floor));
       b.title = `Floor ${i + 1} of ${n} (ground ${Math.round(f.low)} to ${Math.round(f.high)} m)${here ? " · you are here" : ""}`;
-      b.addEventListener("click", () => setFloor(i, !!(at && at.floor === i)));
-      return b;
     });
-    $("dungeon-floor-list").replaceChildren(...buttons);
     const follow = $("dungeon-follow");
     follow.hidden = !at || s.auto || n < 2;
     $("dungeon-floor-label").textContent = n < 2 ? "" : `Floor ${s.floor + 1} of ${n}`;
@@ -275,6 +282,8 @@
   // The ways between floors, doors, fog walls and the way in, on the floor
   // shown.
   const LINK_TEXT = { stairs: "Way", drop: "Drop", lift: "Lift", ladder: "Ladder", warp: "Warp" };
+  // Plans built by any version keep the mark the guide stops by; it is no direction.
+  const said = (via) => via.replace(/\s*A miss is deadly\.$/, "");
   const MARK_TEXT = { door: "Door", fog: "Fog wall", seal: "Seal", imp: "Imp statue (a Stonesword Key opens its seal)", lift: "Lift", ladder: "Ladder", way: "Way" };
   function drawMarks() {
     marks.clearLayers();
@@ -292,7 +301,7 @@
       });
       const what = l.kind === "stairs" ? `Way ${up ? "up" : "down"}` : LINK_TEXT[l.kind] || "Way";
       const mk = L.marker(ll(l.at[0], l.at[1]), { icon, pane: "dungeonMarks", keyboard: false,
-        title: `${what} to floor ${l.to + 1}${l.via ? `: ${l.via}` : ""}${l.kind === "drop" ? " (one way)" : ""}` });
+        title: `${what} to floor ${l.to + 1}${l.via ? `: ${said(l.via)}` : ""}${l.kind === "drop" ? " (one way)" : ""}` });
       mk.on("click", () => setFloor(l.to, false));
       mk.addTo(marks);
     }
@@ -300,7 +309,7 @@
       if (m.floor !== s.floor) continue;
       const icon = L.divIcon({ className: `dungeon-mark dungeon-thing dungeon-${m.kind}`, html: "", iconSize: [18, 18] });
       L.marker(ll(m.at[0], m.at[1]), { icon, pane: "dungeonMarks", keyboard: false, interactive: true,
-        title: `${MARK_TEXT[m.kind] || m.kind}${m.via ? `: ${m.via}` : ""}` }).addTo(marks);
+        title: `${MARK_TEXT[m.kind] || m.kind}${m.via ? `: ${said(m.via)}` : ""}` }).addTo(marks);
     }
     const e = plan.entrance;
     if (e && e.floor === s.floor) {

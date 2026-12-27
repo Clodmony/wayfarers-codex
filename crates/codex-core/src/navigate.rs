@@ -25,12 +25,348 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::coords::MapName;
+use crate::paths::decks::Deck;
+use crate::paths::foes;
 use crate::paths::{
     Found, Graph, InsideDungeon, Link, LinkEnd, NoPath, NoteKind, Point, Route, Via, WayNote, World,
 };
 use crate::server::MapState;
 use crate::store::Store;
 use crate::tracker::{Position, Status};
+use crate::ways::actions::StepOff;
+use crate::ways::{Gate, GateKind, WorldState};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Permissions for an already computed line. The path thread finds the
+/// handful of predicates on this walk, so observing a flag never needs
+/// a graph lock or a search on the game thread. Revocation is permanent,
+/// even if the next sample immediately undoes the change.
+#[derive(Default)]
+pub(crate) struct WalkWatch {
+    crossings: Vec<(Gate, Point, Point)>,
+    areas: Vec<Gate>,
+    links: Vec<(Link, bool)>,
+    stops: Vec<Gate>,
+    action: bool,
+    closed: AtomicBool,
+    refresh: AtomicBool,
+}
+
+impl WalkWatch {
+    pub fn valid(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn keep(&self) -> bool {
+        self.valid() && !self.refresh.load(Ordering::Acquire)
+    }
+
+    pub fn observe(&self, old: &WorldState, new: &WorldState) {
+        // Mounting changes the next instruction. Keep the approach to
+        // that action while recalculating, but still test every real
+        // closure (including one observed in the same sample).
+        let mode_change = old.mounted != new.mounted
+            && (self.action
+                || !self.links.is_empty()
+                || self
+                    .crossings
+                    .iter()
+                    .any(|(g, _, _)| g.kind == GateKind::Ladder));
+        let same_mode;
+        let gates = if mode_change {
+            same_mode = WorldState {
+                mounted: old.mounted,
+                ..new.clone()
+            };
+            &same_mode
+        } else {
+            new
+        };
+        let permits = |g: &Gate, a: &Point, b: &Point, s: &WorldState| {
+            g.open_in(s) || (g.kind != GateKind::Wall && g.passable_closed(s, a, b))
+        };
+        if !new.known
+            || !old.known
+            || new.live() != old.live()
+            || self
+                .crossings
+                .iter()
+                .any(|(g, a, b)| permits(g, a, b, old) && !permits(g, a, b, gates))
+            || self
+                .areas
+                .iter()
+                .any(|g| g.open_in(old) && !g.open_in(gates))
+            || self
+                .links
+                .iter()
+                .any(|(l, back)| !l.available(*back, gates))
+        {
+            self.closed.store(true, Ordering::Release);
+        } else if mode_change
+            || self.stops.iter().any(|g| {
+                g.watched_flags()
+                    .any(|f| old.flags.contains(&f) != new.flags.contains(&f))
+                    || g.keys().iter().any(|&id| old.count(id) != new.count(id))
+            })
+        {
+            self.refresh.store(true, Ordering::Release);
+        }
+    }
+
+    fn along(&mut self, graph: &Graph, points: &[Point]) {
+        let t = graph.gates();
+        if t.is_empty() {
+            return;
+        }
+        // Graph::walk_points preserves both ends of gated edges. Compare
+        // positions, including coincident nodes, not nearest-floor guesses.
+        let edges: std::collections::HashSet<_> = points
+            .windows(2)
+            .map(|p| (p[0].map(f32::to_bits), p[1].map(f32::to_bits)))
+            .collect();
+        for &(a, b, i) in &t.edges {
+            let (a, b) = (graph.position(a), graph.position(b));
+            // The end of an onward preview can be clipped part way
+            // along its final edge.
+            let cut = matches!(points, [.., p, q] if *p==a && *q!=a
+                && cursor(&[a,b],*q,true).is_some_and(|(_,_,d)|d<0.001));
+            if cut || edges.contains(&(a.map(f32::to_bits), b.map(f32::to_bits))) {
+                self.crossings.push((t.gates[i as usize].clone(), a, b));
+            }
+        }
+        for &(first, end, i) in &t.nodes {
+            if points.iter().any(|&p| {
+                graph
+                    .unique_node(p)
+                    .is_some_and(|n| (first..end).contains(&n))
+            }) {
+                self.areas.push(t.gates[i as usize].clone());
+            }
+        }
+        self.areas.extend(
+            t.gates
+                .iter()
+                .filter(|g| g.area.is_some() && points.iter().any(|p| g.floods(p)))
+                .cloned(),
+        );
+    }
+
+    pub fn onward<'a>(graph: &Graph, legs: impl IntoIterator<Item = &'a Vec<Point>>) -> Self {
+        let mut check = Self::default();
+        for leg in legs {
+            check.along(graph, leg);
+        }
+        check
+    }
+
+    pub fn path(graphs: &Graphs, path: &PathInfo, here: Option<Here>) -> Self {
+        let mut check = Self::default();
+        if let Some(graph) = graphs.raw.get(&path.map) {
+            check.along(graph, &path.points);
+            // A standing wall can also interrupt the hop between the
+            // last node and the waypoint, or the hop onto the graph.
+            for g in &graph.gates().gates {
+                if let Some(here) = here
+                    && g.kind == GateKind::Wall
+                    && g.open_in(&graphs.state)
+                    && [path.points.first(), path.points.last()]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| {
+                            (g.at[0] - p[0]).hypot(g.at[1] - p[1]) < 18.
+                                && (g.at[2] - p[2]).abs() < 8.
+                        })
+                {
+                    let mut shut = graphs.state.clone();
+                    for f in &g.flags {
+                        shut.flags.remove(f);
+                    }
+                    let mut trial = path.clone();
+                    stop_at_wall(&mut trial, graph, &here, &shut);
+                    if trial.blocked.as_ref().is_some_and(|b| b.id == g.id) {
+                        check.areas.push(g.clone());
+                    }
+                }
+            }
+        }
+        for part in path.parts.iter().skip(1) {
+            if let Some(graph) = graphs.raw.get(&part.map) {
+                check.along(graph, &part.points);
+            }
+        }
+        for v in &path.via {
+            for l in &graphs.links {
+                let back = l.to == v.from && l.from == v.to;
+                if (back || (l.from == v.from && l.to == v.to)) && l.available(back, &graphs.state)
+                {
+                    check.links.push((l.clone(), back));
+                }
+            }
+        }
+        for b in path.blocked.iter().chain(&path.shorter_closed) {
+            check.action |= b.action.is_some();
+            check.stops.extend(
+                graphs
+                    .raw
+                    .values()
+                    .flat_map(|g| &g.gates().gates)
+                    .chain(graphs.links.iter().filter_map(|l| l.gate.as_ref()))
+                    .filter(|g| g.id == b.id)
+                    .cloned(),
+            );
+        }
+        check
+    }
+}
+
+/// A same-map lift has two disjoint walks. Once aboard, only the walk
+/// *from* the landing belongs to the guide. Never interpolate up the shaft
+/// or treat an unavailable connection as permission to board.
+pub(crate) struct LiftRide {
+    from: Point,
+    pub to: Point,
+    motion: Motion,
+    pub exit: PathInfo,
+}
+
+enum Motion {
+    /// A flagged lift, and its platform's floor where that is known.
+    Flag(u32, Option<Deck>),
+    Hand(String),
+    /// A flagged lift, left at a ledge while it moves.
+    Ledge(u32, StepOff, String),
+}
+
+impl LiftRide {
+    pub fn new(graphs: &Graphs, p: &PathInfo) -> Option<Self> {
+        let via = p.via.first()?;
+        if via.kind != "lift" || p.map != via.to.map || p.target.map != p.map {
+            return None;
+        }
+        let motion = graphs.links.iter().find_map(|l| {
+            let back = l.from == via.to && l.to == via.from;
+            if !(back || (l.from == via.from && l.to == via.to))
+                || !l.available(back, &graphs.state)
+            {
+                return None;
+            }
+            if l.hand_lift() {
+                let name = via.name.as_deref().unwrap_or("the lift");
+                // An intermediate exit is also the start of a further ride.
+                let stop =
+                    if graphs.links.iter().any(|next| {
+                        next.hand_lift() && next.from == via.to && next.name == via.name
+                    }) {
+                        "ledge"
+                    } else if via.dir == "up" {
+                        "top"
+                    } else {
+                        "bottom"
+                    };
+                return Some(Motion::Hand(format!(
+                    "Ride {name} {}. Step off at the {stop} ({} m).",
+                    via.dir,
+                    via.to.at[2].round()
+                )));
+            }
+            let lift = l.gate.as_ref()?.lift.as_ref()?;
+            let moving = lift.moving;
+            (moving != 0).then(|| match lift.step_off {
+                Some(s) => Motion::Ledge(
+                    moving,
+                    s,
+                    format!("Ride the lift {}. {} at the ledge.", via.dir, s.verb()),
+                ),
+                None => Motion::Flag(moving, Deck::of(p.map, lift.platform)),
+            })
+        })?;
+        let part = p.parts.get(1)?;
+        if part.map != p.map
+            || part.points.is_empty()
+            || (matches!(motion, Motion::Flag(..)) && part.points.len() < 2)
+        {
+            return None;
+        }
+        let mut exit = p.clone();
+        exit.points = part.points.clone();
+        exit.notes = part.notes.clone();
+        exit.ends_short = part.ends_short;
+        exit.from = [via.to.at[0], via.to.at[1]];
+        exit.parts.remove(0);
+        exit.via.remove(0);
+        exit.corner = None;
+        exit.out = None;
+        // A hidden wall on the exit walk still stops the line.
+        stop_at_wall(
+            &mut exit,
+            graphs.raw.get(&p.map)?,
+            &Here {
+                at: via.to.at,
+                map: p.map,
+                have_height: true,
+            },
+            &graphs.state,
+        );
+        Some(Self {
+            from: via.from.at,
+            to: via.to.at,
+            motion,
+            exit,
+        })
+    }
+
+    pub fn aboard(&self, h: Here) -> bool {
+        let [x, y, z] = h.at;
+        if let Motion::Ledge(_, s, _) = &self.motion {
+            // On the platform itself, until it has passed the ledge.
+            let (low, high) = if self.from[2] < self.to[2] {
+                (self.from[2] - 2., self.to[2] + 6.)
+            } else {
+                (self.to[2] - 2., self.from[2] + 2.)
+            };
+            return h.map == self.exit.map
+                && h.have_height
+                && (low..=high).contains(&z)
+                && s.carries(&h.at);
+        }
+        if self.hand_note().is_some() {
+            // Only the first available ride on the current route can be
+            // boarded. Leave the approach lit until clear of its floor,
+            // then follow the platform between stops. The stops are on
+            // shore: on the east ride the platform passes nearly 10 m
+            // north of their line. Do not snap to a ledge we pass by.
+            return h.map == self.exit.map
+                && h.have_height
+                && (z - self.from[2]).abs() > 1.5
+                && (z - self.to[2]).abs() > 0.75
+                && crate::paths::live::lift_offset(self.from, self.to, h.at)
+                    .is_some_and(|d| d <= 10.);
+        }
+        let over = match self.motion {
+            // The stop's own point is on the shore of some platforms, and
+            // on a big one the far side is well away from it.
+            Motion::Flag(_, Some(deck)) => deck.carries(&h.at),
+            _ => (x - self.from[0]).hypot(y - self.from[1]) <= 4.,
+        };
+        h.map == self.exit.map
+            && h.have_height
+            && z >= self.from[2].min(self.to[2]) - 2.
+            && z <= self.from[2].max(self.to[2]) + 2.
+            && over
+    }
+
+    pub fn moving(&self, s: &WorldState) -> bool {
+        matches!(self.motion, Motion::Flag(flag, _) | Motion::Ledge(flag, ..)
+            if s.known && s.flags.contains(&flag))
+    }
+
+    pub fn hand_note(&self) -> Option<&str> {
+        match &self.motion {
+            Motion::Hand(text) | Motion::Ledge(_, _, text) => Some(text),
+            Motion::Flag(..) => None,
+        }
+    }
+}
 
 /// How far the player may stray from the path before it is found again
 /// (metres).
@@ -51,6 +387,65 @@ pub const SEARCH_GAP_S: f64 = 2.0;
 /// With no walking path (a straight line), a search is tried again after
 /// the player moved this far (metres).
 pub const RETRY_MOVED_M: f32 = 30.0;
+/// With no walking path, a search is tried again too once the player is
+/// this much higher or lower than at the last search (metres): a lift
+/// ride or a drop moves the player to another floor, not across the map
+/// (the waterwheel in Raya Lucaria, 2026-12-20: no path from the moving
+/// lift, and none sought again at its landings).
+pub const RETRY_CLIMBED_M: f32 = 4.0;
+
+/// Going up or down faster than this, and more than sideways, the player is
+/// in the air or on something that carries them (metres a second): a rising
+/// trap, a fall, a lift. A ladder is climbed slower.
+const AIR_MPS: f32 = 2.5;
+/// Once in the air, this is enough to still be there (metres a second): at
+/// the top a rising trap slows down before it sinks.
+const HOVER_MPS: f32 = 0.8;
+/// So long after the last such move the player stands again (seconds). A
+/// recorded trap hung at its top for 0.7 s.
+const LANDED_S: f64 = 1.0;
+/// The least time between two heights compared (seconds): the game's
+/// position is read about five times a second.
+const AIR_READ_S: f64 = 0.15;
+/// Heights further apart in time say nothing about the moment (seconds).
+const AIR_GAP_S: f64 = 0.8;
+/// A later stop of the route with items still to pick up is walked to
+/// first when the walking path to it is at most this long (metres),
+/// stays within [`NEARBY_FLOOR_M`] of the player's height, and is at most
+/// [`NEARBY_SHARE`] of the walk to the route's next stop: an item right
+/// beside the player, never one behind a wall or on another floor, and
+/// never a detour when the next stop is about as near (owner, 2026-12-20,
+/// findings 26 and 28).
+pub const NEARBY_M: f32 = 60.0;
+/// How far up or down from the player a detour's walk may go (metres).
+pub const NEARBY_FLOOR_M: f32 = 6.0;
+/// A new detour's walk is at most this share of the walk to the route's
+/// next stop.
+pub const NEARBY_SHARE: f32 = 0.5;
+/// The least time between two looks for a stop beside the player (s).
+pub const NEARBY_GAP_S: f64 = 1.0;
+
+/// Whether a walk `f` to `(x, y, h)` from height `from_h` is a short walk
+/// on the same floor that reaches the stop, within `limit_m`.
+pub fn nearby_walk(f: &crate::paths::Found, from_h: f32, to: Point, limit_m: f32) -> bool {
+    f.length_m <= limit_m
+        && f.points
+            .iter()
+            .all(|p| (p[2] - from_h).abs() <= NEARBY_FLOOR_M)
+        && f.points.last().is_some_and(|p| {
+            (p[0] - to[0]).hypot(p[1] - to[1]) <= 3.0 && (p[2] - to[2]).abs() <= NEARBY_FLOOR_M
+        })
+}
+
+/// Whether a walk of `walk_m` to a later stop goes before the route's
+/// next stop, `next_m` on foot from the player (infinite when no walk
+/// there is known: another map, no way found). Once taken the detour stays
+/// ([`crate::nearby::Hold`]). The walk itself is checked with
+/// [`nearby_walk`].
+pub fn nearby_first(walk_m: f32, next_m: f32) -> bool {
+    walk_m <= NEARBY_M && walk_m <= next_m * NEARBY_SHARE
+}
+
 /// A new path is the old way again when it leads straight back onto the
 /// old one: past its first stretch ([`SAME_WAY_BACK`] times as long as
 /// the player is off the old path, [`SAME_WAY_AFTER_M`] at least) it
@@ -65,6 +460,15 @@ const SAME_WAY_REACH_M: f32 = 30.0;
 /// height did not reach the waypoint's floor (metres). Graces inside a
 /// cave's mouth lie up to a few metres under the ground the path ends on.
 pub const OFF_FLOOR_M: f32 = 8.0;
+
+/// How far over or under the target's height `h` a path ends, when that is
+/// worth saying: not where the player stands for a marker off its floor.
+fn off_floor(g: Option<&Graph>, target: &Target, h: f32, end: &crate::paths::Point) -> Option<f32> {
+    let stands = g
+        .filter(|g| g.map == target.map)
+        .and_then(|g| g.stands_at([target.x, target.y], h));
+    ((end[2] - stands.unwrap_or(h)).abs() > OFF_FLOOR_M).then_some(end[2] - h)
+}
 /// The most waypoints a route-planning request may join.
 pub const MAX_PLAN_POINTS: usize = 200;
 
@@ -82,6 +486,10 @@ pub struct PathsStatus {
     pub waiting: bool,
     /// The maps with a graph.
     pub maps: Vec<MapName>,
+    /// Those of them whose calculated network does not fit the graph read
+    /// from the player's game files: the older, coarser ways are in use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older: Vec<MapName>,
 }
 
 /// The waypoint a path leads to.
@@ -105,11 +513,10 @@ pub struct Target {
 impl Target {
     /// The active route's next waypoint, if any.
     pub fn next(store: &Store) -> Option<Target> {
-        let id = store.active()?;
-        let route = store.route(id)?;
-        let w = route.waypoints.get(route.next?)?;
+        let next = store.next_waypoint()?;
+        let w = &next.waypoint;
         Some(Target {
-            route: route.id.clone(),
+            route: next.route.clone(),
             waypoint: w.id,
             name: w.name.clone(),
             map: w.map,
@@ -131,7 +538,7 @@ pub struct PathPart {
     /// The drops along it that hurt, its ladders and lifts (stage 61).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WayNote>,
-    /// The last point is no walking way ([`PathInfo::ends_short`]).
+    /// The walk stops short of the destination ([`PathInfo::ends_short`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_short: bool,
 }
@@ -154,11 +561,27 @@ pub struct PathVia {
     /// it has a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// "Dismount first.": what the first connection asks of the player,
+    /// said close to it ([`crate::ways::CLOSE_M`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stance: Option<&'static str>,
+    /// "Step off" or "Run off": the lift is left at a ledge in its shaft,
+    /// while it moves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_off: Option<&'static str>,
     pub from: LinkEnd,
     pub to: LinkEnd,
 }
 
 impl PathVia {
+    /// As a search gives it, before [`say_where`].
+    fn plain(&self) -> PathVia {
+        PathVia {
+            stance: None,
+            ..self.clone()
+        }
+    }
+
     fn of(v: &Via) -> PathVia {
         let dh = v.to.at[2] - v.from.at[2];
         PathVia {
@@ -168,12 +591,15 @@ impl PathVia {
                 | crate::paths::LinkKind::Coffin
                 | crate::paths::LinkKind::Dungeon
                 | crate::paths::LinkKind::Unmapped
-                | crate::paths::LinkKind::Warp => "across",
+                | crate::paths::LinkKind::Warp
+                | crate::paths::LinkKind::Ride => "across",
                 _ if dh < 0.0 => "down",
                 _ => "up",
             },
             needs: v.needs.clone(),
             name: v.name.clone(),
+            stance: None,
+            step_off: v.step_off.map(|s| s.verb()),
             from: v.from,
             to: v.to,
         }
@@ -200,6 +626,9 @@ fn parts_of(r: Route) -> (Vec<PathPart>, Vec<PathVia>) {
 /// it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathInfo {
+    /// Unsmoothed first leg, for checking the actual link ahead.
+    #[serde(skip)]
+    pub walk_nodes: Arc<[u32]>,
     pub target: Target,
     /// The map the path is on (the player's).
     pub map: MapName,
@@ -232,11 +661,17 @@ pub struct PathInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_off_m: Option<f32>,
     /// The walking path ends short of the waypoint
-    /// ([`crate::paths::END_HOP_M`]): the last of `points` is the waypoint,
-    /// straight across ground no walking path covers. The page draws that
-    /// hop as the crow flies and the game not at all.
+    /// ([`crate::paths::END_HOP_M`]). The last point is still on the graph.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_short: bool,
+    /// No way in to the waypoint is known from here (stage 72, finding
+    /// 23): the path only leads to the nearest ground the graph reaches
+    /// over or under it (`ends_short` is set as well), or to the back of
+    /// a door that opens from its other side only (`blocked`). That end
+    /// is no place to go to: the guide marks no stop there and says that
+    /// no way in is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_way_in: bool,
     /// The waypoint lies inside a small dungeon and no way to it is known
     /// from where the player is (outside that dungeon): the path leads to
     /// the dungeon's entrance instead, and the rest of the way is inside
@@ -251,6 +686,10 @@ pub struct PathInfo {
     pub out: Option<usize>,
     /// On foot along all parts; the straight distance when not found.
     pub length_m: f32,
+    /// What the search counted beyond the metres for uncertain or harmful
+    /// places on the way (0 without any, or when not found).
+    #[serde(skip)]
+    pub risk_m: f32,
     pub straight_m: f32,
     /// Time the search took.
     pub millis: f32,
@@ -325,6 +764,7 @@ pub fn to_entrance(
 ) -> Option<(Found, Entrance)> {
     let d = dungeon_of_target(g, dungeon, to, h)?;
     let reached = match (found.and_then(|p| p.last()), h) {
+        (Some(end), _) if flat2([end[0], end[1]], to) > crate::paths::END_HOP_M => false,
         (Some(end), Some(h)) => (end[2] - h).abs() <= OFF_FLOOR_M,
         (Some(_), None) => true,
         (None, _) => false,
@@ -336,20 +776,50 @@ pub fn to_entrance(
         return None;
     }
     let e = d.entrance?;
-    let f = g.find(from, have_height, [e[0], e[1]], Some(e[2])).ok()?;
     // Not to the land over the entrance either (a mark the ground does
-    // not reach).
-    let end = *f.points.last()?;
-    ((end[2] - e[2]).abs() <= OFF_FLOOR_M).then(|| {
-        (
-            f,
-            Entrance {
-                dungeon: d.id.clone(),
-                at: e,
-                name: d.name.clone(),
-            },
-        )
-    })
+    // not reach). The mark can stand behind the entrance's shut door:
+    // then up to the door.
+    let f = g
+        .find(from, have_height, [e[0], e[1]], Some(e[2]))
+        .ok()
+        .filter(|f| {
+            !f.ends_short
+                && f.points
+                    .last()
+                    .is_some_and(|end| (end[2] - e[2]).abs() <= OFF_FLOOR_M)
+        })
+        .or_else(|| g.find_beside(from, have_height, e, ENTRANCE_BESIDE_M, OFF_FLOOR_M))?;
+    Some((
+        f,
+        Entrance {
+            dungeon: d.id.clone(),
+            at: e,
+            name: d.name.clone(),
+        },
+    ))
+}
+
+/// How far from a dungeon's mark the walk to it may end (metres).
+const ENTRANCE_BESIDE_M: f32 = 15.;
+
+/// Whether a walk that ends at `end` is no way to a waypoint at height `h`
+/// inside a small dungeon (finding 13): it ends outside that dungeon, on
+/// ground far above or below.
+fn over_dungeon(
+    g: &Graph,
+    dungeon: Option<&str>,
+    to: [f32; 2],
+    h: Option<f32>,
+    end: Option<&Point>,
+) -> bool {
+    let (Some(h), Some(end)) = (h, end) else {
+        return false;
+    };
+    (end[2] - h).abs() > OFF_FLOOR_M
+        && dungeon_of_target(g, dungeon, to, Some(h)).is_some_and(|d| {
+            g.dungeon_at([end[0], end[1]], end[2])
+                .is_none_or(|e| e.id != d.id)
+        })
 }
 
 /// A waypoint the route ticked off last (reached, not skipped), and the
@@ -505,6 +975,8 @@ pub fn round_corner(
     let near = flat2([t.x, t.y], here) <= reached.radius_m + CORNER_SLACK_M;
     if !old.found
         || old.ends_short
+        || old.blocked.is_some()
+        || old.ends_off_m.is_some()
         || !old.via.is_empty()
         || t.waypoint != reached.waypoint
         || old.points.is_empty()
@@ -527,14 +999,12 @@ pub fn round_corner(
     let cut = along(&old.points)[start];
     let mut points: Vec<Point> = old.points[start..].to_vec();
     let end = *points.last()?;
-    // The waypoint's point, at the height the path arrived at (as the
-    // line lays it: waypoints have none of their own).
-    let corner_point = [t.x, t.y, end[2]];
-    if flat2([end[0], end[1]], [t.x, t.y]) > 0.01 {
-        points.push(corner_point);
+    // Join only where both searches attach to the very same point.
+    if end != leg[0] {
+        return None;
     }
     let at = points.len() - 1;
-    let first = usize::from(flat2([leg[0][0], leg[0][1]], [t.x, t.y]) <= 0.01);
+    let first = 1;
     let leg_at = points.len();
     points.extend_from_slice(&leg[first..]);
     let out = match old.out {
@@ -564,6 +1034,31 @@ pub fn round_corner(
 /// least [`SHORTER_BY_M`] shorter.
 const SHORTER_PART: f32 = 0.6;
 const SHORTER_BY_M: f32 = 100.0;
+/// A lift that only has to be called (or waited for) is told when it saves
+/// this much, however long the rest of the way is.
+const CALL_SAVES_M: f32 = 200.0;
+
+/// What the page and the walk test ask after their search: the closed ways
+/// of the player's own map, then the closed connections. `all`: the graphs
+/// joined at every connection, read only when they are needed.
+pub fn explain_ways(
+    info: &mut PathInfo,
+    raw: Option<&Graph>,
+    all: impl FnOnce() -> Option<(Arc<World>, Vec<Link>)>,
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
+    info.world_state = state.known;
+    if let Some(raw) = raw {
+        explain_closed(info, raw, here, state);
+    }
+    if state.known
+        && (info.blocked.as_ref()).is_none_or(|b| b.inactive || b.leads_to.is_some())
+        && let Some((all, links)) = all()
+    {
+        explain_closed_link(info, &all, &links, here, state);
+    }
+}
 
 /// Says why a path's way is closed in the player's world (stage 57): when
 /// the search on the graph as the world leaves it (`info`) found no way to
@@ -578,43 +1073,63 @@ pub fn explain_closed(
     state: &crate::ways::WorldState,
 ) {
     info.world_state = state.known;
+    // This is the intended end of a reachable walk. A different route
+    // through a closed gate must not replace the descent instructions.
     if !state.known
-        || raw.gates().is_empty()
+        || info
+            .notes
+            .last()
+            .is_some_and(|n| n.kind == NoteKind::Descent)
+        || (raw.gates().is_empty() && state.inventory.is_none())
         || info.map != info.target.map
         || info.corner.is_some()
     {
         return;
     }
     let to = [info.target.x, info.target.y];
-    let failed = !info.found || info.ends_off_m.is_some() || info.entrance.is_some();
+    let failed =
+        !info.found || info.ends_short || info.ends_off_m.is_some() || info.entrance.is_some();
     if !failed && !info.via.is_empty() {
         return;
     }
-    let Ok(f) = raw.find(here.at, here.have_height, to, info.target.h) else {
+    let f = if failed {
+        raw.find_usable(here.at, here.have_height, to, info.target.h, state)
+    } else {
+        raw.find(here.at, here.have_height, to, info.target.h)
+    };
+    let Ok(f) = f else {
         return;
     };
-    let Some(b) = raw.blocked_on(&f.points, state) else {
+    let Some((mut b, mut pts, mut notes)) = raw.blocked_prefix(&f, state) else {
         return;
     };
     if failed {
-        // Up to the closed way and no farther.
-        let mut pts: Vec<Point> = Vec::new();
-        for w in f.points.windows(2) {
-            pts.push(w[0]);
-            let d = |p: &Point| (p[0] - b.at[0]).hypot(p[1] - b.at[1]);
-            if d(&w[1]) < 6.0 || d(&w[0]) < 6.0 {
-                break;
+        let control = b.action.as_ref().is_some_and(|a| a.control.is_some());
+        if state.live() && (control || foes::has(b.id)) {
+            let filtered = raw.with_state(state);
+            let graph = filtered.as_ref().unwrap_or(raw);
+            if let Some(walk) = control_walk(graph, here, &mut b, state) {
+                pts = walk.points;
+                notes = walk.notes;
             }
         }
-        pts.push(b.at);
+        // A locked local lift already ends at its boarding vertex.
+        if !b.inactive {
+            stop_before_shaft(&mut b, here.at, &mut pts, &mut notes);
+        }
+        info.parts.clear();
+        info.via.clear();
+        info.notes = notes;
         info.length_m = crate::paths::length(&pts);
         info.points = pts;
         info.found = true;
         info.reason = None;
         info.ends_off_m = None;
         info.ends_short = false;
+        info.no_way_in = one_way_from_behind(&b);
         info.entrance = None;
         info.out = None;
+        b.leads_to = f.points.last().copied();
         info.blocked = Some(b);
     } else if f.length_m <= info.length_m * SHORTER_PART
         && info.length_m - f.length_m >= SHORTER_BY_M
@@ -623,10 +1138,445 @@ pub fn explain_closed(
     }
 }
 
+/// A closed way that is a door opening only from its other side, met
+/// from its back (finding 23): no way round to its front is known (else
+/// the search had taken it). That is no way in, not a thing to do at the
+/// door. From its front the player opens it: that stays a closed way.
+fn one_way_from_behind(b: &crate::ways::Blocked) -> bool {
+    b.kind == crate::ways::GateKind::OneWay
+        && b.action
+            .as_ref()
+            .is_some_and(|a| a.side == crate::ways::actions::Side::Back)
+}
+
+/// How far from a lift's lever the walk to it may end (metres).
+const LIFT_LEVER_M: f32 = 8.;
+
+/// A lever can snap to a point on the platform, and the walk to a
+/// lever on the opposite bank can cross the empty shaft. Stop on the
+/// approach, including while the lift moves or no control walk exists.
+fn stop_before_shaft(
+    b: &mut crate::ways::Blocked,
+    start: Point,
+    points: &mut Vec<Point>,
+    notes: &mut Vec<WayNote>,
+) {
+    if b.kind != crate::ways::GateKind::Lift {
+        return;
+    }
+    let Some(action) = b.action.as_ref() else {
+        return;
+    };
+    let [x, y, h] = action.approach.at;
+    // Stops mark the platform centre. Leave a half metre on the
+    // approach side of the lever, or one half cell without a lever.
+    let radius = action
+        .control
+        .map_or(4., |p| ((p[0] - x).hypot(p[1] - y) + 0.5).clamp(4., 8.));
+    let mut a = start;
+    for i in 0..points.len() {
+        let q = points[i];
+        if (q[2] - h).abs() <= 3. && distance_to_line(&[a, q], [x, y]) < radius {
+            // Clip the existing segment. Never invent a final walk
+            // from a graph vertex to the lever.
+            let mut lo = 0.;
+            let mut hi = 1.;
+            let along = |t: f32| std::array::from_fn(|j| a[j] + t * (q[j] - a[j]));
+            for _ in 0..12 {
+                let t = (lo + hi) * 0.5;
+                if distance_to_line(&[a, along(t)], [x, y]) < radius {
+                    hi = t;
+                } else {
+                    lo = t;
+                }
+            }
+            points.truncate(i);
+            if lo > 0. || points.is_empty() {
+                points.push(along(lo));
+            }
+            notes.retain(|n| points.contains(&n.at));
+            if action.control != Some(b.at) {
+                b.at = *points.last().unwrap();
+            }
+            return;
+        }
+        a = q;
+    }
+}
+
+/// Only send the player to an interaction on supported, reachable
+/// ground. Never manufacture a last segment to the decorative marker.
+fn control_walk(
+    graph: &Graph,
+    here: &Here,
+    b: &mut crate::ways::Blocked,
+    state: &crate::ways::WorldState,
+) -> Option<crate::paths::Found> {
+    if foes::has(b.id) {
+        return foes::walk(graph, here, b, state);
+    }
+    let action = b.action.as_ref()?;
+    // It is opened right here, without the lever: no walk leads to that.
+    if b.kind == crate::ways::GateKind::Lever && action.side == crate::ways::actions::Side::Front {
+        return None;
+    }
+    let Some(control) = action.control else {
+        // To wait for a platform: the ground by its shaft, not only the last
+        // point before a long step onto it.
+        let at = action.approach.at;
+        let lift = b.kind == crate::ways::GateKind::Lift;
+        graph
+            .open_holes(&at, LIFT_LEVER_M)
+            .next()
+            .filter(|_| lift)?;
+        let walk = graph.find(here.at, here.have_height, [at[0], at[1]], Some(at[2]));
+        return walk.ok().filter(|p| {
+            p.points.last().is_some_and(|q| {
+                (q[0] - at[0]).hypot(q[1] - at[1]) <= LIFT_LEVER_M && (q[2] - at[2]).abs() <= 2.
+            })
+        });
+    };
+    let [x, y, h] = control;
+    // Many a lift's lever stands on ground the walk data leaves out (stage
+    // 67). On its floor and this near the player sees it.
+    let near = if b.kind == crate::ways::GateKind::Lift {
+        LIFT_LEVER_M
+    } else {
+        3.
+    };
+    let path = graph
+        .find(here.at, here.have_height, [x, y], Some(h))
+        .ok()
+        .filter(|p| {
+            p.points.last().is_some_and(|q| {
+                (q[0] - x).hypot(q[1] - y) <= near
+                    && (q[2] - h).abs() <= 2.
+                    // The best ground by the lever can lie on the platform.
+                    && (!p.ends_short
+                        || b.kind == crate::ways::GateKind::Lift
+                            && graph.beside_shaft(q, &control, near))
+            })
+        });
+    if path.is_some() {
+        b.at = control;
+        if b.kind == crate::ways::GateKind::Flood {
+            b.says = "Pull the lever to drain the Church District".into();
+        }
+    } else {
+        b.says = match b.kind {
+            crate::ways::GateKind::Flood => {
+                "The Church District is flooded. No verified walk to the drain lever from here."
+            }
+            crate::ways::GateKind::Lever => {
+                "The gate is closed. No verified walk to its lever from here."
+            }
+            // On a strip that only the platform joins to the rest.
+            crate::ways::GateKind::Lift
+                if here.have_height
+                    && (here.at[0] - x).hypot(here.at[1] - y) <= near
+                    && (here.at[2] - h).abs() <= 2.
+                    && graph.beside_shaft(&here.at, &control, near) =>
+            {
+                b.at = control;
+                return None;
+            }
+            _ => {
+                b.says = b.action.as_ref()?.lift_away(h);
+                return None;
+            }
+        }
+        .into();
+    }
+    path
+}
+
+/// Ends the route at the first hidden wall that still stands on it
+/// (stage 67): the search goes through it, so no place is lost and no
+/// way round is taken, and `blocked` says to hit it. With its flag on the
+/// wall is an open way and the next search leads on. Call it last, with
+/// the graph of the player's map.
+pub fn stop_at_wall(
+    info: &mut PathInfo,
+    graph: &Graph,
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
+    if !info.found || info.map != here.map {
+        return;
+    }
+    // A waypoint right behind the wall: its own last step goes through.
+    let goal = (info.parts.len() < 2
+        && info.blocked.is_none()
+        && info.entrance.is_none()
+        && !info.ends_short
+        && info.target.map == here.map)
+        .then(|| Some([info.target.x, info.target.y, info.target.h?]))
+        .flatten()
+        .filter(|g| {
+            info.points
+                .last()
+                .is_some_and(|p| (p[0] - g[0]).hypot(p[1] - g[1]) <= 12.)
+        });
+    let from = here.have_height.then_some(here.at);
+    let Some((kept, stop, blocked)) = graph.standing_wall(from, &info.points, goal, state) else {
+        return;
+    };
+    info.points.truncate(kept);
+    if info.points.is_empty() {
+        info.points.push(here.at);
+    }
+    if info.points.last() != Some(&stop) {
+        info.points.push(stop);
+    }
+    let points = &info.points;
+    info.notes.retain(|n| points.contains(&n.at));
+    info.corner = info.corner.filter(|c| c.at < kept);
+    info.out = info.out.filter(|&o| o < kept);
+    info.length_m = crate::paths::length(points);
+    info.parts.clear();
+    info.via.clear();
+    info.ends_off_m = None;
+    info.ends_short = false;
+    info.no_way_in = false;
+    info.entrance = None;
+    info.shorter_closed = None;
+    info.blocked = Some(blocked);
+}
+
+/// Says why a path's connection is closed in the player's world (stage
+/// 57b: a Grand Lift without its medallion, a lift under water), as
+/// [`explain_closed`] does for the ways of one graph: when the path was
+/// not found (or ends off its floor) and the graphs joined at every
+/// connection (`all`) reach the waypoint through a closed one, the path
+/// leads to that connection and `blocked` says what opens it; when the
+/// path was found but such a way is much shorter, `shorter_closed` says
+/// so. `links`: the connections `all` was made of.
+pub fn explain_closed_link(
+    info: &mut PathInfo,
+    all: &World,
+    links: &[Link],
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
+    // A way led to a lift that is not active yet: look for another one.
+    let inactive = info.blocked.as_ref().is_some_and(|b| b.inactive);
+    // Or to a gate: a lift to call or to wait for is less, and with its
+    // platform there the way would have led over it. Or to the far stop of
+    // a lift that can be called here.
+    let gate = (info.blocked.as_ref()).and_then(|b| b.leads_to.filter(|_| !b.inactive));
+    if !state.known
+        || info
+            .notes
+            .last()
+            .is_some_and(|n| n.kind == NoteKind::Descent)
+        || (info.blocked.is_some() && !inactive && gate.is_none())
+        || info.corner.is_some()
+    {
+        return;
+    }
+    let failed = info.blocked.is_some()
+        || !info.found
+        || info.ends_short
+        || info.ends_off_m.is_some()
+        || info.entrance.is_some();
+    let approach = match ride_called(info, all, links, here, state) {
+        Ok(ride) => Some(ride),
+        Err(shut) if !failed => {
+            info.shorter_closed = info.shorter_closed.take().or(shut);
+            return;
+        }
+        Err(_) if gate.is_some() || info.shorter_closed.is_some() => return,
+        Err(_) => all.approach(here, &info.target, state),
+    };
+    if let Some((mut r, mut b)) = approach
+        && !(inactive && b.inactive)
+    {
+        // A lever can be on the far side of one or more open links.
+        // Walk to it from the last verified arrival, on its own map.
+        let start = r.via.last().map_or(*here, |v| Here {
+            map: v.to.map,
+            at: v.to.at,
+            have_height: true,
+        });
+        if let Some(graph) = all.graph_at(start.map)
+            && let Some(walk) = control_walk(graph, &start, &mut b, state)
+        {
+            let last = r.parts.last_mut().unwrap();
+            last.points = walk.points;
+            last.length_m = walk.length_m;
+            last.notes = walk.notes;
+            last.ends_short = false;
+        }
+        if let Some(last) = r.parts.last_mut() {
+            stop_before_shaft(&mut b, start.at, &mut last.points, &mut last.notes);
+            last.length_m = crate::paths::length(&last.points);
+        }
+        info.length_m = r.parts.iter().map(|p| p.length_m).sum();
+        let first = &r.parts[0];
+        info.points = first.points.clone();
+        info.notes = first.notes.clone();
+        info.ends_short = first.ends_short;
+        info.no_way_in = one_way_from_behind(&b);
+        if r.via.is_empty() {
+            info.parts.clear();
+            info.via.clear();
+        } else {
+            (info.parts, info.via) = parts_of(r);
+        }
+        info.found = true;
+        info.reason = None;
+        info.ends_off_m = None;
+        info.entrance = None;
+        info.out = None;
+        info.shorter_closed = None;
+        info.blocked = Some(b);
+    }
+}
+
+/// The way that is open once working lifts are called or waited for, up to
+/// the first of them: what the search itself would take with the platforms
+/// there. It has to lead as near as the way known so far (`info`), and to
+/// save much of it when that one is open. Err: none, or what shuts a much
+/// shorter one.
+#[allow(clippy::result_large_err)]
+fn ride_called(
+    info: &PathInfo,
+    all: &World,
+    links: &[Link],
+    here: &Here,
+    state: &crate::ways::WorldState,
+) -> Result<(Route, crate::ways::Blocked), Option<crate::ways::Blocked>> {
+    let to = [info.target.x, info.target.y];
+    let h = info.target.h;
+    let mut r = all
+        .find(here.map, here.at, here.have_height, info.target.map, to, h)
+        .map_err(|_| None)?;
+    let last = r.parts.last().ok_or(None)?;
+    let end = last.points.last().ok_or(None)?;
+    let open = info.found && info.blocked.is_none() && info.entrance.is_none();
+    let open = open && info.ends_off_m.is_none();
+    let known = match &info.blocked {
+        Some(b) => b.leads_to.as_ref(),
+        None if open && info.ends_short => {
+            (info.parts.last()).map_or(info.points.last(), |p| p.points.last())
+        }
+        None => None,
+    };
+    let off = |p: &Point| flat2([p[0], p[1]], to);
+    // Never the hill over a small dungeon for the dungeon.
+    let inside = info.entrance.is_some() || !info.found && info.target.dungeon.is_some();
+    if r.no_way_in
+        || known.is_some_and(|p| off(end) > off(p) + 1.)
+        || h.is_some_and(|h| (end[2] - h).abs() > OFF_FLOOR_M) && !(open && !info.ends_short)
+        || inside && last.ends_short
+    {
+        return Err(None);
+    }
+    let mut stops = (r.via.iter().enumerate())
+        .filter_map(|(i, v)| Some((i, links.get(v.link)?.stop(v.back, state)?)));
+    let (i, mut b) = stops.next().ok_or(None)?;
+    // Calling a working lift (or waiting while it moves) is part of taking
+    // it. Do not send the player around the entire keep.
+    let works = |b: &crate::ways::Blocked| {
+        state.live() && !b.inactive && b.kind == crate::ways::GateKind::Lift
+    };
+    let shut = if works(&b) {
+        stops.map(|(_, b)| b).find(|b| !works(b))
+    } else {
+        Some(b.clone())
+    };
+    let saves_m = info.length_m - r.length_m;
+    let much = r.length_m <= info.length_m * SHORTER_PART && saves_m >= SHORTER_BY_M;
+    if shut.is_some() || open && !much && saves_m < CALL_SAVES_M {
+        return Err(shut.filter(|_| much));
+    }
+    if let Some(action) = b.action.as_mut() {
+        action.regions = all.link_regions(r.via[i].link, r.via[i].back);
+    }
+    r.parts.truncate(i + 1);
+    r.via.truncate(i);
+    Ok((r, b))
+}
+
+/// A gate this near a small dungeon's mark (metres, and metres of height)
+/// is its entrance.
+const ENTRANCE_M: f32 = 25.;
+const ENTRANCE_HEIGHT_M: f32 = 12.;
+
+/// Says where the path leads while its end is far, and what stance the
+/// next action takes ([`crate::ways::Blocked::text`], [`PathVia::stance`]).
+/// Call it last, with the graph of the player's map.
+pub fn say_where(
+    info: &mut PathInfo,
+    graph: Option<&Graph>,
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
+    use crate::ways::actions::{DISMOUNT, MOUNT};
+    let mounted = state.mounted.filter(|_| state.live());
+    if let Some(first) = info.via.first_mut() {
+        // The connection comes first. What stands closed behind it is
+        // told without a stance: the next step decides that.
+        first.stance = match (first.kind, mounted) {
+            ("spring" | "ride", Some(false)) => Some(MOUNT),
+            ("spring" | "ride" | "descent", _) => None,
+            (_, Some(true)) => Some(DISMOUNT),
+            _ => None,
+        };
+        return;
+    }
+    let Some(b) = &mut info.blocked else { return };
+    if b.kind == GateKind::Wall || b.descent.is_some() || foes::leads(b) {
+        return;
+    }
+    let action = b.action.as_deref();
+    let stance = action.and_then(|a| a.stance(state));
+    let inside = graph.and_then(|g| g.dungeon_of_start(&here.at, here.have_height));
+    let entrance = graph.and_then(|g| {
+        g.dungeons().iter().find(|d| {
+            inside.is_none_or(|i| i.id != d.id)
+                && d.entrance.is_some_and(|e| {
+                    flat2([e[0], e[1]], [b.at[0], b.at[1]]) <= ENTRANCE_M
+                        && (e[2] - b.at[2]).abs() <= ENTRANCE_HEIGHT_M
+                })
+        })
+    });
+    let control = action.and_then(|a| a.control) == Some(b.at);
+    let place = match b.kind {
+        GateKind::Lever | GateKind::Flood if control => "the lever",
+        GateKind::Lift if control && action.is_some_and(|a| a.calls()) => "the lift's lever",
+        _ if action.is_some_and(|a| !a.place.is_empty()) => &action.unwrap().place,
+        GateKind::OneWay | GateKind::Door | GateKind::Key => "the door",
+        GateKind::Lever => "the gate",
+        GateKind::Flood => "the water",
+        GateKind::Lift => "the lift",
+        GateKind::Ladder => "the ladder",
+        GateKind::Seal => "the imp statue",
+        GateKind::Boss => "the boss fog",
+        _ => "the closed way",
+    };
+    let of = entrance
+        .and_then(|d| d.name.as_deref())
+        .map_or_else(String::new, |n| format!(" of {n}"));
+    // One mounts for a spiritspring anyway.
+    let ride = mounted == Some(true) || stance == Some(MOUNT);
+    let verb = if ride { "Ride" } else { "Go" };
+    b.go = Some(format!("{verb} to {place}{of}."));
+    b.go_only = action.is_some_and(|a| !a.informs());
+    b.stance = stance.map(Into::into);
+    // Who walks up to a dungeon from outside has no wrong side to be on.
+    if b.kind == GateKind::OneWay && entrance.is_some() && b.go_only {
+        b.says = "Open the door".into();
+    }
+}
+
 /// `/api/path`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PathView {
     pub status: PathsStatus,
+    /// Zero in the offline preview. Odd while the live game has no
+    /// complete snapshot, even when paths may be queried.
+    pub world_epoch: u64,
     pub path: Option<PathInfo>,
     /// Path searches made so far, and those whose path was the old way
     /// again and dropped (for the tests).
@@ -641,11 +1591,14 @@ pub struct PathView {
 /// The graphs: where they are, and those read so far.
 #[derive(Default)]
 pub struct Graphs {
+    pub(crate) walls: crate::walls::Book,
     dir: Option<PathBuf>,
     loaded: BTreeMap<MapName, Arc<Graph>>,
     /// Maps whose graph could not be read (reason), so it is not tried
     /// again every time.
     broken: BTreeMap<MapName, String>,
+    /// Maps whose calculated network was refused ([`PathsStatus::older`]).
+    refused: std::collections::BTreeSet<MapName>,
     /// Counts up when the graphs change (a new build).
     pub generation: u64,
     /// The connections between the maps (from the build's manifest).
@@ -655,11 +1608,40 @@ pub struct Graphs {
     /// The overworld and the underground joined at them, made on first
     /// use; `Some(None)`: there is nothing to join.
     world: Option<Option<Arc<World>>>,
+    /// The same joined at every connection, closed ones too (stage 57b),
+    /// made on first use while one is closed.
+    world_all: Option<Option<Arc<World>>>,
     /// The graphs as read (every way open), by map, when the world state
     /// makes `loaded` differ (stage 57).
     raw: BTreeMap<MapName, Arc<Graph>>,
-    /// The player's world as the gates read it; not known: every way open.
+    /// The player's world as the gates read it; unknown until the current snapshot arrives.
     state: crate::ways::WorldState,
+    /// The live fixes' file as last seen: its time and length.
+    #[cfg(feature = "live-fixes")]
+    live_seen: Option<(std::time::SystemTime, u64)>,
+}
+
+/// A new world state on its way into the graphs ([`Graphs::change_to`]).
+pub struct StateChange {
+    state: crate::ways::WorldState,
+    /// The graphs it was made from: their generation and how many are read.
+    generation: u64,
+    read: usize,
+    /// The maps with a way that opens or closes, as read.
+    maps: Vec<(MapName, Arc<Graph>)>,
+    /// The same as the state leaves them.
+    built: Vec<(MapName, Arc<Graph>)>,
+    changed: bool,
+}
+
+impl StateChange {
+    /// Works out the maps' open ways: the slow step.
+    pub fn build(&mut self) {
+        for (map, raw) in self.maps.drain(..) {
+            let g = raw.with_state(&self.state).map(Arc::new);
+            self.built.push((map, g.unwrap_or(raw)));
+        }
+    }
 }
 
 impl Graphs {
@@ -668,12 +1650,57 @@ impl Graphs {
         self.dir.as_deref()
     }
 
+    pub(crate) fn apply_walls(&mut self, map: MapName) {
+        self.world = None;
+        self.world_all = None;
+        self.generation += 1;
+        if let Some(raw) = self.raw.get_mut(&map) {
+            self.loaded.remove(&map);
+            Arc::make_mut(raw).set_walls(self.walls.links(map));
+            self.loaded.insert(
+                map,
+                raw.with_state(&self.state)
+                    .map_or_else(|| raw.clone(), Arc::new),
+            );
+        }
+    }
+
+    /// The live fixes' file, beside the paths folder.
+    #[cfg(feature = "live-fixes")]
+    fn live_file(&self) -> Option<PathBuf> {
+        Some(self.dir.as_ref()?.parent()?.join(crate::paths::live::FILE))
+    }
+
+    #[cfg(feature = "live-fixes")]
+    fn live_text(&mut self) -> Option<String> {
+        let path = self.live_file()?;
+        self.live_seen = Self::stamp(&path);
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[cfg(feature = "live-fixes")]
+    fn stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(path).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
+    /// Whether the live fixes' file changed since the graphs read it.
+    #[cfg(feature = "live-fixes")]
+    pub fn live_changed(&self) -> Option<PathBuf> {
+        let path = self.live_file()?;
+        (!self.loaded.is_empty() && Self::stamp(&path) != self.live_seen)
+            .then(|| self.dir.clone())
+            .flatten()
+    }
+
     pub fn set_dir(&mut self, dir: Option<PathBuf>) {
         self.links = dir
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join(LINKS_FILE)).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        crate::ways::actions::deduplicate(&mut self.links);
+        (self.links.iter_mut()).for_each(crate::paths::asks::whistle);
         // The spiritsprings as the build wrote them, for the page's map
         // (only a list that reads).
         self.springs = dir
@@ -681,12 +1708,21 @@ impl Graphs {
             .and_then(|d| std::fs::read(d.join(crate::paths::SPRINGS_FILE)).ok())
             .filter(|b| serde_json::from_slice::<Vec<crate::paths::Spring>>(b).is_ok())
             .map(Arc::new);
+        self.walls = crate::walls::Book::load(dir.as_deref());
         self.dir = dir;
         self.loaded.clear();
         self.raw.clear();
         self.broken.clear();
+        self.refused.clear();
         self.world = None;
+        self.world_all = None;
         self.generation += 1;
+    }
+
+    /// The maps read so far that have to do without their calculated
+    /// network.
+    pub fn refused(&self) -> Vec<MapName> {
+        self.refused.iter().copied().collect()
     }
 
     /// The spiritsprings read with the graphs (`springs.json`).
@@ -714,19 +1750,69 @@ impl Graphs {
         maps.sort();
         maps.dedup();
         let graphs: Vec<Arc<Graph>> = maps.into_iter().filter_map(|m| self.get(m, log)).collect();
+        // The connections open in the player's world (stage 57b).
+        let links = self.open_links();
         let world = (!graphs.is_empty() && !self.links.is_empty()).then(|| {
             let t = Instant::now();
-            let w = World::new(graphs, &self.links);
+            let w = World::new(graphs, &links);
             log(&format!(
                 "paths: {} of {} connections between the maps placed ({:.1} ms)",
                 w.placed(),
                 self.links.len(),
                 t.elapsed().as_secs_f32() * 1000.0
             ));
+            for reason in &w.unplaced_reasons {
+                log(reason);
+            }
             Arc::new(w)
         });
         self.world = Some(world.clone());
         world
+    }
+
+    /// The connections that can be taken in the player's world: those
+    /// without a gate, and those whose gate lets them through (stage 57b).
+    fn open_links(&self) -> Vec<Link> {
+        self.links
+            .iter()
+            .filter_map(|l| l.allowed_direction(&self.state))
+            .collect()
+    }
+
+    /// Whether a connection is closed in the player's world.
+    pub fn links_closed(&self) -> bool {
+        self.links.iter().any(|l| {
+            !l.available(false, &self.state) || (l.two_way && !l.available(true, &self.state))
+        })
+    }
+
+    /// The graphs joined at every connection, closed ones too (stage
+    /// 57b), for saying which closed connection a path would take. `None`
+    /// when none is closed.
+    pub fn world_all(&mut self, log: &dyn Fn(&str)) -> Option<Arc<World>> {
+        if !self.links_closed() {
+            return None;
+        }
+        if let Some(w) = &self.world_all {
+            return w.clone();
+        }
+        let mut maps: Vec<MapName> = self
+            .links
+            .iter()
+            .flat_map(|l| [l.from.map, l.to.map])
+            .collect();
+        maps.sort();
+        maps.dedup();
+        let graphs: Vec<Arc<Graph>> = maps.into_iter().filter_map(|m| self.get(m, log)).collect();
+        // All of them, in this order: a hop's number is looked up in
+        // `links` later. One shut for good only gets no way through it.
+        let w = (!graphs.is_empty()).then(|| {
+            let mut w = World::new(graphs, &self.links);
+            w.leave_out_shut(&self.state);
+            Arc::new(w)
+        });
+        self.world_all = Some(w.clone());
+        w
     }
 
     /// The player's world as the gates read it.
@@ -739,41 +1825,90 @@ impl Graphs {
     /// leaves them and the generation counts up (the paths are found
     /// again). Returns whether anything changed.
     pub fn set_state(&mut self, state: crate::ways::WorldState) -> bool {
-        if state == self.state {
-            return false;
+        let mut change = self.change_to(state);
+        change.build();
+        // Nothing can have come between.
+        self.take_change(&mut change).unwrap_or(false)
+    }
+
+    /// The first of three steps of [`Self::set_state`]: what the new state
+    /// asks for. [`StateChange::build`] then takes the time, and needs no
+    /// lock on the graphs; [`Self::take_change`] swaps the result in.
+    pub fn change_to(&self, state: crate::ways::WorldState) -> StateChange {
+        let old = &self.state;
+        let mut change = StateChange {
+            generation: self.generation,
+            read: self.loaded.len(),
+            maps: Vec::new(),
+            built: Vec::new(),
+            // A connection opened or closed (stage 57b).
+            changed: old.known != state.known
+                || old.live() != state.live()
+                || old.mounted != state.mounted
+                || self.links.iter().filter_map(|l| l.gate.as_ref()).any(|g| {
+                    g.watched_flags()
+                        .any(|f| old.flags.contains(&f) != state.flags.contains(&f))
+                        || g.keys().iter().any(|&id| old.count(id) != state.count(id))
+                }),
+            state,
+        };
+        let state = &change.state;
+        if state == old {
+            change.changed = false;
+            return change;
         }
-        let before: Vec<(MapName, bool)> = self.loaded.keys().map(|&m| (m, true)).collect();
-        let old = std::mem::replace(&mut self.state, state);
-        let mut changed = old.known != self.state.known;
-        for (map, _) in before {
-            let Some(raw) = self.raw.get(&map).cloned() else {
+        for map in self.loaded.keys() {
+            let Some(raw) = self.raw.get(map) else {
                 continue;
             };
             let t = raw.gates();
-            if t.is_empty() {
-                continue;
-            }
             let flags_differ = t
                 .flags()
                 .iter()
-                .any(|f| old.flags.contains(f) != self.state.flags.contains(f));
-            let items_differ = t
-                .items()
-                .iter()
-                .any(|i| old.items.contains(i) != self.state.items.contains(i));
-            if changed || flags_differ || items_differ {
-                let g = raw
-                    .with_state(&self.state)
-                    .map_or_else(|| raw.clone(), Arc::new);
-                self.loaded.insert(map, g);
-                changed = true;
+                .copied()
+                .chain(raw.shaft_flags())
+                .any(|f| old.flags.contains(&f) != state.flags.contains(&f));
+            let items_differ = t.items().iter().any(|i| {
+                old.items.contains(i) != state.items.contains(i)
+                    || old.inventory.as_ref().and_then(|s| s.get(i))
+                        != state.inventory.as_ref().and_then(|s| s.get(i))
+            });
+            if old.known != state.known
+                || old.inventory.is_some() != state.inventory.is_some()
+                || (old.mounted != state.mounted
+                    && t.gates
+                        .iter()
+                        .any(|g| g.kind == crate::ways::GateKind::Ladder))
+                || flags_differ
+                || items_differ
+            {
+                change.maps.push((*map, raw.clone()));
+                change.changed = true;
             }
         }
-        if changed {
+        change
+    }
+
+    /// Puts a built change in and returns whether anything changed. `None`:
+    /// the graphs are no longer the ones it was made from (a wall, a new
+    /// build, a map read since), nothing is done and it has to be made
+    /// again. What it replaces goes into the change, to be freed later.
+    pub fn take_change(&mut self, change: &mut StateChange) -> Option<bool> {
+        if (self.generation, self.loaded.len()) != (change.generation, change.read) {
+            return None;
+        }
+        self.state = change.state.clone();
+        for (map, g) in &mut change.built {
+            if let Some(old) = self.loaded.get_mut(map) {
+                std::mem::swap(old, g);
+            }
+        }
+        if change.changed {
             self.world = None;
+            self.world_all = None;
             self.generation += 1;
         }
-        changed
+        Some(change.changed)
     }
 
     /// A map's graph as read, every way open (for saying which closed way
@@ -790,6 +1925,10 @@ impl Graphs {
         for g in self.raw.values() {
             flags.extend(g.gates().flags());
             items.extend(g.gates().items());
+        }
+        for g in self.links.iter().filter_map(|l| l.gate.as_ref()) {
+            flags.extend(g.watched_flags());
+            items.extend(g.keys());
         }
         flags.sort_unstable();
         flags.dedup();
@@ -811,12 +1950,45 @@ impl Graphs {
         let t = Instant::now();
         let read = std::fs::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|b| Graph::from_bytes(&b));
+            .and_then(|b| Ok((Graph::from_bytes(&b)?, b)));
         match read {
-            Ok(mut g) => {
+            Ok((mut g, bytes)) => {
                 g.set_dungeons(inside_dungeons(self.dir.as_deref(), map));
-                g.set_falls(&read_falls(self.dir.as_deref(), map));
+                g.set_fall_ways(&read_fall_ways(self.dir.as_deref(), map));
                 g.set_climbs(&read_climbs(self.dir.as_deref(), map));
+                g.set_leaps(&read_leaps(self.dir.as_deref(), map));
+                g.bind_link_drops(&self.links);
+                match bind_drops(&mut g, self.dir.as_deref()?, &bytes) {
+                    Some(Ok(said)) => log(&said),
+                    Some(Err(said)) => {
+                        log(&said);
+                        self.refused.insert(map);
+                    }
+                    None => {}
+                }
+                g.lift_boardings(&mut self.links);
+                g.step_offs(&mut self.links);
+                if g.stock_doors() {
+                    crate::paths::doors::before_the_button(&mut self.links);
+                    crate::paths::asks::read(&mut self.links);
+                }
+                #[cfg(feature = "live-fixes")]
+                if let Some(text) = self.live_text() {
+                    match crate::paths::live::parse(&text, map) {
+                        Ok(fixes) => g
+                            .apply_with_links(&fixes, &mut self.links)
+                            .iter()
+                            .for_each(|l| log(l)),
+                        Err(e) => log(&format!("live fixes: unreadable ({e}), none applied")),
+                    }
+                }
+                if !g.surveyed() {
+                    log(&format!(
+                        "paths: {} graph is not the surveyed one: its measured steps are off \
+                         (expected with a mod that changes the map)",
+                        map.as_str()
+                    ));
+                }
                 log(&format!(
                     "paths: {} graph read: {} nodes, {} edges ({:.0} ms)",
                     map.as_str(),
@@ -831,6 +2003,11 @@ impl Graphs {
                         g.gates().gates.len()
                     ));
                 }
+                g.set_shafts(&self.links);
+                // After the shafts: those go by the platforms' own middle.
+                g.rides(&mut self.links);
+                g.set_walls(self.walls.links(map));
+                g.pack();
                 let g = Arc::new(g);
                 self.raw.insert(map, g.clone());
                 let g = g.with_state(&self.state).map_or(g, Arc::new);
@@ -864,32 +2041,39 @@ pub const FALLS_FILE: &str = "falls.json";
 /// ([`Graph::set_climbs`]).
 pub const CLIMBS_FILE: &str = "climbs.json";
 
-/// The hurting drops of a map's graph, from a build's [`FALLS_FILE`], as
-/// [`Graph::set_falls`] takes them (none without the file: a build from
-/// before stage 61).
-pub fn read_falls(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32, f32)> {
-    let read = || -> Option<Vec<(u32, u32, f32)>> {
-        let bytes = std::fs::read(dir?.join(FALLS_FILE)).ok()?;
-        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        Some(
-            v.get(map.as_str())?
-                .as_array()?
-                .iter()
-                .filter(|f| f.get("cut").and_then(|c| c.as_bool()) == Some(false))
-                // A way listed by hand that is gone down ledge by ledge
-                // (or a fall the game lands) is no drop that hurts.
-                .filter(|f| f.get("kind").and_then(|k| k.as_str()) != Some("staged"))
-                .filter_map(|f| {
-                    Some((
-                        f.get("from")?.as_u64()? as u32,
-                        f.get("to")?.as_u64()? as u32,
-                        f.get("depth_m")?.as_f64()? as f32,
-                    ))
-                })
-                .collect(),
-        )
+/// The links the player can hardly take (beside the graphs): per map, a
+/// list of `[from, to, cost in metres]` ([`Graph::set_leaps`]). Absent before plan 33.
+pub const LEAPS_FILE: &str = "leaps.json";
+
+/// A map's links of [`LEAPS_FILE`] (none without the file).
+pub fn read_leaps(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32, f32)> {
+    let read = || {
+        let bytes = std::fs::read(dir?.join(LEAPS_FILE)).ok()?;
+        let mut v: BTreeMap<String, Vec<(u32, u32, f32)>> = serde_json::from_slice(&bytes).ok()?;
+        v.remove(map.as_str())
     };
     read().unwrap_or_default()
+}
+
+/// Preserve both measured drops and hand-authored actions. The old
+/// sidecar has no description or landing, and may be absent before v22.
+pub fn read_fall_ways(dir: Option<&std::path::Path>, map: MapName) -> Vec<crate::fall::FallWay> {
+    let read = || {
+        let bytes = std::fs::read(dir?.join(FALLS_FILE)).ok()?;
+        let mut v: BTreeMap<String, Vec<crate::fall::FallWay>> =
+            serde_json::from_slice(&bytes).ok()?;
+        v.remove(map.as_str())
+    };
+    read().unwrap_or_default()
+}
+
+/// Historical diagnostic API for drops that incur a health cost.
+pub fn read_falls(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32, f32)> {
+    read_fall_ways(dir, map)
+        .iter()
+        .filter(|f| !f.cut && f.kind != "staged")
+        .map(|f| (f.from, f.to, f.depth_m))
+        .collect()
 }
 
 /// The ladders and lifts of a map's graph, from a build's
@@ -914,6 +2098,33 @@ pub fn read_climbs(dir: Option<&std::path::Path>, map: MapName) -> Vec<(u32, u32
         )
     };
     read().unwrap_or_default()
+}
+
+/// Hold old or missing collision evidence closed. The graph itself
+/// remains readable for walks and other kinds of action. The answer is for
+/// the log: what became of the calculated network, if there is one; an
+/// error when it is not used.
+pub fn bind_drops(
+    graph: &mut Graph,
+    dir: &std::path::Path,
+    bytes: &[u8],
+) -> Option<Result<String, String>> {
+    let cache =
+        std::fs::read(dir.join(format!("{}.drops.bin", graph.map.as_str()))).unwrap_or_default();
+    graph.bind_drops(bytes, &cache);
+    // Fixes walked in the game; a fix whose nodes are gone is left out.
+    graph.apply_live_fixes(&crate::paths::live::hand(graph.map));
+    graph.add_rings();
+    graph.add_halls();
+    graph.add_floors();
+    // Last: where it is there, nothing of the old network stays.
+    let map = graph.map.as_str();
+    Some(match graph.exact_routes()? {
+        Ok(new) => Ok(format!("paths: {map}: calculated network in, {new:?}")),
+        Err(why) => Err(format!(
+            "paths: {map}: the calculated network is NOT used, {why}; the old network stays"
+        )),
+    })
 }
 
 /// The node ranges of a map's small dungeons, from the build's manifest
@@ -1042,6 +2253,43 @@ impl Here {
     }
 }
 
+/// Project onto a walking segment, using the floor as well as the map
+/// when available. Return its start index, projection and weighted error.
+pub fn cursor(points: &[Point], here: Point, height: bool) -> Option<(usize, Point, f32)> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let b = points.get(i + 1).unwrap_or(a);
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((here[0] - a[0]) * x + (here[1] - a[1]) * y) / (x * x + y * y).max(1e-6))
+                .clamp(0., 1.);
+            let q = [a[0] + t * x, a[1] + t * y, a[2] + t * (b[2] - a[2])];
+            let d = (q[0] - here[0]).hypot(q[1] - here[1])
+                + if height {
+                    3. * (q[2] - here[2]).abs()
+                } else {
+                    0.
+                };
+            (i, q, d)
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+}
+
+/// The metres left to walk along `points` from where `here` is on them;
+/// none for a player away from them ([`crate::guide::WALK_OFF_M`]).
+pub fn rest_of(points: &[Point], here: Point, height: bool) -> Option<f32> {
+    let (i, q, off) = cursor(points, here, height)?;
+    (off <= crate::guide::WALK_OFF_M).then(|| {
+        std::iter::once(q)
+            .chain(points[i + 1..].iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| flat2([w[0][0], w[0][1]], [w[1][0], w[1][1]]))
+            .sum()
+    })
+}
+
 /// Distance from `p` to the polyline (horizontal).
 pub fn distance_to_line(points: &[Point], p: [f32; 2]) -> f32 {
     let seg = |a: &Point, b: &Point| {
@@ -1086,6 +2334,25 @@ pub struct Follower {
     leaving: Option<(f64, f32, f32)>,
     /// When the last search started by leaving the path was.
     searched: Option<f64>,
+    /// The path kept although a search found nothing ([`Self::keep_line`]).
+    kept_line: Option<u64>,
+    /// The player's height at the last search, when known.
+    searched_h: Option<f32>,
+    /// Where the player was a moment ago, and when they last were in the air
+    /// ([`AIR_MPS`]).
+    seen: Option<(f64, Point)>,
+    in_air: Option<f64>,
+    /// When the last look for a stop beside the player was.
+    pub nearby_checked: Option<f64>,
+    /// The stop beside the player taken first, until it is left.
+    pub nearby: crate::nearby::Hold,
+    /// The enemy-drop stop walked to, and whether the player is there.
+    pub looking: crate::dropstops::Looking,
+    /// The enemies the player has been to that open a door.
+    pub met: foes::Met,
+    /// The load the player was in at the last step
+    /// ([`crate::server::Hub::begin_load`]).
+    pub load: Option<u64>,
     /// Searches made, and those whose path was the old way again.
     pub searches: u64,
     pub kept_same: u64,
@@ -1106,8 +2373,12 @@ fn same_way(old: &[Point], new: &[Point], after: f32) -> bool {
             if along + t * l < after {
                 continue;
             }
-            let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-            if distance_to_line(old, p) > SAME_WAY_M {
+            let p = [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ];
+            if cursor(old, p, true).is_none_or(|(_, _, off)| off > SAME_WAY_M) {
                 return false;
             }
             checked += 1;
@@ -1118,6 +2389,26 @@ fn same_way(old: &[Point], new: &[Point], after: f32) -> bool {
 }
 
 impl Follower {
+    /// Reuse only the path the server actually published, including any
+    /// truncation at a wall or other closed way, across a graph refilter.
+    pub(crate) fn resume(&mut self, path: Option<PathInfo>, generation: u64) {
+        if let Some(path) = path {
+            self.last = Some((path, generation));
+        } else {
+            self.clear();
+        }
+    }
+
+    /// Notes that path `seq` stays; true the first time.
+    pub(crate) fn keep_line(&mut self, seq: u64) -> bool {
+        self.kept_line.replace(seq) != Some(seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_a_line(&self) -> bool {
+        self.kept_line.is_some()
+    }
+
     pub fn current(&self) -> Option<&PathInfo> {
         self.last.as_ref().map(|l| &l.0)
     }
@@ -1131,6 +2422,19 @@ impl Follower {
         generation: u64,
         now: f64,
     ) -> Step {
+        self.step_with_line(here, target, generation, now, || None)
+    }
+
+    /// The drawing is only a second way to stay on the path. Ask for
+    /// it lazily, when the plan alone would start counting a departure.
+    pub(crate) fn step_with_line(
+        &mut self,
+        here: Option<Here>,
+        target: Option<&Target>,
+        generation: u64,
+        now: f64,
+        drawing: impl FnOnce() -> Option<Vec<Point>>,
+    ) -> Step {
         let Some(target) = target else {
             return if self.last.is_some() {
                 Step::Clear
@@ -1142,6 +2446,7 @@ impl Follower {
         let Some(here) = here else {
             return Step::Keep;
         };
+        let in_air = self.in_air(&here, now);
         let Some((last, gen_then)) = &self.last else {
             return Step::Find(here, target.clone());
         };
@@ -1153,12 +2458,29 @@ impl Follower {
             self.searched = None;
             return Step::Find(here, target.clone());
         }
+        // The nearest ground may be another floor's: the way shown stays
+        // until the player stands.
+        if last.found && in_air {
+            self.leaving = None;
+            return Step::Keep;
+        }
         let left = if !last.found {
             // No path (a straight line, or none to another map): try
-            // again once the player moved on.
+            // again once the player moved on, or up or down.
             moved > RETRY_MOVED_M
+                || (here.have_height
+                    && self
+                        .searched_h
+                        .is_some_and(|h| (here.at[2] - h).abs() >= RETRY_CLIMBED_M))
         } else {
-            let off = distance_to_line(&last.points, [here.at[0], here.at[1]]);
+            let mut off =
+                cursor(&last.points, here.at, here.have_height).map_or(f32::INFINITY, |c| c.2);
+            if off > LEAVING_M
+                && let Some(line) = drawing()
+                && let Some((_, _, drawn)) = cursor(&line, here.at, here.have_height)
+            {
+                off = off.min(drawn);
+            }
             if off <= LEAVING_M {
                 self.leaving = None;
             } else {
@@ -1181,6 +2503,34 @@ impl Follower {
         } else {
             Step::Keep
         }
+    }
+
+    /// Whether the player falls, or is lifted, at this moment.
+    fn in_air(&mut self, here: &Here, now: f64) -> bool {
+        if !here.have_height {
+            (self.seen, self.in_air) = (None, None);
+            return false;
+        }
+        let lately = |t: Option<f64>| t.is_some_and(|t| (0.0..LANDED_S).contains(&(now - t)));
+        let least = if lately(self.in_air) {
+            HOVER_MPS
+        } else {
+            AIR_MPS
+        };
+        match self.seen {
+            Some((t, _)) if (0.0..AIR_READ_S).contains(&(now - t)) => {}
+            Some((t, p)) if now > t => {
+                let up = (here.at[2] - p[2]).abs();
+                let aside = (here.at[0] - p[0]).hypot(here.at[1] - p[1]);
+                let apart = now - t;
+                if apart <= AIR_GAP_S && up > aside && up >= least * apart as f32 {
+                    self.in_air = Some(now);
+                }
+                self.seen = Some((now, here.at));
+            }
+            _ => self.seen = Some((now, here.at)),
+        }
+        lately(self.in_air)
     }
 
     pub fn clear(&mut self) {
@@ -1222,6 +2572,7 @@ impl Follower {
         generation: u64,
     ) -> &PathInfo {
         self.seq += 1;
+        self.searched_h = here.have_height.then_some(here.at[2]);
         let to = [target.x, target.y];
         let from2 = [here.at[0], here.at[1]];
         let straight_m = ((to[0] - from2[0]).powi(2) + (to[1] - from2[1]).powi(2)).sqrt();
@@ -1253,6 +2604,10 @@ impl Follower {
         let mut out = None;
         let mut notes = Vec::new();
         let mut ends_short = false;
+        let mut no_way_in = false;
+        let mut walk_nodes: Arc<[u32]> = Arc::default();
+        let mut stopped_inside = false;
+        let mut risk_m = 0f32;
         let (found, reason, points, route) = if !same_map {
             match across() {
                 Some(r) => (true, None, r.parts[0].points.clone(), Some(r)),
@@ -1263,21 +2618,26 @@ impl Follower {
                 None => straight("no_graph"),
                 Some(g) => match g.find(here.at, here.have_height, to, target.h) {
                     // A spiritspring on the way saves a walk around.
-                    Ok(f) => match world.and_then(|w| {
-                        w.shortcut(
-                            here.map,
-                            here.at,
-                            here.have_height,
-                            to,
-                            target.h,
-                            f.length_m,
-                        )
-                    }) {
+                    Ok(f) => match world
+                        .and_then(|w| w.shortcut_for(&f, here.have_height, to, target.h))
+                    {
                         Some(r) => (true, None, r.parts[0].points.clone(), Some(r)),
                         None => {
+                            // The route already entered the right dungeon.
+                            // Falling back to its entrance would discard the
+                            // warning and the safe approach to the stop.
+                            stopped_inside = (f.no_way_in
+                                || f.notes.last().is_some_and(|n| n.kind == NoteKind::Descent))
+                                && dungeon_of_target(g, target.dungeon.as_deref(), to, target.h)
+                                    .is_some_and(|d| {
+                                        f.nodes().last().is_some_and(|&n| g.stands_in(d, n))
+                                    });
+                            walk_nodes = Arc::from(f.nodes());
                             out = f.out;
+                            risk_m = f.cost_m - f.length_m;
                             notes = f.notes;
                             ends_short = f.ends_short;
+                            no_way_in = f.no_way_in;
                             (true, None, f.points, None)
                         }
                     },
@@ -1292,9 +2652,12 @@ impl Follower {
                             .and_then(|_| g.find(here.at, here.have_height, to, None).ok())
                         {
                             Some(f) => {
+                                walk_nodes = Arc::from(f.nodes());
                                 out = f.out;
                                 notes = f.notes;
-                                ends_short = f.ends_short;
+                                // A heightless retry is an approach only.
+                                ends_short = true;
+                                no_way_in = true;
                                 (true, None, f.points, None)
                             }
                             None => straight(NoPath::Unreachable.as_str()),
@@ -1307,7 +2670,7 @@ impl Follower {
         // way to the dungeon's entrance, not to the land over it.
         let mut entrance = None;
         let (found, reason, points) = match graph {
-            Some(g) if same_map && route.is_none() => match to_entrance(
+            Some(g) if same_map && route.is_none() && !stopped_inside => match to_entrance(
                 g,
                 here.at,
                 here.have_height,
@@ -1317,21 +2680,42 @@ impl Follower {
                 found.then_some(points.as_slice()),
             ) {
                 Some((f, e)) => {
+                    walk_nodes = Arc::from(f.nodes());
                     out = f.out;
+                    risk_m = f.cost_m - f.length_m;
                     notes = f.notes;
                     ends_short = f.ends_short;
+                    no_way_in = false;
                     entrance = Some(e);
                     (true, None, f.points)
+                }
+                // Better no way than one that ends on the hill over it.
+                None if found
+                    && over_dungeon(g, target.dungeon.as_deref(), to, target.h, points.last()) =>
+                {
+                    out = None;
+                    notes.clear();
+                    ends_short = false;
+                    no_way_in = false;
+                    let (found, reason, points, _) = straight(NoPath::Unreachable.as_str());
+                    (found, reason, points)
                 }
                 None => (found, reason, points),
             },
             _ => (found, reason, points),
         };
+        if let Some(r) = &route {
+            walk_nodes = Arc::from(r.parts[0].nodes.as_slice());
+            risk_m = r.cost_m - r.length_m;
+        }
         let length_m = match (&route, found) {
             (Some(r), _) => r.length_m,
             (None, true) => crate::paths::length(&points),
             (None, false) => straight_m,
         };
+        no_way_in |= route
+            .as_ref()
+            .is_some_and(|r| r.no_way_in && r.via.is_empty());
         let (parts, via) = route.map(parts_of).unwrap_or_default();
         if let Some(first) = parts.first() {
             notes = first.notes.clone();
@@ -1340,9 +2724,15 @@ impl Follower {
         // Where it ends against the waypoint's height (a path through
         // connections ends on the waypoint's floor by its search, one to
         // a dungeon's entrance at the entrance).
-        let ends_off_m = match (target.h, points.last()) {
-            (Some(h), Some(end)) if found && parts.is_empty() && entrance.is_none() => {
-                Some(end[2] - h).filter(|d| d.abs() > OFF_FLOOR_M)
+        let end = parts.last().map_or(points.last(), |p| p.points.last());
+        let descent = parts
+            .last()
+            .map_or(&notes, |p| &p.notes)
+            .last()
+            .is_some_and(|n| n.kind == NoteKind::Descent);
+        let ends_off_m = match (target.h, end) {
+            (Some(h), Some(end)) if found && entrance.is_none() && !descent => {
+                off_floor(graph, &target, h, end)
             }
             _ => None,
         };
@@ -1352,12 +2742,17 @@ impl Follower {
         if let Some((old, gen_then)) = &self.last
             && found
             && old.found
-            && via.is_empty() == old.via.is_empty()
+            && via == old.via.iter().map(PathVia::plain).collect::<Vec<_>>()
+            && notes == old.notes
+            && ends_short == old.ends_short
+            && no_way_in == old.no_way_in
+            && ends_off_m == old.ends_off_m
+            && old.blocked.is_none()
             && entrance == old.entrance
             && old.target == target
             && old.map == here.map
             && *gen_then == generation
-            && let off = distance_to_line(&old.points, from2)
+            && let Some((_, _, off)) = cursor(&old.points, here.at, here.have_height)
             && off <= SAME_WAY_REACH_M
             && same_way(
                 &old.points,
@@ -1370,6 +2765,7 @@ impl Follower {
             return &self.last.as_ref().unwrap().0;
         }
         let info = PathInfo {
+            walk_nodes,
             target,
             map: here.map,
             from: from2,
@@ -1380,9 +2776,11 @@ impl Follower {
             via,
             ends_off_m,
             ends_short,
+            no_way_in,
             entrance,
             out,
             length_m,
+            risk_m: risk_m.max(0.),
             straight_m,
             millis: started.elapsed().as_secs_f32() * 1000.0,
             seq: self.seq,
@@ -1402,12 +2800,15 @@ impl Follower {
     /// `target` is found on `graph` (the same search as
     /// [`onward_legs`]'s, so the way is the one the golden line already
     /// showed past the waypoint). None otherwise: then [`Follower::find`].
+    /// So too where a lift, a spring or a portal of `world` saves the walk,
+    /// and where the leg stops short: only the search says what is shut.
     pub fn turn(
         &mut self,
         here: Here,
         target: &Target,
         reached: Option<Reached>,
         graph: Option<&Graph>,
+        world: Option<&World>,
         generation: u64,
     ) -> Option<&PathInfo> {
         let reached = reached?;
@@ -1423,14 +2824,18 @@ impl Follower {
             return None;
         }
         let started = Instant::now();
-        let leg = graph
-            .find(
-                [w.x, w.y, w.h.unwrap_or(0.0)],
-                w.h.is_some(),
-                [target.x, target.y],
-                target.h,
-            )
-            .ok()?;
+        // On from the point the old way ends at. A search from the waypoint
+        // itself may set out from another one beside it.
+        let (from, to) = (*old.points.last()?, [target.x, target.y]);
+        let leg = graph.find(from, true, to, target.h).ok()?;
+        if leg.ends_short
+            || leg.no_way_in
+            || world
+                .and_then(|w| w.shortcut_for(&leg, true, to, target.h))
+                .is_some()
+        {
+            return None;
+        }
         // A waypoint inside a small dungeon the leg does not reach (it
         // ends over or under it): the search from the player leads to the
         // dungeon's entrance instead ([`to_entrance`]).
@@ -1449,7 +2854,7 @@ impl Follower {
         let from2 = [here.at[0], here.at[1]];
         let (points, corner, out) = round_corner(old, from2, reached, &leg.points, leg.out)?;
         let ends_off_m = match (target.h, points.last()) {
-            (Some(h), Some(end)) => Some(end[2] - h).filter(|d| d.abs() > OFF_FLOOR_M),
+            (Some(h), Some(end)) => off_floor(Some(graph), target, h, end),
             _ => None,
         };
         self.seq += 1;
@@ -1457,24 +2862,39 @@ impl Follower {
         self.leaving = None;
         self.searched = None;
         let info = PathInfo {
+            walk_nodes: old
+                .walk_nodes
+                .iter()
+                .chain(leg.nodes())
+                .copied()
+                .collect::<Vec<_>>()
+                .into(),
             target: target.clone(),
             map: here.map,
             from: from2,
             found: true,
             reason: None,
             length_m: crate::paths::length(&points),
+            risk_m: (leg.cost_m - leg.length_m).max(0.),
             straight_m: flat2([target.x, target.y], from2),
-            points,
+            points: points.clone(),
             parts: Vec::new(),
             via: Vec::new(),
             ends_off_m,
             ends_short: leg.ends_short,
+            no_way_in: false,
             entrance: None,
             out,
             millis: started.elapsed().as_secs_f32() * 1000.0,
             seq: self.seq,
             corner: Some(corner),
-            notes: leg.notes,
+            notes: old
+                .notes
+                .iter()
+                .filter(|n| points.contains(&n.at))
+                .cloned()
+                .chain(leg.notes)
+                .collect(),
             blocked: None,
             shorter_closed: None,
             world_state: false,
@@ -1492,6 +2912,9 @@ pub struct Leg {
     pub found: bool,
     pub reason: Option<&'static str>,
     pub points: Vec<[f32; 2]>,
+    pub heights: Vec<f32>,
+    /// The true marker, separate from the walked geometry.
+    pub goal: [f32; 2],
     pub length_m: f32,
     /// The connection this leg ends at (the next leg starts where it lets
     /// out).
@@ -1507,7 +2930,7 @@ pub struct Leg {
     /// leg's start ([`to_entrance`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrance: Option<String>,
-    /// The last point is no walking way ([`PathInfo::ends_short`]).
+    /// The walk stops short of the destination ([`PathInfo::ends_short`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ends_short: bool,
 }
@@ -1515,11 +2938,11 @@ pub struct Leg {
 /// The player is this near the next waypoint (metres, flat) before the
 /// legs after it are searched: what is laid along them in the game
 /// starts only a few dozen metres ahead of the player.
-pub const ONWARD_NEAR_M: f32 = 250.0;
+pub const ONWARD_NEAR_M: f32 = 500.0;
 /// The legs after the waypoint are searched until this many metres of
 /// way past it are known (more than the golden line ever shows), and the
 /// last is cut there.
-pub const ONWARD_SHOWN_M: f32 = 150.0;
+pub const ONWARD_SHOWN_M: f32 = 500.0;
 /// A leg whose waypoints are further apart than this is not searched
 /// (it stays a straight line): a search across the map for a line a few
 /// dozen metres long.
@@ -1543,6 +2966,10 @@ pub struct Onward {
     pub legs: Vec<Vec<Point>>,
     /// Whether the last leg is cut off ([`ONWARD_SHOWN_M`]).
     pub cut: bool,
+    /// What comes after the last leg when an action cut it off: the walks
+    /// from there on, over as many legs and metres as without it.
+    #[serde(skip)]
+    pub rest: Vec<Vec<Point>>,
     /// What the searches took.
     pub millis: f32,
 }
@@ -1601,6 +3028,11 @@ impl Onward {
             key: Onward::key_of(next, self.key.2),
             legs: self.legs.iter().skip(1).cloned().collect(),
             cut: self.cut && self.legs.len() > 1,
+            // With one leg the rest was the way to the waypoint itself.
+            rest: match self.legs.len() {
+                0 | 1 => Vec::new(),
+                _ => self.rest.clone(),
+            },
             millis: self.millis,
         })
     }
@@ -1609,31 +3041,70 @@ impl Onward {
 /// Searches the legs after `next`'s waypoint on `graph` (its map's):
 /// see [`Onward`]. Stops at a leg without a path or one that ends short
 /// of its waypoint, at one too long to
-/// search, and once [`ONWARD_SHOWN_M`] of way are known.
-pub fn onward_legs(graph: &Graph, next: &crate::store::NextWaypoint, generation: u64) -> Onward {
+/// search, and once [`ONWARD_SHOWN_M`] of way are known. Where the way goes
+/// on over a lift, a spring or a portal of `world` ([`plan`]), it ends there.
+pub fn onward_legs(
+    graph: &Graph,
+    world: Option<&World>,
+    next: &crate::store::NextWaypoint,
+    generation: u64,
+) -> Onward {
+    onward_legs_to(graph, world, next, generation, ONWARD_SHOWN_M)
+}
+
+fn onward_legs_to(
+    graph: &Graph,
+    world: Option<&World>,
+    next: &crate::store::NextWaypoint,
+    generation: u64,
+    shown_m: f32,
+) -> Onward {
     let started = Instant::now();
     let mut out = Onward {
         key: Onward::key_of(next, generation),
         ..Onward::default()
     };
     let mut from = &next.waypoint;
+    // Where the leg before ended: the next one goes on from that very point.
+    let mut end: Option<Point> = None;
     let mut known = 0.0;
+    // Past the first action.
+    let mut behind = false;
     for to in next.onward.iter().take(ONWARD_LEGS) {
-        if to.map != from.map || (to.x - from.x).hypot(to.y - from.y) > ONWARD_FAR_M {
+        let same = to.map == from.map;
+        if same && (to.x - from.x).hypot(to.y - from.y) > ONWARD_FAR_M {
             break;
         }
-        let start = [from.x, from.y, from.h.unwrap_or(0.0)];
-        let Ok(found) = graph.find(start, from.h.is_some(), [to.x, to.y], to.h) else {
+        let high = end.is_some() || from.h.is_some();
+        let start = end.unwrap_or([from.x, from.y, from.h.unwrap_or(0.0)]);
+        let goal = [to.x, to.y];
+        let walk = same
+            .then(|| graph.find(start, high, goal, to.h).ok())
+            .flatten();
+        let over = match &walk {
+            Some(f) => world.and_then(|w| w.shortcut_for(f, high, goal, to.h)),
+            None => world.and_then(|w| w.find(from.map, start, high, to.map, goal, to.h).ok()),
+        };
+        // Up to the connection the way takes, else on foot all along.
+        let over = over.and_then(|r| r.parts.into_iter().next());
+        let ends_there = over.is_some();
+        let Some((mut points, notes, short, length_m)) = over
+            .map(|p| (p.points, p.notes, p.ends_short, p.length_m))
+            .or_else(|| walk.map(|f| (f.points, f.notes, f.ends_short, f.length_m)))
+        else {
             break;
         };
-        let mut points = found.points;
+        // The action that cuts it off, before anything else is left out.
+        let act = (notes.iter().find(|n| !n.kind.words_only()))
+            .and_then(|note| points.iter().position(|p| *p == note.at));
         // A leg that ends short of its waypoint ends there: what is laid
         // along it goes no farther.
-        if found.ends_short {
-            points.pop();
+        let mut ends = short || ends_there;
+        if ends {
             out.cut = true;
         }
-        if known + found.length_m > ONWARD_SHOWN_M {
+        end = points.last().copied();
+        if known + length_m > shown_m {
             // Keep what is of use: up to the limit along the leg (the
             // smoothed path may have few points: the end is put where
             // the limit falls).
@@ -1645,14 +3116,15 @@ pub fn onward_legs(graph: &Graph, next: &crate::store::NextWaypoint, generation:
                     continue;
                 };
                 let d = (q[0] - last[0]).hypot(q[1] - last[1]);
-                if known + s + d > ONWARD_SHOWN_M && d > f32::EPSILON {
-                    let t = ((ONWARD_SHOWN_M - known - s) / d).clamp(0.0, 1.0);
+                if known + s + d > shown_m && d > f32::EPSILON {
+                    let t = ((shown_m - known - s) / d).clamp(0.0, 1.0);
                     kept.push([
                         last[0] + (q[0] - last[0]) * t,
                         last[1] + (q[1] - last[1]) * t,
                         last[2] + (q[2] - last[2]) * t,
                     ]);
                     out.cut = true;
+                    ends = true;
                     break;
                 }
                 s += d;
@@ -1660,9 +3132,18 @@ pub fn onward_legs(graph: &Graph, next: &crate::store::NextWaypoint, generation:
             }
             points = kept;
         }
-        known += found.length_m;
-        out.legs.push(points);
-        if out.cut || known > ONWARD_SHOWN_M {
+        known += length_m;
+        if behind {
+            out.rest.push(points);
+        } else if let Some(i) = act.filter(|i| i + 1 < points.len()) {
+            out.rest.push(points.split_off(i + 1));
+            out.legs.push(points);
+            out.cut = true;
+            behind = true;
+        } else {
+            out.legs.push(points);
+        }
+        if ends || known > shown_m {
             break;
         }
         from = to;
@@ -1690,16 +3171,28 @@ pub fn plan(
     world: Option<&World>,
     points: &[PlanPoint<'_>],
 ) -> Vec<Leg> {
+    plan_with_runs(graph, world, points, |_, _| {})
+}
+
+/// Like [`plan`], reporting the directed graph nodes of each chosen walk
+/// before smoothing. Keep separate runs across connections, even if both
+/// ends are on the same map. Failed searches emit no run.
+pub fn plan_with_runs(
+    graph: &mut dyn FnMut(MapName) -> Option<Arc<Graph>>,
+    world: Option<&World>,
+    points: &[PlanPoint<'_>],
+    mut visit: impl FnMut(MapName, &[u32]),
+) -> Vec<Leg> {
     let mut out = Vec::new();
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
         let from = [a.at[0], a.at[1], a.h.unwrap_or(0.0)];
-        let across = |out: &mut Vec<Leg>| -> bool {
-            let Some(r) =
-                world.and_then(|w| w.find(a.map, from, a.h.is_some(), b.map, b.at, b.h).ok())
-            else {
-                return false;
-            };
+        let across =
+            || world.and_then(|w| w.find(a.map, from, a.h.is_some(), b.map, b.at, b.h).ok());
+        let append = |out: &mut Vec<Leg>, r: Route, visit: &mut dyn FnMut(MapName, &[u32])| {
+            for p in &r.parts {
+                visit(p.map, &p.nodes);
+            }
             let (parts, via) = parts_of(r);
             let mut via = via.into_iter();
             for p in parts {
@@ -1709,29 +3202,45 @@ pub fn plan(
                     reason: None,
                     points: p.points.iter().map(|q| [q[0], q[1]]).collect(),
                     length_m: p.length_m,
+                    goal: via
+                        .as_slice()
+                        .first()
+                        .map_or(b.at, |v| [v.from.at[0], v.from.at[1]]),
+                    heights: p.points.iter().map(|q| q[2]).collect(),
                     then: via.next(),
                     end_h: p.points.last().map(|q| q[2]),
                     entrance: None,
                     ends_short: p.ends_short,
                 });
             }
-            true
         };
-        if a.map != b.map {
-            across(&mut out);
-            continue;
-        }
+
         let straight = Leg {
             map: a.map,
             found: false,
             reason: None,
             points: vec![a.at, b.at],
+            heights: Vec::new(),
+            goal: b.at,
             length_m: ((b.at[0] - a.at[0]).powi(2) + (b.at[1] - a.at[1]).powi(2)).sqrt(),
             then: None,
             end_h: None,
             entrance: None,
             ends_short: false,
         };
+        if a.map != b.map {
+            if let Some(route) = across() {
+                append(&mut out, route, &mut visit);
+            } else {
+                out.push(Leg {
+                    reason: Some("other_map"),
+                    points: vec![a.at],
+                    length_m: 0.,
+                    ..straight
+                });
+            }
+            continue;
+        }
         let Some(g) = graph(a.map) else {
             out.push(Leg {
                 reason: Some("no_graph"),
@@ -1741,36 +3250,49 @@ pub fn plan(
         };
         // A waypoint inside a small dungeon no way reaches from the leg's
         // start: the leg leads to the dungeon's entrance.
-        let entrance = |found: Option<&[Point]>| {
-            to_entrance(&g, from, a.h.is_some(), b.dungeon, b.at, b.h, found).map(|(f, e)| Leg {
-                found: true,
-                points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
-                length_m: f.length_m,
-                end_h: f.points.last().map(|p| p[2]),
-                entrance: Some(e.dungeon),
-                ends_short: f.ends_short,
-                ..straight.clone()
+        let mut entrance = |found: Option<&[Point]>| {
+            to_entrance(&g, from, a.h.is_some(), b.dungeon, b.at, b.h, found).map(|(f, e)| {
+                visit(a.map, f.nodes());
+                Leg {
+                    found: true,
+                    points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
+                    heights: f.points.iter().map(|q| q[2]).collect(),
+                    length_m: f.length_m,
+                    end_h: f.points.last().map(|p| p[2]),
+                    entrance: Some(e.dungeon),
+                    goal: [e.at[0], e.at[1]],
+                    ends_short: f.ends_short,
+                    ..straight.clone()
+                }
             })
         };
         match g.find(from, a.h.is_some(), b.at, b.h) {
-            // A spiritspring on the way saves a walk around.
-            Ok(f)
-                if world
-                    .and_then(|w| w.shortcut(a.map, from, a.h.is_some(), b.at, b.h, f.length_m))
-                    .is_some() =>
-            {
-                across(&mut out);
+            Ok(f) => {
+                if let Some(route) =
+                    world.and_then(|w| w.shortcut_for(&f, a.h.is_some(), b.at, b.h))
+                {
+                    append(&mut out, route, &mut visit);
+                    continue;
+                }
+                out.push(entrance(Some(&f.points)).unwrap_or_else(|| {
+                    visit(a.map, f.nodes());
+                    Leg {
+                        found: true,
+                        points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
+                        heights: f.points.iter().map(|q| q[2]).collect(),
+                        length_m: f.length_m,
+                        end_h: f.points.last().map(|p| p[2]),
+                        ends_short: f.ends_short,
+                        ..straight.clone()
+                    }
+                }));
             }
-            Ok(f) => out.push(entrance(Some(&f.points)).unwrap_or_else(|| Leg {
-                found: true,
-                points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
-                length_m: f.length_m,
-                end_h: f.points.last().map(|p| p[2]),
-                ends_short: f.ends_short,
-                ..straight.clone()
-            })),
             Err(e) => {
-                if !(e == NoPath::Unreachable && across(&mut out)) {
+                if e == NoPath::Unreachable
+                    && let Some(route) = across()
+                {
+                    append(&mut out, route, &mut visit);
+                } else {
                     out.push(entrance(None).unwrap_or(Leg {
                         reason: Some(e.as_str()),
                         ..straight
@@ -1819,6 +3341,701 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_state_change_is_taken_only_by_the_graphs_it_was_made_from() {
+        use crate::ways::WorldState;
+        let mut graphs = Graphs::default();
+        let observed = WorldState::observed();
+        // A wall or a new build in between: made again, nothing lost.
+        let mut change = graphs.change_to(observed.clone());
+        change.build();
+        graphs.apply_walls(MapName::Overworld);
+        assert_eq!(graphs.take_change(&mut change), None);
+        assert!(!graphs.state().known);
+        let before = graphs.generation;
+        let mut change = graphs.change_to(observed.clone());
+        change.build();
+        assert_eq!(graphs.take_change(&mut change), Some(true));
+        assert!(graphs.state().known && graphs.generation == before + 1);
+        // The same state again changes nothing.
+        assert!(!graphs.set_state(observed));
+        assert_eq!(graphs.generation, before + 1);
+    }
+
+    /// Where the body stood in the game on the rides of the Raya Lucaria
+    /// Crystal Tunnel: on the platform, over 5 m from the stop's point.
+    #[test]
+    fn a_rider_is_aboard_all_over_the_platform_and_nowhere_else() {
+        let (low, high) = ([2344.1, 4451., 207.2], [2335.2, 4457.1, 243.2]);
+        for (platform, from, to, [x, y]) in [
+            (32021510, low, high, [2340.5, 4453.8]),
+            (32021510, high, low, [2339.8, 4454.]),
+            (1, low, high, [2340.5, 4453.8]),
+        ] {
+            let map = MapName::Overworld;
+            let here = Here {
+                map,
+                at: from,
+                have_height: true,
+            };
+            let target = Target {
+                map,
+                x: to[0],
+                y: to[1],
+                h: Some(to[2]),
+                route: String::new(),
+                waypoint: 0,
+                name: String::new(),
+                dungeon: None,
+            };
+            let ride = LiftRide {
+                from,
+                to,
+                motion: Motion::Flag(5, Deck::of(map, platform)),
+                exit: Follower::default()
+                    .find(here, target, None, None, 0)
+                    .clone(),
+            };
+            let aboard = |x, y, h| {
+                ride.aboard(Here {
+                    map,
+                    at: [x, y, h],
+                    have_height: true,
+                })
+            };
+            let known = platform != 1;
+            for h in [207.2, 214.9, 226.2, 240.3, 243.2] {
+                assert_eq!(aboard(x, y, h), known, "{from:?} {h}");
+                // The far corners of the platform.
+                assert_eq!(aboard(2337.5, 4456.7, h), known || from == high);
+                assert_eq!(aboard(2342.7, 4451.3, h), known || from == low);
+                // Beside the shaft, at any height the platform passes. Of a
+                // platform not known the 4 m round the stop count.
+                assert_eq!(aboard(from[0], from[1], h), !known);
+                assert!(!aboard(2347., 4449.9, h) || !known);
+                // Stepped off at the other stop.
+                assert!(!aboard(to[0], to[1], h));
+            }
+            assert!(!aboard(x, y, 190.) && !aboard(x, y, 250.));
+        }
+    }
+
+    #[test]
+    fn an_absent_or_moving_lift_stops_the_walk_on_the_near_bank() {
+        let lift: Link = serde_json::from_value(serde_json::json!({
+            "kind":"lift","two_way":true,"entity":70,
+            "from":{"map":"overworld","at":[0,0,40]},
+            "to":{"map":"overworld","at":[0,0,0]},
+            "gate":{"id":70,"kind":"lift","flags":[],"at":[0,0,40],"text":"",
+              "source":"test","hand":false,
+              "lift":{"platform":71,"position":72,"moving":73,
+                      "upper":[0,5,40],"lower":[5,0,0]}}
+        }))
+        .unwrap();
+        let mut state = crate::ways::WorldState::observed();
+        state.flags.insert(72);
+        for moving in [false, true] {
+            if moving {
+                state.flags.insert(73);
+            }
+            for end in [[0., 0., 0.], [5., 0., 0.]] {
+                let mut stop = lift.stop(true, &state).unwrap();
+                let mut points = vec![[-10., 0., 0.], end];
+                stop_before_shaft(&mut stop, [-12., 0., 0.], &mut points, &mut vec![]);
+                assert!(points.last().unwrap()[0] <= -4.);
+            }
+        }
+    }
+
+    /// Beside the foot of the manor lift, across its shaft: on foot a fog
+    /// wall 300 m away comes first, while the platform moves.
+    #[test]
+    #[ignore = "requires the rebuilt field graph in CODEX_CARIA_PATHS"]
+    fn the_moving_manor_lift_is_waited_for() {
+        let map = MapName::Overworld;
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        graphs.set_state(crate::ways::WorldState::observed());
+        graphs.world_all(&log).unwrap();
+        let mut s = crate::ways::WorldState::observed();
+        for l in graphs.links().iter().filter_map(|l| l.gate.as_ref()) {
+            let Some(l) = l.lift.as_ref() else { continue };
+            s.flags.extend(l.activation.as_ref().map(|a| a.flag));
+            s.flags.insert(l.moving);
+        }
+        graphs.set_state(s.clone());
+        let g = graphs.get(map, &log).unwrap();
+        let raw = graphs.raw(map, &log).unwrap();
+        let w = graphs.world(&log).unwrap();
+        let all = graphs.world_all(&log).unwrap();
+        for at in [
+            [2009.7, 3773.9, 406.5],
+            [2016.5, 3742.5, 405.25],
+            [2018.5, 3759.3, 406.55],
+        ] {
+            let have_height = true;
+            let here = Here {
+                map,
+                at,
+                have_height,
+            };
+            let target = Target {
+                map,
+                x: 2013.1,
+                y: 3777.3,
+                h: Some(359.3),
+                route: String::new(),
+                waypoint: 0,
+                name: String::new(),
+                dungeon: None,
+            };
+            let mut info = Follower::default()
+                .find(here, target, Some(&g), Some(&w), 0)
+                .clone();
+            let every = || Some((all.clone(), graphs.links().to_vec()));
+            explain_ways(&mut info, Some(&raw), every, &here, &s);
+            let b = info.blocked.unwrap();
+            assert_eq!(b.id, 1035501511, "{at:?}: {}", b.says);
+            assert!(b.says.contains("Wait for the lift"), "{at:?}: {}", b.says);
+            assert!(info.length_m < 60., "{at:?}: {}", info.length_m);
+        }
+    }
+
+    /// As the page asked beside the head of the manor lift, its platform at
+    /// the foot (game big-yel, 23 Dec 2026): the goal lies 10 m from the
+    /// network, so the walk of 838 m round the manor "ends short" there.
+    #[test]
+    #[ignore = "requires the rebuilt field graph in CODEX_CARIA_PATHS"]
+    fn the_manor_lift_is_called_for_a_goal_off_the_network() {
+        let map = MapName::Overworld;
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        graphs.set_state(crate::ways::WorldState::observed());
+        graphs.world_all(&log).unwrap();
+        let mut s = crate::ways::WorldState::observed();
+        s.flags.insert(1035500800);
+        for l in graphs.links().iter().filter_map(|l| l.gate.as_ref()) {
+            let Some(l) = l.lift.as_ref() else { continue };
+            s.flags.extend(l.activation.as_ref().map(|a| a.flag));
+        }
+        for moving in [false, true] {
+            if moving {
+                s.flags.insert(1035500512);
+            }
+            graphs.set_state(s.clone());
+            let g = graphs.get(map, &log).unwrap();
+            let raw = graphs.raw(map, &log).unwrap();
+            let w = graphs.world(&log).unwrap();
+            let all = graphs.world_all(&log).unwrap();
+            for at in [
+                [2013.501, 3768.002, 406.5],
+                [2008.3047, 3773.627, 406.5],
+                [2022.46, 3756.8604, 406.5],
+            ] {
+                let here = Here {
+                    map,
+                    at,
+                    have_height: true,
+                };
+                let target = Target {
+                    map,
+                    x: 2022.,
+                    y: 3772.,
+                    h: Some(357.8),
+                    route: String::new(),
+                    waypoint: 0,
+                    name: String::new(),
+                    dungeon: None,
+                };
+                let mut info = Follower::default()
+                    .find(here, target, Some(&g), Some(&w), 0)
+                    .clone();
+                assert!(info.via.is_empty() && info.ends_short, "{at:?}");
+                let every = || Some((all.clone(), graphs.links().to_vec()));
+                explain_ways(&mut info, Some(&raw), every, &here, &s);
+                let b = info.blocked.expect("a word of the lift");
+                assert_eq!(b.id, 1035501511, "{at:?}: {}", b.says);
+                let word = if moving { "Wait for the lift" } else { "Call" };
+                assert!(b.says.contains(word), "{at:?}: {}", b.says);
+                assert!(info.length_m < 60., "{at:?}: {}", info.length_m);
+            }
+        }
+    }
+
+    /// Leyndell's lift 11001510 from its upper stop, 18.9 m over the lower
+    /// one: a step to the far rim, 2 m lower, led over the open shaft.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_leyndell_lift_is_called_not_walked_over() {
+        use crate::ways::WorldState;
+        let map = MapName::Overworld;
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        graphs.set_state(WorldState::observed());
+        graphs.world_all(&log).unwrap();
+        let gates = graphs.links().iter().filter_map(|l| l.gate.as_ref());
+        let lifts: Vec<_> = gates.filter_map(|g| g.lift.clone()).collect();
+        let lift = lifts.iter().find(|l| l.platform == 11001510).unwrap();
+        for moving in [false, true] {
+            let mut s = WorldState::observed();
+            s.flags.extend(
+                lifts
+                    .iter()
+                    .filter_map(|l| Some(l.activation.as_ref()?.flag)),
+            );
+            s.flags.extend(moving.then_some(lift.moving));
+            graphs.set_state(s.clone());
+            let g = graphs.get(map, &log).unwrap();
+            let raw = graphs.raw(map, &log).unwrap();
+            let w = graphs.world(&log).unwrap();
+            let all = graphs.world_all(&log).unwrap();
+            for at in [[4462., 3544., 1070.5], [4460.25, 3540.75, 1070.5]] {
+                let here = Here {
+                    map,
+                    at,
+                    have_height: true,
+                };
+                let target = Target {
+                    map,
+                    x: 4450.25,
+                    y: 3542.25,
+                    h: Some(1052.5),
+                    route: String::new(),
+                    waypoint: 0,
+                    name: String::new(),
+                    dungeon: None,
+                };
+                let mut info = Follower::default()
+                    .find(here, target, Some(&g), Some(&w), 0)
+                    .clone();
+                let every = || Some((all.clone(), graphs.links().to_vec()));
+                explain_ways(&mut info, Some(&raw), every, &here, &s);
+                let b = info.blocked.as_ref().expect("a word of the lift");
+                assert_eq!(b.id, 11001511, "{at:?}: {}", b.says);
+                // The far side of the shaft begins at x 4454.
+                let over = info.points.iter().any(|p| p[0] < 4459. && p[2] > 1067.);
+                assert!(!over, "{at:?}: {:?}", info.points);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the rebuilt field graph in CODEX_CARIA_PATHS"]
+    fn caria_shortcuts_and_the_two_banks_of_the_manor_lift() {
+        use crate::ways::WorldState;
+        let map = MapName::Overworld;
+        let mut graphs = Graphs::default();
+        let dir = PathBuf::from(std::env::var_os("CODEX_CARIA_PATHS").unwrap());
+        graphs.set_dir(Some(dir.clone()));
+        let log = |_: &str| {};
+        let mut state = WorldState::observed();
+        state.flags.insert(1035500800);
+        graphs.set_state(state.clone());
+        let g = graphs.get(map, &log).unwrap();
+        assert!(g.surveyed());
+        // Exact plan 35 nodes, also those the Caria map network retired from
+        // the index (they keep their position, not their links).
+        let at = |p: Point| {
+            (0..g.node_count() as u32)
+                .find(|&n| {
+                    let q = g.position(n);
+                    (q[0] - p[0]).hypot(q[1] - p[1]) <= 0.1 && (q[2] - p[2]).abs() <= 0.1
+                })
+                .unwrap()
+        };
+        let mesh = crate::paths::caria_mesh::enabled();
+        // The calculated network has other points and steps.
+        let exact = g.exact_points() > 0;
+        let (out, inside) = (at([1948., 3755.75, 316.75]), at([1954., 3754.25, 317.75]));
+        assert!(!g.edges(out).contains(&inside));
+        let raw = graphs.raw(map, &log).unwrap();
+        let before = Graph::from_bytes(&std::fs::read(dir.join("overworld.bin")).unwrap()).unwrap();
+        // These links are already inside the chapel base. Keep the
+        // interior intact and cut both approaches and the false descent.
+        for [p, q] in [
+            [[1842.25, 3755., 349.], [1839., 3752.75, 349.]],
+            [[1840.5, 3757.25, 349.], [1838.75, 3756., 349.]],
+            [[1847.25, 3753.75, 349.], [1842.25, 3755., 349.]],
+        ] {
+            let (a, b) = (at(p), at(q));
+            if mesh {
+                // The map network has no floor in the sealed pocket: no
+                // link leads into it.
+                for n in (0..g.node_count() as u32).filter(|n| ![a, b].contains(n)) {
+                    assert!(!raw.edges(n).contains(&a) && !raw.edges(n).contains(&b));
+                }
+            } else {
+                assert!(raw.edges(a).contains(&b) && raw.edges(b).contains(&a));
+            }
+        }
+        for [p, q] in [
+            [[1835.5, 3752.75, 352.], [1839., 3752.75, 349.]],
+            [[1854.5, 3754.5, 349.], [1847.25, 3753.75, 349.]],
+            [[1852., 3761.25, 349.], [1845., 3760.25, 349.]],
+            [[4011.25, 8698.25, 110.5], [4009.25, 8689.25, 109.75]],
+            [[4009.25, 8689.25, 109.75], [4012.25, 8674.25, 109.75]],
+        ] {
+            let (a, b) = (at(p), at(q));
+            assert!(
+                before.edges(a).contains(&b) || before.edges(b).contains(&a),
+                "{p:?}"
+            );
+            assert!(
+                !raw.edges(a).contains(&b) && !raw.edges(b).contains(&a),
+                "{p:?}"
+            );
+        }
+        for flag in [1035500560, 1035508560] {
+            let mut opened = state.clone();
+            opened.flags.insert(flag);
+            let opened = raw.with_state(&opened);
+            let door = opened.as_ref().unwrap_or(&raw);
+            let to = g.position(inside);
+            let short = door
+                .find(g.position(out), true, [to[0], to[1]], Some(to[2]))
+                .unwrap();
+            if exact {
+                // Steps of its own through the doorway.
+                assert!(!short.ends_short && short.length_m < 20.);
+                continue;
+            }
+            assert!(door.edges(out).contains(&inside));
+            assert_eq!(short.nodes(), &[out, inside]);
+            assert_eq!(short.length_m, short.cost_m);
+        }
+        let walk = |p: Point, q: Point| {
+            let f = g
+                .find(p, true, [q[0], q[1]], Some(q[2]))
+                .unwrap_or_else(|e| panic!("{p:?} -> {q:?}: {e:?}"));
+            assert!(!f.ends_short, "{p:?} -> {q:?}");
+            f
+        };
+        for (a, b) in [
+            ([1883., 3590.5, 431.], [1876.5, 3583.25, 431.]),
+            ([1951.75, 3631.25, 421.75], [1943., 3625.25, 427.]),
+            ([1636.75, 3683.25, 466.], [1626.75, 3683.75, 467.75]),
+        ] {
+            if mesh && crate::paths::caria_mesh::inner(a) {
+                // Map network: still a short walk both ways.
+                let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+                for (p, q) in [(a, b), (b, a)] {
+                    assert!(walk(p, q).length_m < 2. * d + 5., "{p:?}");
+                }
+                continue;
+            }
+            assert!(g.edges(at(a)).contains(&at(b)) && g.edges(at(b)).contains(&at(a)));
+        }
+        walk([1884., 3605., 431.], [1578.3, 3698.6, 476.1]);
+        let sword = [1958.1, 3755.4, 317.8];
+        let outside = walk([1930., 3775., 317.], sword);
+        // Not through the door: by the ladder, or with the map network by
+        // its measured safe drops from the upper yard.
+        assert!(
+            outside
+                .notes
+                .iter()
+                .any(|n| n.kind == NoteKind::Ladder || (mesh && n.kind == NoteKind::Drop)),
+            "{:?}",
+            outside.points
+        );
+        assert!(!outside.nodes().windows(2).any(|w| w == [out, inside]));
+        let crown = walk([1779., 4967.75, 431.5], [1770.5, 4965., 426.25]);
+        let n = crown.notes.iter().find(|n| n.miss_kills()).unwrap();
+        assert!(n.text.as_ref().unwrap().contains("running jump"));
+        assert_eq!(n.at, [1777.1, 4967.7, 432.6]);
+        assert!(
+            crown
+                .points
+                .windows(2)
+                .any(|p| p == [n.at, [1771.5, 4966.2, 427.7]])
+        );
+        use crate::paths::{LEAP_COST_M, OBSTRUCTION_COST_M, SHUT_COST_M};
+        let penalties = read_leaps(Some(&dir), map);
+        // From outside the east wall (finding 43): round by the arena, as the
+        // owner walked it, not over the wall into the yard.
+        // The end is on the lift's platform, so the lift stands up here.
+        let mut up = state.clone();
+        up.flags.insert(1035500510);
+        graphs.set_state(up);
+        let stands = graphs.get(map, &log).unwrap();
+        let find = |g: &Graph| {
+            let to = [2011.75, 3781.25];
+            g.find([2070.25, 3655.25, 400.], true, to, Some(406.5))
+                .unwrap()
+        };
+        let round = find(&stands);
+        assert!(!round.ends_short);
+        // With the platform away the way ends on the bank beside the shaft.
+        graphs.set_state(state.clone());
+        let beside = find(&graphs.get(map, &log).unwrap());
+        let last = *beside.points.last().unwrap();
+        assert!(
+            (last[0] - 2011.75).hypot(last[1] - 3781.25) < 6. && (last[2] - 406.5).abs() < 1.,
+            "{last:?}"
+        );
+        assert!(
+            (550. ..750.).contains(&round.length_m),
+            "{}",
+            round.length_m
+        );
+        // The calculated network counts its narrow steps on top.
+        let risk = if exact { 60. } else { 0. };
+        assert!(round.cost_m - round.length_m <= risk, "{}", round.cost_m);
+        let shelf = [1806.25, 3730.75, 357.25];
+        let below_shelf = [1805.5, 3735., 352.];
+        for (a, b) in [
+            ([2014.25, 3653.75, 408.], [2019.75, 3645., 407.75]),
+            ([2010.75, 3646., 414.5], [2010.5, 3641., 414.5]),
+        ] {
+            for (p, q) in [(a, b), (b, a)] {
+                assert!(penalties.contains(&(at(p), at(q), OBSTRUCTION_COST_M)));
+                assert!(!raw.edges(at(p)).contains(&at(q)));
+                assert!(!g.edges(at(p)).contains(&at(q)));
+            }
+        }
+        for (a, b, cost) in [
+            (
+                [1946.25, 3606.5, 430.],
+                [1947.5, 3605.25, 421.],
+                SHUT_COST_M,
+            ),
+            (shelf, below_shelf, OBSTRUCTION_COST_M),
+            (
+                [1819.75, 3731.25, 357.75],
+                [1821.5, 3732.5, 351.],
+                SHUT_COST_M,
+            ),
+            (
+                [1839., 3752.75, 349.],
+                [1835.5, 3752.75, 352.],
+                OBSTRUCTION_COST_M,
+            ),
+        ] {
+            let pair = [at(a), at(b)];
+            assert!(penalties.contains(&(pair[0], pair[1], cost)), "{a:?}");
+            if a[0] == 1839. {
+                // Both directions of the false chapel descent are gone.
+                assert!(before.edges(pair[0]).contains(&pair[1]));
+                assert!(!raw.edges(pair[0]).contains(&pair[1]));
+                assert!(!g.edges(pair[0]).contains(&pair[1]));
+                continue;
+            }
+            if exact {
+                // It goes down a way of its own, never over the wall.
+                assert!(!g.edges(pair[0]).contains(&pair[1]), "{a:?}");
+                continue;
+            }
+            let f = g.find(a, true, [b[0], b[1]], Some(b[2])).unwrap();
+            if a[0] == 1946.25 {
+                // The unverified drop remains possible, but a walk
+                // around the cliff beats it even at more than 100 m. The
+                // world network leaves it out: nobody has walked it, it goes
+                // over a drop of more than 15 m, and no place needs it.
+                assert_eq!(
+                    g.edges(pair[0]).contains(&pair[1]),
+                    std::env::var_os("CODEX_CARIA_MESH").is_some_and(|v| v == "0" || v == "caria")
+                );
+                assert!(!f.ends_short);
+                // The map network can find a shorter walk down: any walk.
+                assert!(
+                    (mesh || f.length_m > cost) && f.cost_m < crate::paths::DROP_DETOUR_M,
+                    "{} m, cost {} m",
+                    f.length_m,
+                    f.cost_m
+                );
+                assert!(!f.nodes().windows(2).any(|w| w == pair));
+                assert_eq!(f.cost_m, f.length_m);
+            } else if a == shelf {
+                if mesh && !f.ends_short {
+                    // The map network goes round: up the ladder and down a
+                    // measured safe drop, never through the wall.
+                    assert!(f.notes.iter().any(|n| n.kind == NoteKind::Drop));
+                    assert!(!f.nodes().windows(2).any(|w| w == pair));
+                } else {
+                    assert!(f.no_way_in && f.ends_short);
+                    assert_eq!(f.points.last(), Some(&shelf));
+                }
+            } else {
+                assert!(!f.nodes().windows(2).any(|w| w == pair), "{a:?}");
+            }
+        }
+        for start in [[2025., 3656.22, 408.], [2009.56, 3647.68, 414.52]] {
+            let f = walk(start, [2018.5, 3606.5, 407.7]);
+            assert!(f.cost_m < LEAP_COST_M);
+        }
+        for start in [shelf, [1815., 3731., 357.5]] {
+            let jump = walk(start, [1830.25, 3746., 350.5]);
+            let jumps = jump.notes.iter().any(|n| n.kind == NoteKind::Jump);
+            assert!(exact || jumps, "{:?}", jump.notes);
+            let wall = [at(shelf), at(below_shelf)];
+            assert!(!jump.nodes().windows(2).any(|w| w == wall));
+        }
+        // The way to the graveyard crosses several uncertain drops.
+        // Their combined cost can exceed a wall's without being one.
+        let cliff = [1911., 3657.75, 429.75];
+        for place in [
+            [1926., 3687.2, 392.2],
+            [1871.9, 3675.2, 390.3],
+            [1895.5, 3711.7, 342.3],
+            [1954.3, 3696.4, 365.9],
+            [1900.1, 3675.4, 391.7],
+            [1946.4, 3694.9, 365.4],
+            [1944.3, 3689.9, 365.9],
+            [1909.4, 3693.3, 375.1],
+            [1928.3, 3676.2, 393.4],
+        ] {
+            if exact {
+                // Its ways down from here are judged step by step.
+                break;
+            }
+            if mesh {
+                // The falls off the yard's edge killed in the game, and a
+                // parapet closes the lip over the scaffold: no way is drawn.
+                let f = g.find(cliff, true, [place[0], place[1]], Some(place[2]));
+                assert!(f.is_err(), "{place:?}");
+                continue;
+            }
+            assert!(!walk(cliff, place).no_way_in);
+        }
+        let upper = [2022.5, 3757., 406.5];
+        let lower = [1995., 3800., 353.];
+        for (from, to, upstairs) in [
+            (upper, lower, true),
+            (lower, upper, false),
+            (upper, sword, true),
+            (sword, upper, false),
+        ] {
+            for (present, moving) in [(true, false), (false, false), (false, true)] {
+                let mut s = state.clone();
+                if upstairs == present {
+                    s.flags.insert(1035500510);
+                }
+                if moving {
+                    s.flags.insert(1035500512);
+                }
+                graphs.set_state(s.clone());
+                let here = Here {
+                    map,
+                    at: from,
+                    have_height: true,
+                };
+                let target = Target {
+                    map,
+                    x: to[0],
+                    y: to[1],
+                    h: Some(to[2]),
+                    route: String::new(),
+                    waypoint: 0,
+                    name: String::new(),
+                    dungeon: None,
+                };
+                let w = graphs.world(&log).unwrap();
+                let graph = graphs.get(map, &log).unwrap();
+                let mut info = Follower::default()
+                    .find(here, target, Some(&graph), Some(&w), 0)
+                    .clone();
+                explain_closed(&mut info, &raw, &here, &s);
+                let all = graphs.world_all(&log).unwrap();
+                explain_closed_link(&mut info, &all, graphs.links(), &here, &s);
+                assert!(info.found && !info.ends_short);
+                if present {
+                    assert_eq!(info.via[0].kind, "lift");
+                    let ride = LiftRide::new(&graphs, &info).unwrap();
+                    s.flags.insert(1035500512);
+                    assert!(ride.moving(&s));
+                    for h in [406.4, 397.5, 389.3, 378.2, 368.8, 359.3] {
+                        assert!(ride.aboard(Here {
+                            at: [2008.6, 3777.6, h],
+                            ..here
+                        }));
+                    }
+                } else {
+                    let b = info.blocked.unwrap();
+                    assert_eq!(b.id, 1035501511);
+                    let action = b.action.unwrap();
+                    let [x, y, _] = action.approach.at;
+                    if moving {
+                        assert!(b.says.contains("Wait"));
+                    } else {
+                        // The lever, a few steps from the platform.
+                        let [cx, cy, _] = action.control.unwrap();
+                        assert!((cx - b.at[0]).hypot(cy - b.at[1]) < 6.);
+                    }
+                    assert!(distance_to_line(&info.points, [x, y]) >= 4.);
+                    assert!(distance_to_line(&info.points, [b.at[0], b.at[1]]) <= LIFT_LEVER_M);
+                }
+            }
+        }
+
+        let from = [1815., 3731., 357.5];
+        let here = Here {
+            map,
+            at: from,
+            have_height: true,
+        };
+        let egg = Target {
+            map,
+            x: 1846.6,
+            y: 3784.,
+            h: Some(344.6),
+            route: String::new(),
+            waypoint: 0,
+            name: String::new(),
+            dungeon: None,
+        };
+        graphs.set_state(state.clone());
+        let w = graphs.world(&log).unwrap();
+        let mut info = Follower::default()
+            .find(here, egg, Some(&g), Some(&w), 0)
+            .clone();
+        explain_closed(&mut info, &raw, &here, &state);
+        explain_closed_link(
+            &mut info,
+            &graphs.world_all(&log).unwrap(),
+            graphs.links(),
+            &here,
+            &state,
+        );
+        // The shelf itself still stops the player (checked above). The
+        // ladder leads to a clear descent onto the roof. Follow its bend
+        // and step off the lip above the egg, outside the chapel base.
+        assert!(info.found && !info.no_way_in && !info.ends_short);
+        let want = [
+            // Where the body gets on, as measured (`paths::ladder_ends`).
+            (NoteKind::Ladder, [1817.56, 3738.7, 357.5]),
+            (NoteKind::Drop, [1817.5, 3742.5, 367.865]),
+            // The map network steps off where the drop was walked unhurt.
+            if mesh {
+                (NoteKind::Drop, [1846.1, 3784.25, 352.])
+            } else {
+                (NoteKind::Drop, [1845.971, 3784.13, 352.391])
+            },
+        ];
+        // The map network stands its points on 5 cm floor cells.
+        let near = |p: Point, q: Point, r: f32| p.iter().zip(q).all(|(a, b)| (a - b).abs() <= r);
+        if exact {
+            let climbs = info.notes.iter().any(|n| n.kind == NoteKind::Ladder);
+            let last = *info.points.last().unwrap();
+            assert!(
+                climbs && near(last, [1847.3, 3784.7, 344.542], 2.),
+                "{last:?}"
+            );
+            return;
+        }
+        assert_eq!(info.notes.len(), want.len(), "{:?}", info.notes);
+        for (n, (kind, at)) in info.notes.iter().zip(want) {
+            assert_eq!(n.kind, kind);
+            assert!(near(n.at, at, if mesh { 0.1 } else { 0. }), "{:?}", n.at);
+        }
+        let (bend, end) = ([1833.9, 3754.7, 352.], [1847.3, 3784.7, 344.542]);
+        let r = if mesh { 1.5 } else { 0. };
+        assert!(info.points.iter().any(|&p| near(p, bend, r)));
+        assert!(near(*info.points.last().unwrap(), end, r));
+    }
+
+    #[test]
     fn the_falls_and_climbs_files_give_the_hurting_drops_and_the_ladders() {
         let dir = std::env::current_exe()
             .unwrap()
@@ -1846,6 +4063,9 @@ mod tests {
                 {"from": 9, "to": 10, "kind": "lift", "at": [0, 0, 0]}]}"#,
         )
         .unwrap();
+        let records = read_fall_ways(Some(&dir), MapName::Overworld);
+        assert_eq!(records[2].kind, "staged");
+        assert!(records[2].via.is_empty() && records[2].landing.is_none());
         // The deadly one is no edge, the staged one no single fall.
         assert_eq!(
             read_falls(Some(&dir), MapName::Overworld),
@@ -1915,7 +4135,7 @@ mod tests {
         };
         let info = f.find(h, tt, Some(&g), None, 1).clone();
         assert!(info.found);
-        assert!((info.length_m - 300.0).abs() < 1.0);
+        assert_eq!(info.length_m, 296.0);
         // Walking along it: kept.
         assert_eq!(f.step(Some(here(100.0, 5.0)), Some(&t), 1, 0.0), Step::Keep);
         // In a dungeon: kept.
@@ -1944,6 +4164,96 @@ mod tests {
         assert_eq!(f.step(Some(here(0.0, 0.0)), None, 1, 0.0), Step::Clear);
         f.clear();
         assert_eq!(f.step(Some(here(0.0, 0.0)), None, 1, 0.0), Step::Keep);
+    }
+
+    #[test]
+    fn a_later_stop_goes_first_only_at_half_the_next_ones_walk() {
+        // Finding 28, the owner's case (2026-12-20): right after the
+        // Stonesword Key (h 426.5) the Glintstone Firefly is ~45 m on foot
+        // on the same level, 3.3 m lower; the route's next stop, up the
+        // stairs, 133 m.
+        let mut b = GraphBuilder::default();
+        let key = b.add_node([0.0, 0.0, 426.5]);
+        let mid = b.add_node([20.0, 0.0, 425.0]);
+        let fly = b.add_node([40.0, -15.0, 423.2]);
+        let foot = b.add_node([-60.0, 0.0, 426.5]);
+        let rune = b.add_node([-60.0, 70.0, 431.4]);
+        b.add_two_way(key, mid);
+        b.add_two_way(mid, fly);
+        b.add_two_way(key, foot);
+        b.add_two_way(foot, rune);
+        let g = b.finish(MapName::Overworld);
+        let from = [0.0, 0.0, 426.5];
+        let fly_at = [40.0, -15.0, 423.2];
+        let f = g.find(from, true, [40.0, -15.0], Some(423.2)).unwrap();
+        let next = g.find(from, true, [-60.0, 70.0], Some(431.4)).unwrap();
+        assert!((40.0..50.0).contains(&f.length_m), "{}", f.length_m);
+        assert!((125.0..140.0).contains(&next.length_m), "{}", next.length_m);
+        assert!(nearby_walk(&f, 426.5, fly_at, NEARBY_M));
+        assert!(nearby_first(f.length_m, next.length_m));
+        // A far detour never beats a close next stop: 50 m against 80 m,
+        // 30 m against 40 m. Nothing past 60 m, however far the next.
+        assert!(!nearby_first(50.0, 80.0));
+        assert!(!nearby_first(30.0, 40.0));
+        assert!(!nearby_first(61.0, f32::INFINITY));
+        // No walk to the next stop known: a short walk goes first.
+        assert!(nearby_first(45.0, f32::INFINITY));
+        // More than 6 m up or down: never.
+        assert!(!nearby_walk(&f, 426.5 + 7.0, fly_at, NEARBY_M));
+    }
+
+    #[test]
+    fn a_nearby_stop_is_a_short_walk_on_the_same_floor() {
+        let mut b = GraphBuilder::default();
+        let a = b.add_node([0.0, 0.0, 10.0]);
+        let m = b.add_node([8.0, 0.0, 10.5]);
+        let z = b.add_node([15.0, 0.0, 11.0]);
+        let up = b.add_node([15.0, 3.0, 18.0]);
+        b.add_two_way(a, m);
+        b.add_two_way(m, z);
+        b.add_two_way(z, up);
+        let g = b.finish(MapName::Overworld);
+        let walk = |to: Point| {
+            let f = g
+                .find([0.0, 0.0, 10.0], true, [to[0], to[1]], Some(to[2]))
+                .unwrap();
+            (nearby_walk(&f, 10.0, to, NEARBY_M), f.length_m)
+        };
+        assert!(walk([15.0, 0.0, 11.0]).0);
+        // A floor up, though close across: never.
+        assert!(!walk([15.0, 3.0, 18.0]).0);
+        // Too long a walk.
+        let f = g
+            .find([0.0, 0.0, 10.0], true, [15.0, 0.0], Some(11.0))
+            .unwrap();
+        assert!(!nearby_walk(&f, 10.0, [15.0, 0.0, 11.0], 10.0));
+    }
+
+    #[test]
+    fn no_path_from_a_lift_is_sought_again_at_another_height() {
+        let mut f = Follower::default();
+        let g = field();
+        let t = target(30.0, 40.0);
+        let at = |h: f32| Here {
+            at: [-500.0, 0.0, h],
+            ..here(0.0, 0.0)
+        };
+        let info = f.find(at(90.0), t.clone(), Some(&g), None, 1);
+        assert_eq!(info.reason, Some("start_off_mesh"));
+        // Riding down a lift: not across the map, but to another floor.
+        assert_eq!(f.step(Some(at(87.0)), Some(&t), 1, 0.0), Step::Keep);
+        assert!(matches!(
+            f.step(Some(at(10.0)), Some(&t), 1, 0.0),
+            Step::Find(..)
+        ));
+        f.find(at(10.0), t.clone(), Some(&g), None, 1);
+        assert_eq!(f.step(Some(at(11.0)), Some(&t), 1, 3.0), Step::Keep);
+        // Without a known height only moving on counts.
+        let flat = Here {
+            have_height: false,
+            ..at(-40.0)
+        };
+        assert_eq!(f.step(Some(flat), Some(&t), 1, 6.0), Step::Keep);
     }
 
     #[test]
@@ -1998,6 +4308,57 @@ mod tests {
         let t = target(300.0, 0.0);
         f.find(here(0.0, 0.0), t.clone(), Some(g), None, 1);
         (f, t)
+    }
+
+    #[test]
+    fn walking_the_drawing_is_not_a_departure_even_on_a_different_slope() {
+        let (mut f, t) = following(&field());
+        let plan = f.current().unwrap().points.clone();
+        let mut step = |time, y, h| {
+            let mut p = here(60., y);
+            p.at[2] = h;
+            f.step_with_line(Some(p), Some(&t), 1, time, || {
+                Some(vec![[50., 9., 12.5], [70., 9., 12.5]])
+            })
+        };
+        assert_eq!(step(0., 9., 10.), Step::Keep);
+        assert_eq!(step(3., 9., 10.5), Step::Keep);
+        assert_eq!(step(4., 9., 12.5), Step::Keep);
+        assert_eq!(step(5., 11., 12.5), Step::Keep);
+        assert!(matches!(step(6., 9., 19.), Step::Find(..)));
+        assert_eq!(f.current().unwrap().points, plan);
+    }
+
+    /// A rising trap lifted the player past another floor and the way jumped
+    /// to that one for two seconds (Sainted Hero's Grave, 2026-12-24).
+    #[test]
+    fn in_the_air_the_way_shown_stays_until_the_player_stands() {
+        let g = field();
+        let (mut f, t) = following(&g);
+        let at = |h: f32| Here {
+            map: t.map,
+            at: [50.0, 0.0, 10.0 + h],
+            have_height: true,
+        };
+        let mut now = 0.0;
+        let mut step = |f: &mut Follower, h: f32| {
+            now += 0.25;
+            matches!(f.step(Some(at(h)), Some(&t), 1, now), Step::Find(..))
+        };
+        assert!(!step(&mut f, 0.0));
+        // Up 24 m, slower at the top as it was recorded, and down: never.
+        let top = [24.4, 24.7, 24.75, 24.8, 24.5];
+        let way = (1..=24).map(|h| h as f32).chain(top);
+        for h in way.chain((0..24).rev().map(|h| h as f32)) {
+            assert!(!step(&mut f, h), "at {h} m");
+        }
+        assert!((0..8).all(|_| !step(&mut f, 0.0)));
+        // Set down on the floor above: once the player stands there.
+        for h in 1..=24 {
+            assert!(!step(&mut f, h as f32), "at {h} m");
+        }
+        let found: Vec<bool> = (0..6).map(|_| step(&mut f, 24.0)).collect();
+        assert_eq!(found.iter().position(|&x| x), Some(3), "{found:?}");
     }
 
     #[test]
@@ -2128,6 +4489,25 @@ mod tests {
     }
 
     #[test]
+    fn planned_runs_keep_intermediate_nodes_before_smoothing() {
+        let g = Arc::new(field());
+        let mut runs = Vec::new();
+        let pts = [at(0., 0.), at(80., 0.), at(80., 80.)];
+        let legs = plan_with_runs(&mut |_| Some(g.clone()), None, &pts, |m, n| {
+            assert_eq!(m, MapName::Overworld);
+            runs.push(n.to_vec());
+        });
+        assert_eq!(legs, plan(&mut |_| Some(g.clone()), None, &pts));
+        assert_eq!(
+            runs,
+            [
+                (0..=10).collect::<Vec<_>>(),
+                (0..=10).map(|y| 10 + y * 40).collect()
+            ]
+        );
+    }
+
+    #[test]
     fn plans_legs_between_waypoints() {
         let g = Arc::new(field());
         let mut graph = |_| Some(g.clone());
@@ -2144,10 +4524,13 @@ mod tests {
         let legs = plan(&mut |_| None, None, &[at(0.0, 0.0), at(30.0, 40.0)]);
         assert_eq!(legs[0].reason, Some("no_graph"));
         assert_eq!(legs[0].length_m, 50.0);
-        // Two maps and nothing between them: no leg.
+        // A missing connection stays visible in the plan.
         let mut under = at(30.0, 40.0);
         under.map = MapName::Underground;
-        assert!(plan(&mut graph, None, &[at(0.0, 0.0), under]).is_empty());
+        assert_eq!(
+            plan(&mut graph, None, &[at(0.0, 0.0), under])[0].reason,
+            Some("other_map")
+        );
     }
 
     /// Stage 31: a waypoint `id` at pixel `(x, y)` of route "r".
@@ -2176,7 +4559,10 @@ mod tests {
         };
         let at = here(132.0, 0.0);
         assert!(matches!(f.step(Some(at), Some(&t), 1, 1.0), Step::Find(..)));
-        let turned = f.turn(at, &t, Some(reached), Some(&g), 1).unwrap().clone();
+        let turned = f
+            .turn(at, &t, Some(reached), Some(&g), None, 1)
+            .unwrap()
+            .clone();
         let c = turned.corner.expect("a corner");
         assert!(turned.found && turned.target == t && !c.passed);
         assert_eq!(
@@ -2239,26 +4625,44 @@ mod tests {
         // Ticked off by hand from 100 m away: a search from the player.
         let mut f = Follower::default();
         start(&mut f);
-        assert!(f.turn(here(60.0, 0.0), &t, reached, Some(&g), 1).is_none());
+        assert!(
+            f.turn(here(60.0, 0.0), &t, reached, Some(&g), None, 1)
+                .is_none()
+        );
         // Skipped or chosen with Go here (the store has nothing reached,
         // or another waypoint reached last): the same.
         let mut f = Follower::default();
         start(&mut f);
-        assert!(f.turn(here(140.0, 0.0), &t, None, Some(&g), 1).is_none());
+        assert!(
+            f.turn(here(140.0, 0.0), &t, None, Some(&g), None, 1)
+                .is_none()
+        );
         let other = Some(Reached {
             waypoint: 7,
             radius_m: 30.0,
         });
-        assert!(f.turn(here(140.0, 0.0), &t, other, Some(&g), 1).is_none());
+        assert!(
+            f.turn(here(140.0, 0.0), &t, other, Some(&g), None, 1)
+                .is_none()
+        );
         // Another build of the graphs, another map, the same waypoint (a
         // search after straying), no graph: the same.
-        assert!(f.turn(here(140.0, 0.0), &t, reached, Some(&g), 2).is_none());
-        assert!(f.turn(here(140.0, 0.0), &n, reached, Some(&g), 1).is_none());
-        assert!(f.turn(here(140.0, 0.0), &t, reached, None, 1).is_none());
+        assert!(
+            f.turn(here(140.0, 0.0), &t, reached, Some(&g), None, 2)
+                .is_none()
+        );
+        assert!(
+            f.turn(here(140.0, 0.0), &n, reached, Some(&g), None, 1)
+                .is_none()
+        );
+        assert!(
+            f.turn(here(140.0, 0.0), &t, reached, None, None, 1)
+                .is_none()
+        );
         let mut under = t.clone();
         under.map = MapName::Underground;
         assert!(
-            f.turn(here(140.0, 0.0), &under, reached, Some(&g), 1)
+            f.turn(here(140.0, 0.0), &under, reached, Some(&g), None, 1)
                 .is_none()
         );
         // A larger radius reaches farther.
@@ -2266,7 +4670,100 @@ mod tests {
             waypoint: 1,
             radius_m: 100.0,
         });
-        assert!(f.turn(here(60.0, 0.0), &t, wide, Some(&g), 1).is_some());
+        assert!(
+            f.turn(here(60.0, 0.0), &t, wide, Some(&g), None, 1)
+                .is_some()
+        );
+    }
+
+    /// The other stock tests measure the wrong network without this one.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_calculated_network_fits_the_stock_paths() {
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for map in MapName::ALL {
+            let g = graphs.raw(map, &|_| ()).unwrap();
+            assert!(g.exact_points() > 0, "{map:?}");
+        }
+        assert!(graphs.refused().is_empty());
+    }
+
+    /// On another system the doors' directions differ in the last digit: the
+    /// file is another one, the ground is not.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_calculated_network_is_bound_to_the_ground_not_to_the_doors() {
+        let dir = PathBuf::from(std::env::var_os("CODEX_CARIA_PATHS").unwrap());
+        for map in MapName::ALL {
+            let bytes = std::fs::read(dir.join(format!("{}.bin", map.as_str()))).unwrap();
+            let other = Graph::from_bytes(&bytes).unwrap().with_other_doors();
+            assert_ne!(other, bytes, "{map:?}");
+            let mut g = Graph::from_bytes(&other).unwrap();
+            assert!(matches!(bind_drops(&mut g, &dir, &other), Some(Ok(_))));
+            assert!(g.exact_points() > 0, "{map:?}");
+            let moved = Graph::from_bytes(&bytes).unwrap().with_a_moved_point();
+            let mut g = Graph::from_bytes(&moved).unwrap();
+            assert!(matches!(bind_drops(&mut g, &dir, &moved), Some(Err(_))));
+        }
+    }
+
+    /// Another graph file than the one the calculated network was made for.
+    #[test]
+    fn a_map_without_its_calculated_network_is_named() {
+        let dir = std::env::temp_dir().join(format!("codex-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("overworld.bin"), field().to_bytes()).unwrap();
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(dir.clone()));
+        assert!(graphs.refused().is_empty());
+        assert!(graphs.get(MapName::Overworld, &|_| ()).is_some());
+        assert_eq!(graphs.refused(), [MapName::Overworld]);
+        graphs.set_dir(None);
+        assert!(graphs.refused().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lift that saves the walk, and a leg that stops short, are the
+    /// search's to say: no way round the corner then.
+    #[test]
+    fn a_way_round_a_reached_waypoint_leaves_lifts_and_shut_ways_to_the_search() {
+        let mut b = GraphBuilder::default();
+        let row: Vec<u32> = (0..200)
+            .map(|x| b.add_node([x as f32 * 8.0, 0.0, 10.0]))
+            .collect();
+        for w in row.windows(2) {
+            b.add_two_way(w[0], w[1]);
+        }
+        let g = Arc::new(b.finish(MapName::Overworld));
+        let stop = |x: f32| LinkEnd {
+            map: MapName::Overworld,
+            at: [x, 0.0, 10.0],
+        };
+        let mut lift = two_maps().2.remove(0);
+        (lift.from, lift.to) = (stop(200.0), stop(1400.0));
+        let world = World::new(vec![g.clone()], &[lift]);
+        let reached = Some(Reached {
+            waypoint: 1,
+            radius_m: 30.0,
+        });
+        let (n, far, near) = (
+            waypoint(1, 160.0, 0.0),
+            waypoint(2, 1440.0, 0.0),
+            waypoint(2, 400.0, 0.0),
+        );
+        let turn = |to: &Target, world| {
+            let mut f = Follower::default();
+            f.find(here(0.0, 0.0), n.clone(), Some(&g), None, 1);
+            f.turn(here(140.0, 0.0), to, reached, Some(&g), world, 1)
+                .is_some()
+        };
+        assert!(turn(&far, None), "on foot it turns");
+        assert!(!turn(&far, Some(&world)), "the lift saves 1200 m");
+        assert!(turn(&near, Some(&world)), "no lift on this one");
+        let mut over = near.clone();
+        over.h = Some(-30.0);
+        assert!(!turn(&over, None), "it stops 40 m over the place");
     }
 
     #[test]
@@ -2286,7 +4783,7 @@ mod tests {
             })
         };
         let first = f
-            .turn(here(135.0, 0.0), &t, r(1), Some(&g), 1)
+            .turn(here(135.0, 0.0), &t, r(1), Some(&g), None, 1)
             .unwrap()
             .clone();
         let c1 = first.corner.unwrap();
@@ -2295,7 +4792,7 @@ mod tests {
         // place on the ground.
         f.corner_step(Some(here(159.0, 2.0)));
         let second = f
-            .turn(here(160.0, 55.0), &u, r(2), Some(&g), 1)
+            .turn(here(160.0, 55.0), &u, r(2), Some(&g), None, 1)
             .unwrap()
             .clone();
         let c2 = second.corner.unwrap();
@@ -2359,7 +4856,10 @@ mod tests {
             dungeon: None,
             grace: None,
             note: String::new(),
+            items: Vec::new(),
             death: false,
+            travel: None,
+            needs: String::new(),
         };
         let next = |first: Waypoint, onward: Vec<Waypoint>| NextWaypoint {
             route: "r".into(),
@@ -2367,9 +4867,10 @@ mod tests {
             total: 4,
             waypoint: first,
             onward,
+            before: None,
         };
         let before = next(w(1, 0.0, 0.0), vec![w(2, 40.0, 0.0), w(3, 40.0, 48.0)]);
-        let o = onward_legs(&g, &before, 3);
+        let o = onward_legs(&g, None, &before, 3);
         assert_eq!(o.legs.len(), 2);
         // Waypoint 1 reached: 2 is next. Its leg is the first, the legs
         // after it the rest.
@@ -2403,7 +4904,10 @@ mod tests {
             dungeon: None,
             grace: None,
             note: String::new(),
+            items: Vec::new(),
             death: false,
+            travel: None,
+            needs: String::new(),
         };
         let next = |onward: Vec<Waypoint>| NextWaypoint {
             route: "r".into(),
@@ -2411,10 +4915,12 @@ mod tests {
             total: 1 + onward.len(),
             waypoint: w(1, 0.0, 0.0),
             onward,
+            before: None,
         };
         // Two short legs and a third: all of the first two (40 m and
         // 48 m), the third cut where 150 m of way are known.
         let n = next(vec![w(2, 40.0, 0.0), w(3, 40.0, 48.0), w(4, 300.0, 48.0)]);
+        let onward_legs = |g: &_, n: &_, k| onward_legs_to(g, None, n, k, 150.);
         let o = onward_legs(&g, &n, 7);
         assert_eq!(o.legs.len(), 3);
         assert!(o.cut);
@@ -2454,6 +4960,91 @@ mod tests {
     }
 
     #[test]
+    fn onward_stops_at_the_foot_of_a_ladder() {
+        use crate::store::{NextWaypoint, Waypoint};
+        let mut builder = GraphBuilder::default();
+        let start = builder.add_node([0., 0., 0.]);
+        let foot = builder.add_node([10., 0., 0.]);
+        let top = builder.add_node([10., 0., 12.]);
+        let end = builder.add_node([20., 0., 12.]);
+        for (a, b) in [(start, foot), (foot, top), (top, end)] {
+            builder.add_two_way(a, b);
+        }
+        let mut graph = builder.finish(MapName::Overworld);
+        graph.set_climbs(&[(foot, top, crate::paths::NoteKind::Ladder)]);
+        let w = |id, x, h| Waypoint {
+            id,
+            name: String::new(),
+            x,
+            y: 0.,
+            map: MapName::Overworld,
+            h: Some(h),
+            dungeon: None,
+            grace: None,
+            note: String::new(),
+            items: Vec::new(),
+            death: false,
+            travel: None,
+            needs: String::new(),
+        };
+        let next = NextWaypoint {
+            route: "r".into(),
+            index: 0,
+            total: 3,
+            waypoint: w(1, 0., 0.),
+            onward: vec![w(2, 20., 12.), w(3, 0., 0.)],
+            before: None,
+        };
+        let o = onward_legs(&graph, None, &next, 1);
+        assert!(o.cut);
+        assert_eq!(o.legs, [vec![graph.position(start), graph.position(foot)]]);
+    }
+
+    /// What is laid behind the next stop goes to the lift the way takes,
+    /// not along the long walk round, and not nowhere.
+    #[test]
+    fn the_legs_after_a_waypoint_lead_to_the_connection_they_take() {
+        use crate::store::{NextWaypoint, Waypoint};
+        let (over, under, mut links) = two_maps();
+        links[0].gate = None;
+        let world = World::new(vec![over.clone(), under.clone()], &links);
+        let w = |id: u32, x: f32, map| Waypoint {
+            id,
+            name: String::new(),
+            x,
+            y: 160.0,
+            map,
+            h: None,
+            dungeon: None,
+            grace: None,
+            note: String::new(),
+            items: Vec::new(),
+            death: false,
+            travel: None,
+            needs: String::new(),
+        };
+        let next = NextWaypoint {
+            route: "r".into(),
+            index: 0,
+            total: 3,
+            waypoint: w(1, 40.0, MapName::Overworld),
+            onward: vec![
+                w(2, 80.0, MapName::Overworld),
+                w(3, 360.0, MapName::Underground),
+            ],
+            before: None,
+        };
+        let without = onward_legs(&over, None, &next, 1);
+        assert_eq!((without.legs.len(), without.cut), (1, false));
+        let o = onward_legs(&over, Some(&world), &next, 1);
+        assert_eq!((o.legs.len(), o.cut), (2, true));
+        assert_eq!(o.legs[1].first(), o.legs[0].last(), "one line");
+        let lift = o.legs[1].last().unwrap();
+        assert_eq!([lift[0], lift[1]], [160.0, 160.0]);
+        assert!(lift[2] > 0.0, "above, not down in the shaft");
+    }
+
+    #[test]
     fn a_way_that_ends_short_of_its_waypoint_says_so() {
         use crate::store::{NextWaypoint, Waypoint};
         let g = Arc::new(field());
@@ -2466,7 +5057,7 @@ mod tests {
         let n = info.points.len();
         assert_eq!(
             [info.points[n - 2][0], info.points[n - 1][0]],
-            [312.0, 360.0]
+            [200.0, 312.0]
         );
         let legs = plan(
             &mut |_| Some(g.clone()),
@@ -2485,7 +5076,10 @@ mod tests {
             dungeon: None,
             grace: None,
             note: String::new(),
+            items: Vec::new(),
             death: false,
+            travel: None,
+            needs: String::new(),
         };
         let next = NextWaypoint {
             route: "r".into(),
@@ -2493,8 +5087,9 @@ mod tests {
             total: 3,
             waypoint: w(1, 300.0),
             onward: vec![w(2, 360.0), w(3, 200.0)],
+            before: None,
         };
-        let o = onward_legs(&g, &next, 1);
+        let o = onward_legs(&g, None, &next, 1);
         assert_eq!((o.legs.len(), o.cut), (1, true));
         assert_eq!(o.legs[0].last().map(|p| p[0]), Some(312.0));
     }
@@ -2543,9 +5138,11 @@ mod tests {
                 at: [161.0, 161.0, -200.0],
             },
             two_way: true,
+            gate: None,
             needs: None,
             entity: 1,
             name: None,
+            doubtful: false,
         };
         (
             Arc::new(field()),
@@ -2576,7 +5173,7 @@ mod tests {
         // The first part is the path on the player's map, to the lift.
         assert_eq!(info.points, info.parts[0].points);
         let end = info.points.last().unwrap();
-        assert_eq!([end[0], end[1]], [161.0, 161.0]);
+        assert_eq!([end[0], end[1]], [160.0, 160.0]);
         assert!((info.parts[0].length_m - 161.0).abs() < 3.0);
         assert!((info.parts[1].length_m - 199.0).abs() < 3.0);
         assert!((info.length_m - 360.0).abs() < 5.0, "{}", info.length_m);
@@ -2616,6 +5213,16 @@ mod tests {
     }
 
     #[test]
+    fn a_parallel_walk_on_another_floor_is_a_different_route() {
+        let upper = [[0., 0., 10.], [30., 0., 10.]];
+        let lower = [[0., 0., 0.], [30., 0., 0.]];
+        assert!(!same_way(&upper, &lower, 0.));
+        let points = [upper[0], upper[1], lower[1], lower[0]];
+        let (i, q, off) = cursor(&points, [15., 0., 0.], true).unwrap();
+        assert_eq!((i, q, off), (2, [15., 0., 0.], 0.));
+    }
+
+    #[test]
     fn a_floor_out_of_reach_ends_over_it_and_says_so() {
         // Two floors with no way between them: the field at height 10
         // and, far from the player, a cellar row under it at -30.
@@ -2643,11 +5250,15 @@ mod tests {
         let info = f.find(here(0.0, 0.0), t.clone(), Some(&g), None, 1).clone();
         assert!(info.found);
         assert_eq!(info.ends_off_m, Some(40.0));
+        assert!(info.ends_short && info.no_way_in);
         assert!(info.points.iter().all(|p| p[2] > 9.0));
+        // Finding 23: no X over it, the end is no place to go to.
+        let run = crate::guide::Run::of(&info, &info.points, None, None, (0, 0));
+        assert_eq!(run.stop, Some(crate::guide::Cue::Break));
         // Without a height nothing is known about floors.
         t.h = None;
         let info = f.find(here(0.0, 0.0), t, Some(&g), None, 1).clone();
-        assert!(info.found && info.ends_off_m.is_none());
+        assert!(info.found && info.ends_off_m.is_none() && !info.no_way_in);
     }
 
     #[test]
@@ -2675,9 +5286,20 @@ mod tests {
         };
         let mut b = at(360.0, 160.0);
         b.map = MapName::Underground;
-        let legs = plan(&mut graph, Some(&world), &[at(0.0, 160.0), b, at(8.0, 8.0)]);
-        // Down in two legs; no way back up.
-        assert_eq!(legs.len(), 2);
+        let mut runs = Vec::new();
+        let legs = plan_with_runs(
+            &mut graph,
+            Some(&world),
+            &[at(0.0, 160.0), b, at(8.0, 8.0)],
+            |map, nodes| {
+                assert!(!nodes.is_empty());
+                runs.push(map);
+            },
+        );
+        assert_eq!(runs, [MapName::Overworld, MapName::Underground]);
+        // Down in two legs, explicit break on the way back.
+        assert_eq!(legs.len(), 3);
+        assert_eq!(legs[2].reason, Some("other_map"));
         assert_eq!(legs[0].map, MapName::Overworld);
         let then = legs[0].then.as_ref().unwrap();
         assert_eq!((then.kind, then.dir), ("portal", "across"));
@@ -2772,6 +5394,35 @@ mod tests {
             at: [x, 40.0, 150.0],
             have_height: true,
         }
+    }
+
+    #[test]
+    fn a_stop_inside_the_dungeon_keeps_its_warning_from_outside() {
+        let mut b = GraphBuilder::default();
+        for (i, h) in [150., 150., 150., 150., 120.].into_iter().enumerate() {
+            b.add_node([8. * i as f32, 40., h]);
+            if i > 0 {
+                b.add_edge(i as u32 - 1, i as u32);
+            }
+        }
+        let mut g = b.finish(MapName::Overworld);
+        g.set_dungeons(vec![InsideDungeon {
+            id: "m32_07".into(),
+            range: [1, 5],
+            entrance: Some(g.position(1)),
+            name: None,
+        }]);
+        g.bind_drops(&[], &[]);
+        let mut f = Follower::default();
+        let p = f.find(
+            on_hill(0.),
+            inside_target(32., 120., Some("m32_07")),
+            Some(&g),
+            None,
+            1,
+        );
+        assert!(p.no_way_in && p.ends_short && p.entrance.is_none());
+        assert_eq!(p.points.last(), Some(&g.position(2)));
     }
 
     #[test]
@@ -3106,7 +5757,7 @@ mod tests {
         assert!(path.found && path.ends_off_m.is_none(), "{path:?}");
         // It starts at the player, goes on in the cave beside them (not
         // on the land 22 m over their head) ...
-        assert_eq!(path.points[0], here.at);
+        assert_eq!(path.points[0], GROVESIDE_PATH[1]);
         let d = |a: &[f32; 3], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
         assert!(d(&path.points[1], [here.at[0], here.at[1]]) < 10.0 && path.points[1][2] < 90.0);
         // ... climbs out through the mouth ...
@@ -3166,6 +5817,7 @@ mod tests {
                 kind,
                 needs: None,
                 name: None,
+                step_off: None,
                 from: end(from_h),
                 to: end(to_h),
             });
@@ -3181,6 +5833,7 @@ mod tests {
             ("unmapped", "across")
         );
         assert_eq!(via(LinkKind::Warp, -130.0, 347.0), ("warp", "across"));
+        assert_eq!(via(LinkKind::Ride, 10.0, 14.0), ("ride", "across"));
         assert_eq!(via(LinkKind::Descent, 20.0, 5.0), ("descent", "down"));
         // The names are the ones the links file holds.
         for k in [LinkKind::Spring, LinkKind::Unmapped, LinkKind::Dungeon] {
@@ -3196,5 +5849,289 @@ mod tests {
         assert_eq!(distance_to_line(&pts, [5.0, 3.0]), 3.0);
         assert_eq!(distance_to_line(&pts, [13.0, 5.0]), 3.0);
         assert_eq!(distance_to_line(&pts, [-4.0, 3.0]), 5.0);
+    }
+
+    /// The network's ground at the top of this lift is not joined with its
+    /// platform: a goal beside it ends on the platform, with the lift away
+    /// as with it there.
+    #[test]
+    #[ignore = "needs the map data in CODEX_CARIA_PATHS"]
+    fn a_goal_beside_the_precipice_lift_keeps_its_ride() {
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        graphs.set_state(WorldState::observed());
+        let map = MapName::Overworld;
+        let g = graphs.get(map, &log).unwrap();
+        let w = graphs.world(&log).unwrap();
+        let here = Here {
+            map,
+            at: [2478.0771, 3626.6846, 481.2611],
+            have_height: true,
+        };
+        let target = Target {
+            map,
+            x: 2470.,
+            y: 3636.25,
+            h: Some(516.25),
+            route: String::new(),
+            waypoint: 0,
+            name: String::new(),
+            dungeon: None,
+        };
+        let mut follower = Follower::default();
+        let info = follower.find(here, target, Some(&g), Some(&w), 0);
+        assert!(info.found && info.via.len() == 1, "{info:?}");
+    }
+
+    /// Every point over a shaft is a point of the shipped network, its lift
+    /// is known by its flags, and the ground beside it stays reachable.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn shaft_points_are_in_the_network() {
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for map in MapName::ALL {
+            let g = graphs.raw(map, &log).unwrap();
+            let missing = g.shafts_missing();
+            assert!(missing.is_empty(), "{map:?} {missing:?}");
+            for (lift, steps, points, open) in g.shafts_open_on_the_calculated() {
+                println!(
+                    "{map:?} {lift}: {steps} steps over the shaft, {points} points on the platform"
+                );
+                assert_eq!(open, 0, "{map:?} {lift}");
+            }
+        }
+    }
+
+    /// A lift standing at a stop can be boarded there: its link has ground at
+    /// both ends in either state. Names the ones that do not.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn lifts_are_placed_at_both_stops() {
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for up in [true, false] {
+            let mut s = WorldState::observed();
+            graphs.set_state(s.clone());
+            graphs.world_all(&log).unwrap();
+            let lift = |l: &crate::paths::Link| Some(l.gate.as_ref()?.lift.as_ref()?.clone());
+            for l in graphs.links().iter().filter_map(lift) {
+                s.flags.extend(l.activation.map(|a| a.flag));
+                if up {
+                    s.flags.insert(l.position);
+                }
+            }
+            graphs.set_state(s);
+            let w = graphs.world_all(&log).unwrap();
+            let all = graphs.links().iter().filter_map(lift).count();
+            let bad: Vec<_> = (w.unplaced_reasons.iter())
+                .filter(|r| r.starts_with("lift") && !r.contains("duplicate"))
+                .collect();
+            if up {
+                let rides: Vec<_> = (graphs.links().iter())
+                    .filter(|l| l.from.map == l.to.map)
+                    .filter_map(|l| Some((l.from.map, lift(l)?.platform, [l.from.at, l.to.at])))
+                    .collect();
+                let off = crate::paths::decks::decks_off(&rides);
+                assert!(off.is_empty(), "{off:?}");
+            }
+            // The rest has no ground at a stop in the network itself.
+            assert!(bad.len() <= 15, "up {up}: {} of {all}: {bad:#?}", bad.len());
+        }
+    }
+
+    /// Every ledge a moving lift is left at, on the stock paths: the ride is
+    /// found and told on the platform, and a way leads on from the ledge.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn step_offs_replay() {
+        let map = MapName::Overworld;
+        let log = |_: &str| {};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        graphs.set_state(WorldState::observed());
+        graphs.get(map, &log).unwrap();
+        let rides: Vec<_> = (graphs.links().iter())
+            .filter(|l| {
+                (l.gate.as_ref().and_then(|g| g.lift.as_ref()))
+                    .is_some_and(|l| l.step_off.is_some())
+            })
+            .cloned()
+            .collect();
+        println!("{} rides end on a ledge", rides.len());
+        let target = |at: Point| Target {
+            map,
+            x: at[0],
+            y: at[1],
+            h: Some(at[2]),
+            route: String::new(),
+            waypoint: 0,
+            name: String::new(),
+            dungeon: None,
+        };
+        // The item by each ledge, and ground outside the shaft to go on to
+        // (none by the crystals, only travel).
+        let places: [(u32, Point, Option<Point>); 3] = [
+            (
+                30061510,
+                [2985.3, 5945.3, 209.6],
+                Some([2977.9, 5951.1, 204.5]),
+            ),
+            (
+                30071515,
+                [2574.7, 3033.3, 780.8],
+                Some([2580.5, 3032.5, 775.8]),
+            ),
+            (32021510, [2352.7, 4449.9, 230.95], None),
+        ];
+        assert!(rides.len() >= 5);
+        let mut bad = Vec::new();
+        for l in &rides {
+            let gate = l.gate.as_ref().unwrap();
+            let lift = gate.lift.as_ref().unwrap();
+            let up = l.to.at[2] > l.from.at[2];
+            let mut s = WorldState::observed();
+            s.flags.extend(
+                gate.flags
+                    .iter()
+                    .chain(lift.activation.iter().map(|a| &a.flag)),
+            );
+            if !up {
+                s.flags.insert(lift.position);
+            }
+            // The calculated network has ledges without an item to go to.
+            let Some(&(_, item, on)) = places.iter().find(|p| p.0 == lift.platform) else {
+                println!("{} has no place to try", lift.platform);
+                continue;
+            };
+            // The ground beside the stop, not the lift's own point on it.
+            let g = graphs.get(map, &log).unwrap();
+            let start = g.position(g.node_near(l.from.at, 4., 3.).unwrap());
+            let mut way = |from: Point, to: Point, s: &WorldState| {
+                graphs.set_state(s.clone());
+                let w = graphs.world(&log).unwrap();
+                let graph = graphs.get(map, &log).unwrap();
+                let here = Here {
+                    map,
+                    at: from,
+                    have_height: true,
+                };
+                let info = Follower::default()
+                    .find(here, target(to), Some(&graph), Some(&w), 0)
+                    .clone();
+                let ride = LiftRide::new(&graphs, &info);
+                (info, ride)
+            };
+            let (info, ride) = way(start, item, &s);
+            let told = ride.as_ref().and_then(|r| r.hand_note()).map(str::to_owned);
+            let deck = lift.step_off.unwrap().deck;
+            let mid = [
+                (deck[0][0] + deck[1][0]) / 2.,
+                (deck[0][1] + deck[1][1]) / 2.,
+            ];
+            let aboard = |h: f32| {
+                let at = [mid[0], mid[1], h];
+                ride.as_ref().is_some_and(|r| {
+                    r.aboard(Here {
+                        map,
+                        at,
+                        have_height: true,
+                    })
+                })
+            };
+            let (back, _) = way(l.to.at, on.unwrap_or(item), &s);
+            println!(
+                "{} up {up}: found {} short {} off {:?} via {:?} told {told:?} exit {:?} | on: found {} short {} {:.0} m via {} notes {:?}",
+                lift.platform,
+                info.found,
+                info.ends_short,
+                info.ends_off_m,
+                info.via
+                    .iter()
+                    .map(|v| (v.dir, v.step_off))
+                    .collect::<Vec<_>>(),
+                ride.as_ref().map(|r| r.exit.points.len()),
+                back.found,
+                back.ends_short,
+                back.length_m,
+                back.via.len(),
+                back.notes
+                    .iter()
+                    .map(|n| (n.kind, n.down_m))
+                    .collect::<Vec<_>>(),
+            );
+            let ok = info.found
+                && !info.ends_short
+                && info.via.len() == 1
+                && info.via[0].step_off.is_some()
+                && told.is_some()
+                && aboard(l.from.at[2])
+                && aboard(l.to.at[2] + 4.)
+                && !ride.as_ref().unwrap().aboard(Here {
+                    map,
+                    at: l.to.at,
+                    have_height: true,
+                })
+                && back.found
+                && !back.ends_short
+                && back.via.is_empty();
+            if !ok {
+                bad.push((lift.platform, up, l.to.at));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// From the graces round each gate a lever opens: does the running game
+    /// get a walk to the lever? Prints the ones that end with "No verified
+    /// walk". A report, not a check: some levers are reached from elsewhere.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS and the places in CODEX_POINTS"]
+    fn levers_without_a_walk() {
+        use crate::ways::{Blocked, GateKind, WorldState};
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let points: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(std::env::var_os("CODEX_POINTS").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let state = WorldState::observed();
+        for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
+            let Some(raw) = graphs.raw(map, &|_| {}) else {
+                continue;
+            };
+            let live = raw.with_state(&state);
+            let live = live.as_ref().unwrap_or(&raw);
+            let graces: Vec<(String, [f32; 3])> = (points.as_array().unwrap().iter())
+                .filter(|p| p["k"] == "grace" && p["m"] == map.as_str())
+                .map(|p| {
+                    let at = [0, 1, 2].map(|i| p["p"][i].as_f64().unwrap() as f32);
+                    (p["name"].to_string(), at)
+                })
+                .collect();
+            for g in (raw.gates().gates.iter()).filter(|g| g.kind == GateKind::Lever) {
+                let mut near: Vec<_> = graces.iter().collect();
+                let far = |p: &[f32; 3]| (0..3).map(|i| (p[i] - g.at[i]).powi(2)).sum::<f32>();
+                near.sort_by(|a, b| far(&a.1).total_cmp(&far(&b.1)));
+                let found = near.iter().take(6).find_map(|(name, at)| {
+                    let here = Here {
+                        map,
+                        at: *at,
+                        have_height: true,
+                    };
+                    let mut b = Blocked::of(g, map.as_str(), &state);
+                    b.action = Some(Box::new(g.action(map, *at, g.at, &state)));
+                    let walk = control_walk(live, &here, &mut b, &state)?;
+                    Some((name, walk.length_m, walk.notes.len()))
+                });
+                println!(
+                    "lever {map:?} {} at {:?}, lever {:?}: {found:?}",
+                    g.id, g.at, g.lever
+                );
+            }
+        }
     }
 }

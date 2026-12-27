@@ -13,8 +13,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 T=$S/install-test
-ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*-linux.zip 2> /dev/null | head -1)}
-[[ -f $ZIP ]] || { echo "install-test: no release zip (run scripts/package.sh)"; exit 1; }
+ZIP=${1:-$(ls -t "$S"/dist-installers/wayfarers-codex-*-linux.zip 2> /dev/null | head -1)}
+[[ -f $ZIP ]] || { echo "install-test: no release zip (run INSTALLERS=1 scripts/package.sh)"; exit 1; }
 
 rm -rf "$T"
 mkdir -p "$T"

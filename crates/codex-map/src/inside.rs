@@ -380,6 +380,16 @@ impl Gaps {
     /// first, both ways, then one drop from each piece down to each other
     /// piece.
     pub fn join(&mut self, g: &mut GraphBuilder) -> Joined {
+        self.join_with(g, |_| true)
+    }
+
+    /// A lift's shaft can have several ledges, close enough in plan
+    /// for the gap heuristic to invent a staircase down its walls.
+    pub(crate) fn join_with(
+        &mut self,
+        g: &mut GraphBuilder,
+        allow_drop: impl Fn(&Gap) -> bool,
+    ) -> Joined {
         let mut out = Joined::default();
         if self.found.is_empty() {
             return out;
@@ -504,6 +514,14 @@ impl Gaps {
         // them: one down from a piece to another (the nearest), and no
         // more.
         let mut dropped: HashSet<(u32, u32)> = HashSet::new();
+        // Reserve the chosen pair and destination even when the
+        // shaft vetoes it. A second, wider gap is no better evidence.
+        let mut fed: HashSet<u32> = HashSet::new();
+        // A field shaft can overlap a placed legacy dungeon or a
+        // tunnel. Never suppress a drop in either of those meshes.
+        let permitted = |this: &Self, gap: &Gap| {
+            allow_drop(gap) || this.is_placed(gap.from) || this.is_placed(gap.to)
+        };
         for gap in &gaps {
             if gap.across > DROP_ACROSS_M
                 || gap.dh.abs() <= STEP_HEIGHT_M
@@ -518,6 +536,10 @@ impl Gaps {
             };
             let (rt, rb) = (find(&mut both, top), find(&mut both, bottom));
             if rt != rb && dropped.insert((rt, rb)) {
+                fed.insert(rb);
+                if !permitted(self, gap) {
+                    continue;
+                }
                 links.push((top, bottom, false));
                 out.drops += 1;
                 if codex_core::fall::classify(gap.dh.abs()) != codex_core::fall::Fall::Safe {
@@ -527,7 +549,6 @@ impl Gaps {
         }
         // Long drops: onto ground (walked both ways) that nothing else
         // leads to, after all the above; the nearest one into each.
-        let mut fed: HashSet<u32> = HashSet::new();
         for &(a, b) in g.edges() {
             let (ra, rb) = (find(&mut both, a), find(&mut both, b));
             if ra != rb {
@@ -554,7 +575,7 @@ impl Gaps {
                 (gap.to, gap.from)
             };
             let (rt, rb) = (find(&mut both, top), find(&mut both, bottom));
-            if rt != rb && fed.insert(rb) {
+            if rt != rb && fed.insert(rb) && permitted(self, gap) {
                 links.push((top, bottom, false));
                 out.long_drops += 1;
                 if codex_core::fall::classify(depth) != codex_core::fall::Fall::Safe {
@@ -687,6 +708,30 @@ mod tests {
         let joined = gaps.join(&mut g);
         assert_eq!(joined.doorways, 1);
         assert_eq!(g.edges().len(), 2);
+    }
+
+    #[test]
+    fn a_shaft_cannot_move_a_drop_to_the_next_gap_or_another_mesh() {
+        let edges = [
+            edge(0., 0., 0., 4., 20., 0),
+            edge(0., 10., 0., 14., 20., 1),
+            edge(1., 0., 1., 4., 15., 2),
+            edge(0.8, 10., 0.8, 14., 15., 3),
+        ];
+        for placed in [false, true] {
+            let mut gaps = Gaps::default();
+            if placed {
+                gaps.add_legacy([0, 4], &edges);
+            } else {
+                gaps.add_open(&edges);
+            }
+            let mut g = graph(&[&[0, 1], &[2, 3]]);
+            let joined = gaps.join_with(&mut g, |gap| gap.across > 0.9);
+            assert_eq!(joined.drops, usize::from(placed));
+            assert_eq!(joined.long_drops, 0);
+            assert_eq!(g.edges().contains(&(1, 3)), placed);
+            assert!(!g.edges().contains(&(0, 2)));
+        }
     }
 
     #[test]

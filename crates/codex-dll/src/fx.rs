@@ -62,19 +62,24 @@ const RELEASE: &str = "48 89 4c 24 08 57 48 83 ec 30 48 c7 44 24 20 fe ff ff ff 
                        48 8b d9 48 8b 39 48 85 ff 74 39 48 8d 4f 08 e8 ?? ?? ?? ?? 90 83 f8 01 \
                        75 0b 48 8b 07 48 8b cf ff 10";
 
+#[cfg(feature = "game-tests")]
 /// The call of the effect manager's "register a definition" inside the
 /// repository's loader: `(scene control, effect id, &file bytes, length)
 /// -> made`. The pattern is the call site (the argument set-up and the
 /// call); the function is where the call goes.
 const DEFINE_CALL: &str = "44 8b 4c 24 60 4d 8b c6 49 8b 4f 60 8b d3 e8 ?? ?? ?? ?? 84 c0";
+#[cfg(feature = "game-tests")]
 /// Where the call's relative target is in the pattern, and where the
 /// instruction after it begins.
 const DEFINE_REL: usize = 15;
+#[cfg(feature = "game-tests")]
 const DEFINE_NEXT: usize = 19;
+#[cfg(feature = "game-tests")]
 /// The effect system's scene control (`CSSfx + 0x60`), which the game's
 /// loader passes to the call.
 const SFX_SCENE: usize = 0x60;
 
+#[cfg(feature = "game-tests")]
 type DefineFn = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32) -> u8;
 type CreateFn = unsafe extern "C" fn(
     *mut CSSfxImp,
@@ -105,6 +110,7 @@ impl Matrix {
         ])
     }
 
+    #[cfg(feature = "game-tests")]
     /// The same turned `roll` radians around its forward axis (clockwise
     /// seen from behind).
     pub fn rolled(mut self, roll: f32) -> Matrix {
@@ -117,6 +123,7 @@ impl Matrix {
         self
     }
 
+    #[cfg(feature = "game-tests")]
     /// The same with its three axes `scale` times as long (test spikes:
     /// whether the effect system sizes an effect by its matrix).
     pub fn scaled(mut self, scale: f32) -> Matrix {
@@ -136,6 +143,7 @@ struct Calls {
 }
 
 static CALLS: OnceLock<Result<Calls, String>> = OnceLock::new();
+#[cfg(feature = "game-tests")]
 static DEFINE: OnceLock<Result<usize, String>> = OnceLock::new();
 
 pub(crate) fn parse(pattern: &str) -> Vec<Option<u8>> {
@@ -195,6 +203,7 @@ pub(crate) fn code() -> Result<Vec<&'static [u8]>, String> {
         .collect())
 }
 
+#[cfg(feature = "game-tests")]
 /// Where a call's relative target leads: `rel` is the place of its four
 /// bytes in `code`, `next` the place of the instruction after it.
 fn call_target(code: &[u8], rel: usize, next: usize) -> Option<usize> {
@@ -202,6 +211,7 @@ fn call_target(code: &[u8], rel: usize, next: usize) -> Option<usize> {
     (code.as_ptr() as usize + next).checked_add_signed(d as isize)
 }
 
+#[cfg(feature = "game-tests")]
 /// Finds the function that registers an effect definition (once).
 fn find_define() -> Result<usize, String> {
     let pattern = parse(DEFINE_CALL);
@@ -218,6 +228,7 @@ fn find_define() -> Result<usize, String> {
     }
 }
 
+#[cfg(feature = "game-tests")]
 /// Registers the effect file `bytes` (an FXR of the game's own format)
 /// with the effect system as effect `id`, the way the game's loader does
 /// for the files of its effect archives; from then on [`Effect::spawn`]
@@ -305,6 +316,7 @@ pub fn available() -> bool {
     matches!(CALLS.get(), Some(Ok(_)))
 }
 
+#[cfg(feature = "game-tests")]
 /// The effect ids of the instances the effect system holds now, with how
 /// many of each (test runs: what plays around the player). Reads the
 /// system's two instance lists: the running ones (a linked list whose end
@@ -408,14 +420,9 @@ impl Drop for Effect {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "game-tests")]
     #[test]
-    fn patterns_parse_and_scan() {
-        for p in [CREATE, PLACE, RELEASE] {
-            let p = parse(p);
-            assert!(p.len() > 40);
-            assert!(p[0].is_some());
-            assert_eq!(p.iter().filter(|b| b.is_none()).count(), 4);
-        }
+    fn the_define_call_is_found() {
         let d = parse(DEFINE_CALL);
         assert!(d[DEFINE_REL..DEFINE_NEXT].iter().all(|b| b.is_none()));
         assert_eq!(
@@ -432,6 +439,16 @@ mod tests {
         c[15..19].copy_from_slice(&(-8i32).to_le_bytes());
         assert_eq!(call_target(&c, 15, 19), Some(c.as_ptr() as usize + 11));
         assert_eq!(call_target(&c[..17], 15, 19), None);
+    }
+
+    #[test]
+    fn patterns_parse_and_scan() {
+        for p in [CREATE, PLACE, RELEASE] {
+            let p = parse(p);
+            assert!(p.len() > 40);
+            assert!(p[0].is_some());
+            assert_eq!(p.iter().filter(|b| b.is_none()).count(), 4);
+        }
         let hay = [0u8, 1, 2, 3, 9, 1, 2, 7, 9, 1];
         let p = parse("01 02 ?? 09");
         assert_eq!(scan(&hay, &p, 8), vec![1, 5]);

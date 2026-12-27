@@ -33,7 +33,7 @@ if (LOGBOOK_WINDOW) {
 // picked-up items' flags ({all} or {add, remove}), guide() when the in-game
 // guide's settings or suggestion changed, explored(msg) with the explored
 // map ({all} or {add}), logbook(overview) when the logbook changed.
-const hooks = { position: [], data: [], open: [], lan: [], shown: [], path: [], items: [], picked: [], guide: [], explored: [], logbook: [] };
+const hooks = { position: [], data: [], open: [], lan: [], shown: [], path: [], items: [], picked: [], gates: [], guide: [], explored: [], logbook: [] };
 
 // The maps, in tab order, and their names on the page.
 const MAPS = ["overworld", "underground", "dlc"];
@@ -96,7 +96,9 @@ function setTrailPast(name, pieces) {
 }
 function setTrailShown(on) {
   trailShown = on;
-  for (const l of [trail, trailPastLine]) { if (!on) l.remove(); else if (!map.hasLayer(l)) l.addTo(map); }
+  // Not over a small dungeon's plan: its close() calls this again.
+  const drawn = on && !$("map").classList.contains("dungeon-open");
+  for (const l of [trail, trailPastLine]) { if (!drawn) l.remove(); else if (!map.hasLayer(l)) l.addTo(map); }
 }
 // Forgotten: the past and this page's own live trail.
 function clearTrail() {
@@ -105,6 +107,37 @@ function clearTrail() {
   trailPastLine.setLatLngs([]);
   drawTrail();
 }
+
+// --- the time of day -----------------------------------------------------------
+// Top right: a full-screen page in Steam's overlay covers the clock of the
+// desktop. 12 or 24 hours as the browser's language has it; a click changes
+// it, for the logbook's times too, and this browser remembers it.
+
+const CLOCK_KEY = "wayfarers-codex.clock";
+let clock24 = (() => {
+  let kept = null;
+  try { kept = localStorage.getItem(CLOCK_KEY); } catch { /* private mode */ }
+  return kept ? kept === "24" : !new Intl.DateTimeFormat([], { hour: "numeric" }).resolvedOptions().hour12;
+})();
+const clockText = (t) => new Date(t).toLocaleTimeString(clock24 ? "en-GB" : "en-US",
+  { hour: clock24 ? "2-digit" : "numeric", minute: "2-digit" });
+
+function drawClock() {
+  const now = clockText(Date.now());
+  const box = $("clock");
+  if (box.textContent === now) return;
+  box.textContent = now;
+  box.setAttribute("aria-label", `${now}, change to ${clock24 ? 12 : 24} hours`);
+}
+$("clock").addEventListener("click", () => {
+  clock24 = !clock24;
+  try { localStorage.setItem(CLOCK_KEY, clock24 ? "24" : "12"); } catch { /* private mode */ }
+  drawClock();
+  logbookView.all(true);
+});
+drawClock();
+setInterval(drawClock, 1000);
+document.addEventListener("visibilitychange", drawClock);
 
 // --- m60 block grid overlay -------------------------------------------------
 
@@ -428,7 +461,6 @@ function onPosition(p) {
   $("global").textContent = p.global ? fmt([p.global.x, p.global.y, p.global.z]) : "–";
   $("mappx").textContent = p.map ? fmt([p.map.x, p.map.y]) + (p.map.live ? "" : " (last known)") : "–";
   $("mapname").textContent = p.map ? MAP_TITLE[p.map.name] || p.map.name : "–";
-  $("debug").textContent = JSON.stringify(p.debug, null, 1);
 
   if (p.map) lastPoint = p.map;
   // Follow the player onto their map, unless they picked another one.
@@ -517,6 +549,19 @@ setInterval(() => {
 
 // --- live connection ------------------------------------------------------------
 
+// The running mod's version (/api/session), under the name and in the
+// Devices tab. The first one heard is the one this page came from: another
+// one later means the mod was updated while the page stayed open.
+let pageVersion = null;
+function showVersion(v) {
+  if (!v) return;
+  pageVersion ??= v;
+  $("version").textContent = `Version ${v}`;
+  $("devices-version").textContent = `Wayfarer’s Codex ${v}`;
+  $("updated").hidden = v === pageVersion;
+}
+$("updated-reload").addEventListener("click", () => location.reload());
+
 // Does this browser still have access? A phone or tablet that was removed
 // on the PC goes back to the pairing screen (the server shows it at "/").
 // For a paired device this also renews its cookie.
@@ -524,6 +569,7 @@ async function checkAccess() {
   try {
     const s = await (await fetch("/api/session", { cache: "no-store" })).json();
     if (!s.access) location.replace("/");
+    showVersion(s.version);
     return true;
   } catch {
     return false; // no answer: game closed or LAN access off
@@ -559,6 +605,7 @@ function connect() {
   es.addEventListener("lan", () => hooks.lan.forEach((f) => f()));
   es.addEventListener("items", (e) => hooks.items.forEach((f) => f(JSON.parse(e.data))));
   es.addEventListener("picked", (e) => hooks.picked.forEach((f) => f(JSON.parse(e.data))));
+  es.addEventListener("gates", (e) => hooks.gates.forEach((f) => f(JSON.parse(e.data))));
   es.addEventListener("guide", () => hooks.guide.forEach((f) => f()));
   es.addEventListener("explored", (e) => hooks.explored.forEach((f) => f(JSON.parse(e.data))));
   es.addEventListener("logbook", (e) => {
@@ -573,6 +620,8 @@ function connect() {
     onBye(reason);
   });
   es.onopen = () => {
+    // The game may have restarted with a newer mod.
+    checkAccess();
     refreshMap();
     hooks.open.forEach((f) => f());
   };

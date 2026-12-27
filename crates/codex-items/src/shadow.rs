@@ -11,7 +11,7 @@
 //!   two points the platform stops at; a lift worked by a plate on its
 //!   floor ([`LIFT_PLATE`]) with the platform and its stops. The stops
 //!   are the connection's ends: a lift is travelled both ways.
-//! - **Ladders that are kicked down** (shortcuts, [`LADDERS`]): the
+//! - **Ladders that are kicked down** (shortcuts, [`LADDER`]): the
 //!   script names the ladder; it joins the floors of its shaft like a
 //!   lift's passage (its model's foot is at the top as often as at the
 //!   bottom).
@@ -45,23 +45,94 @@ use crate::{msb, parse_block, to_level0};
 /// zero, the platform, the upper lever, an effect, the lower lever, an
 /// effect, the point the platform stops at above, the one below.
 pub const LIFT: i32 = 90005500;
+/// What switches a lift on (stage 67). The flag, a lever and a region:
+/// while the flag is off that lever is switched off (and answers "it
+/// does not move"), and the flag goes on once a living player stands in
+/// the region, the boarding plate of the other stop. The second one only
+/// adds the check that the player lives.
+pub const LIFT_ACTIVATION: [i32; 2] = [90005502, 90015502];
+/// The lifts' flags that something else turns on, with the line for the
+/// player. Without their flag these move from neither stop, and no call
+/// switches a lever off.
+pub const LIFT_WAITS: &[(u32, &str)] = &[
+    // Night's Sacred Ground: m12_02 event 12022569 turns it on with
+    // the imp statue's flag 12020570, at the lift's foot.
+    (
+        12020524,
+        "This lift is not active yet. Open the seal at its lower end.",
+    ),
+    // Volcano Manor: the defeat flag of the boss between its stops.
+    (
+        16000850,
+        "This lift is not active yet. Beat the boss here first.",
+    ),
+];
 /// The same for the divine towers' great lifts (stage 50b): the same
 /// arguments.
 pub const LIFT_TOWER: i32 = 90005507;
-const LIFT_USED: usize = 4;
-const LIFT_TOP: usize = 8;
-const LIFT_BOTTOM: usize = 9;
 /// A lift worked by a plate on its floor: two flags, a zero, the
 /// platform, then the stops above and below.
 pub const LIFT_PLATE: i32 = 90005503;
-const PLATE_USED: usize = 3;
-const PLATE_TOP: usize = 4;
-const PLATE_BOTTOM: usize = 5;
-/// A ladder kicked down from above (two forms of the event), and one
-/// the shared event registers once it is let down (`90005520`, Leyndell,
-/// Raya Lucaria, Midra's Manse): a flag, the ladder.
-pub const LADDERS: [i32; 3] = [90005510, 90005511, 90005520];
-const LADDER_ASSET: usize = 1;
+/// Leyndell's: levers, but no stop points (it checks who has boarded).
+pub const LIFT_LEYNDELL: i32 = 90005505;
+
+/// Where the arguments of a lift event are, counted after the event's id.
+/// All four set their flags in the same order (stage 67): the first is on
+/// while the platform stands at the top, `moving` during the ride. The
+/// platform is always the fourth.
+struct LiftArgs {
+    event: i32,
+    /// What calls it above and below: levers, or for a plate lift the
+    /// regions the player walks into.
+    controls: [usize; 2],
+    stops: Option<[usize; 2]>,
+    moving: usize,
+    activation: usize,
+    plate: bool,
+}
+
+const LIFT_PLATFORM: usize = 3;
+
+const LIFT_EVENTS: [LiftArgs; 4] = [
+    LiftArgs {
+        event: LIFT,
+        controls: [4, 6],
+        stops: Some([8, 9]),
+        moving: 10,
+        activation: 12,
+        plate: false,
+    },
+    LiftArgs {
+        event: LIFT_TOWER,
+        controls: [4, 6],
+        stops: Some([8, 9]),
+        moving: 10,
+        activation: 12,
+        plate: false,
+    },
+    LiftArgs {
+        event: LIFT_LEYNDELL,
+        controls: [4, 6],
+        stops: None,
+        moving: 8,
+        activation: 10,
+        plate: false,
+    },
+    LiftArgs {
+        event: LIFT_PLATE,
+        controls: [6, 7],
+        stops: Some([4, 5]),
+        moving: 8,
+        activation: 10,
+        plate: true,
+    },
+];
+
+/// Only 90005520 registers a ladder (2009:00). The other two shared
+/// events act on keyed and one-way doors. Treating them as shafts joins
+/// the door to unrelated floors as much as 40 m away.
+const LADDER: i32 = 90005520;
+const DOOR_EVENTS: [i32; 2] = [90005510, 90005511];
 
 /// What the scripts start the shared events with, by entity id.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,37 +141,117 @@ pub struct Calls {
     pub lifts: Vec<(i32, i32, i32)>,
     /// Ladders kicked down.
     pub ladders: Vec<i32>,
+    pub doors: Vec<i32>,
+    pub activation_flags: std::collections::BTreeMap<i32, u32>,
+    pub controls: Vec<LiftCall>,
+    /// The calls that switch a lift on: flag, the switched-off lever.
+    pub activators: Vec<(u32, i32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiftCall {
+    pub event: i32,
+    /// What a connection names it by: the upper lever, for a plate lift
+    /// the platform.
+    pub used: i32,
+    pub platform: i32,
+    pub upper: i32,
+    pub lower: i32,
+    pub stops: [i32; 2],
+    pub position: u32,
+    pub moving: u32,
+    /// The flag it moves with; 0 for a free lift.
+    pub activation: u32,
+    /// Called by walking up to it, not by a lever.
+    pub plate: bool,
 }
 
 impl Calls {
     /// Adds the shared events one script starts (`2000:6`: slot, event,
     /// then the event's arguments).
     pub fn add(&mut self, script: &Emevd) {
-        for i in script.events.iter().flat_map(|e| &e.instructions) {
+        for i in crate::gates::initializers(script) {
             if !i.is(2000, 6) {
                 continue;
             }
             let arg = |k: usize| arg_i32(&i.args, 8 + 4 * k);
             let event = arg_i32(&i.args, 4);
-            if event == LIFT || event == LIFT_TOWER {
-                push(
-                    &mut self.lifts,
-                    (arg(LIFT_USED), arg(LIFT_TOP), arg(LIFT_BOTTOM)),
-                );
-            } else if event == LIFT_PLATE {
-                push(
-                    &mut self.lifts,
-                    (arg(PLATE_USED), arg(PLATE_TOP), arg(PLATE_BOTTOM)),
-                );
-            } else if LADDERS.contains(&event) {
-                push(&mut self.ladders, arg(LADDER_ASSET));
+            if let Some(l) = LIFT_EVENTS.iter().find(|l| l.event == event) {
+                let platform = arg(LIFT_PLATFORM);
+                let [upper, lower] = l.controls.map(arg);
+                let used = if l.plate { platform } else { upper };
+                if let Some([top, bottom]) = l.stops {
+                    push(&mut self.lifts, (used, arg(top), arg(bottom)));
+                }
+                if i.args.len() >= 8 + 4 * (l.moving + 1) && arg(0) > 0 && arg(l.moving) > 0 {
+                    push(
+                        &mut self.controls,
+                        LiftCall {
+                            event,
+                            used,
+                            platform,
+                            upper,
+                            lower,
+                            stops: l.stops.map_or([0; 2], |s| s.map(arg)),
+                            position: arg(0) as u32,
+                            moving: arg(l.moving) as u32,
+                            // A short call has none.
+                            activation: arg(l.activation).max(0) as u32,
+                            plate: l.plate,
+                        },
+                    );
+                }
             }
+            if LIFT_ACTIVATION.contains(&event) && arg(0) > 0 {
+                push(&mut self.activators, (arg(0) as u32, arg(1)));
+            }
+            if event == LADDER || DOOR_EVENTS.contains(&event) {
+                let asset = arg(1);
+                if event == LADDER {
+                    push(&mut self.ladders, asset);
+                } else {
+                    push(&mut self.doors, asset);
+                }
+                if arg(0) > 0 {
+                    self.activation_flags.insert(asset, arg(0) as u32);
+                }
+            }
+        }
+    }
+
+    /// What a lift waits for (stage 67): `None` for a free lift, and for
+    /// one whose flag nothing here explains (it stays as it was).
+    pub fn activation(&self, c: &LiftCall) -> Option<codex_core::ways::actions::Activation> {
+        use codex_core::ways::actions::{Activation, Locked};
+        let made = |flag, locked, text: &str| Activation {
+            flag,
+            locked,
+            text: text.into(),
+        };
+        // A lift without the 13th argument can still have its lever
+        // switched off (Ruin-Strewn Precipice): then it can only be away
+        // from that stop, and nothing there calls it.
+        let lever = self.activators.iter().find(|a| {
+            (a.1 == c.upper || a.1 == c.lower) && (c.activation == 0 || a.0 == c.activation)
+        });
+        match lever {
+            Some(&(f, l)) if l == c.upper => Some(made(f, Locked::Upper, "")),
+            Some(&(f, _)) => Some(made(f, Locked::Lower, "")),
+            None if self.activators.iter().any(|a| a.0 == c.activation) => None,
+            None => LIFT_WAITS
+                .iter()
+                .find(|w| w.0 == c.activation)
+                .map(|w| made(w.0, Locked::Both, w.1)),
         }
     }
 
     /// The entities whose places the connections need.
     pub fn wanted(&self) -> impl Iterator<Item = i32> + '_ {
-        self.lifts.iter().flat_map(|l| [l.1, l.2])
+        self.lifts.iter().flat_map(|l| [l.1, l.2]).chain(
+            self.controls
+                .iter()
+                .flat_map(|l| [l.upper, l.lower, l.platform]),
+        )
     }
 }
 
@@ -395,7 +546,9 @@ pub const GRAVESITE_PLAIN: [f32; 3] = [4797.6, 6237.9, 340.9];
 pub type Check = (&'static str, MapName, [f32; 3], MapName, [f32; 3]);
 
 const COCOON: [f32; 3] = [5549.4, 6790.8, -131.0];
-const ELLEH: [f32; 3] = [3683.0, 7257.0, 120.0];
+/// Church of Elleh, grace g61423600. Use the same floor and position
+/// as the page when checking cross-map paths and nearby springs.
+pub const ELLEH: [f32; 3] = [3671.3, 7216.7, 91.0];
 
 pub const CHECKS: &[Check] = &[
     (
@@ -533,6 +686,7 @@ pub fn passages_of_block(
     layout: &msb::Msb,
     mapper: &WorldMapper,
     calls: &Calls,
+    ladders: &std::collections::HashSet<i32>,
 ) -> Vec<Passage> {
     let Some(block) = parse_block(block) else {
         return Vec::new();
@@ -544,10 +698,11 @@ pub fn passages_of_block(
         .filter_map(|p| {
             // A ladder joins the floors of its shaft like a lift.
             let named = p.entity != 0 && calls.ladders.contains(&p.entity);
+            let door = p.entity != 0 && calls.doors.contains(&p.entity);
             let ladder = named || LADDER_MODELS.contains(&p.model());
             let kind = if ladder {
-                PassageKind::Lift
-            } else if DOORS.contains(&p.model()) {
+                PassageKind::ScriptLadder
+            } else if (door || DOORS.contains(&p.model())) && !ladders.contains(&p.entity) {
                 PassageKind::Door
             } else {
                 return None;
@@ -555,21 +710,20 @@ pub fn passages_of_block(
             let (b, pos) = to_level0(block, p.pos);
             let g = mapper.to_global(b, pos)?;
             let map = MapName::of(Layer::of(b, Some(&g)), &g)?;
-            // The models are the Realm of Shadow's; a ladder the scripts
-            // name is one on every map (stage 50b: the castles' and
-            // Leyndell's), unless `passages` knows its model already.
-            let base = named && crate::passages::kind(p.model()).is_none();
-            // Off the Realm of Shadow's map such a ladder reaches no
-            // farther than a ladder: its model is not known there.
-            let kind = if base && map != MapName::Dlc && kind == PassageKind::Lift {
-                PassageKind::ScriptLadder
-            } else {
-                kind
-            };
+            // The models are the Realm of Shadow's. An event can name
+            // a passage anywhere unless `passages` knows its model already.
+            let base = (named || door) && crate::passages::kind(p.model()).is_none();
+
             (map == MapName::Dlc || base).then_some(Passage {
+                entity: p.entity.max(0) as u32,
+                activation_flag: calls.activation_flags.get(&p.entity).copied(),
                 map,
                 kind,
                 at: [g.x, g.y, g.z],
+                free: false,
+                hand: crate::passages::HAND
+                    .iter()
+                    .find(|h| h.entity as i32 == p.entity),
             })
         })
         .collect()
@@ -597,9 +751,11 @@ pub fn links(calls: &Calls, warps: &[Warp], found: &Found) -> Vec<Link> {
                 from,
                 to,
                 two_way: true,
+                gate: None,
                 needs: needs(used),
                 name: None,
                 entity: used as u32,
+                doubtful: false,
             });
         }
     }
@@ -611,23 +767,27 @@ pub fn links(calls: &Calls, warps: &[Warp], found: &Found) -> Vec<Link> {
             continue;
         }
         let model = found.models.get(&w.button).map_or("", String::as_str);
+        let kind = if model.contains(SENDING_GATE) {
+            LinkKind::Portal
+        } else if COFFINS.iter().any(|c| model.contains(c)) {
+            LinkKind::Coffin
+        } else {
+            LinkKind::Warp
+        };
+        let gate = crate::links::warp_gate(w, kind, from, needs(w.button).as_deref());
         add(Link {
-            kind: if model.contains(SENDING_GATE) {
-                LinkKind::Portal
-            } else if COFFINS.iter().any(|c| model.contains(c)) {
-                LinkKind::Coffin
-            } else {
-                LinkKind::Warp
-            },
+            kind,
             from,
             to,
             two_way: false,
+            gate,
             needs: needs(w.button),
             name: WARP_NAMES
                 .iter()
                 .find(|n| n.0 == w.button as u32)
                 .map(|n| n.1.to_string()),
             entity: w.button as u32,
+            doubtful: false,
         });
     }
     for w in WAYS {
@@ -642,9 +802,11 @@ pub fn links(calls: &Calls, warps: &[Warp], found: &Found) -> Vec<Link> {
                 at: w.to,
             },
             two_way: w.two_way,
+            gate: None,
             needs: w.needs.map(str::to_string),
             name: Some(w.name.to_string()),
             entity: 0,
+            doubtful: false,
         });
     }
     out.sort_by(|a, b| {
@@ -684,12 +846,12 @@ mod tests {
                 call(LIFT_TOWER, &[1, 2, 0, 600, 34101511, 9, 612, 9, 611, 612]),
                 // A plate lift: flags, 0, platform, top, bottom.
                 call(LIFT_PLATE, &[1, 2, 0, 700, 701, 702]),
-                // Two ladders, other events (90005639 is no spring's:
+                // Two doors, a ladder and other events (90005639 is no spring's:
                 // see the top of this file).
                 call(90005639, &[1, 220, 221, 2045411502, 2]),
-                call(LADDERS[0], &[1, 800]),
-                call(LADDERS[1], &[1, 801]),
-                call(LADDERS[2], &[1, 802, 3, 4]),
+                call(90005510, &[1, 800]),
+                call(90005511, &[1, 801]),
+                call(90005520, &[1, 802, 3, 4]),
                 call(90005300, &[1, 2, 3, 4]),
                 // Not a shared event's start.
                 (2003, 14, vec![0; 16]),
@@ -712,10 +874,44 @@ mod tests {
             c.lifts,
             vec![(21001526, 601, 602), (34101511, 611, 612), (700, 701, 702)]
         );
-        assert_eq!(c.ladders, vec![800, 801, 802]);
+        assert_eq!(c.doors, vec![800, 801]);
+        assert_eq!(c.ladders, vec![802]);
         let mut wanted: Vec<i32> = c.wanted().collect();
         wanted.sort_unstable();
         assert_eq!(wanted, vec![601, 602, 611, 612, 701, 702]);
+    }
+
+    #[test]
+    fn the_four_lift_events_keep_their_flags_in_their_own_places() {
+        // Every argument its own number: flag 100, then 101, 102, ...
+        let args: Vec<i32> = (100..114).collect();
+        for (event, used, upper, lower, stops, moving, activation) in [
+            (LIFT, 104, 104, 106, [108, 109], 110, 112),
+            (LIFT_TOWER, 104, 104, 106, [108, 109], 110, 112),
+            (LIFT_LEYNDELL, 104, 104, 106, [0, 0], 108, 110),
+            (LIFT_PLATE, 103, 106, 107, [104, 105], 108, 110),
+        ] {
+            let mut c = Calls::default();
+            c.add(&script(&[(0, vec![call(event, &args)], Vec::new())]));
+            assert_eq!(
+                c.controls,
+                vec![LiftCall {
+                    event,
+                    used,
+                    platform: 103,
+                    upper,
+                    lower,
+                    stops,
+                    position: 100,
+                    moving,
+                    activation,
+                    plate: event == LIFT_PLATE,
+                }]
+            );
+            // Leyndell's name no stop points, so no connection comes of them.
+            assert_eq!(c.lifts.len(), usize::from(event != LIFT_LEYNDELL));
+            assert!(c.activation(&c.controls[0]).is_none());
+        }
     }
 
     #[test]
@@ -750,6 +946,7 @@ mod tests {
             block: (61, 0, 0),
             point,
             ride: false,
+            waits: None,
         };
         let warps = [
             warp(12051500, 2046402020),
@@ -811,9 +1008,10 @@ mod tests {
                 // A door the scripts move, one opened by hand.
                 part("AEG464_004_1000", 2049431582),
                 part("AEG427_031_4000", 0),
-                // A ladder by its model, one a script kicks down.
+                // A ladder by its model, a scripted door and ladder.
                 part("AEG464_051_1000", 2049441580),
                 part("AEG417_014_1000", 800),
+                part("AEG999_001_1000", 802),
                 // Scenery, and an enemy named like a door.
                 part("AEG427_144_4023", 0),
                 msb::Part {
@@ -825,22 +1023,34 @@ mod tests {
             regions: Vec::new(),
             jumps: Vec::new(),
             yaws: Vec::new(),
+            scales: Vec::new(),
             objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
-        let p = passages_of_block("m61_48_44_00", &layout, &mapper, &calls());
+        let p = passages_of_block(
+            "m61_48_44_00",
+            &layout,
+            &mapper,
+            &calls(),
+            &Default::default(),
+        );
         let kinds: Vec<PassageKind> = p.iter().map(|p| p.kind).collect();
-        use PassageKind::{Door, Lift};
-        assert_eq!(kinds, vec![Door, Door, Lift, Lift]);
+        use PassageKind::{Door, ScriptLadder};
+        assert_eq!(kinds, vec![Door, Door, ScriptLadder, Door, ScriptLadder]);
         assert!(p.iter().all(|p| p.map == MapName::Dlc));
         assert_eq!(p[0].at, [48.0 * 256.0 + 1.0, 2.0, 44.0 * 256.0 + 3.0]);
-        // The base game's blocks are read by `passages`, but for the
-        // ladders the scripts name (when `passages` does not know the
-        // model), and those reach only as far as a ladder.
-        let p = passages_of_block("m60_42_36_00", &layout, &mapper, &calls());
-        assert_eq!(p.len(), 1);
+        // Both script events supply passages on the other maps too.
+        let p = passages_of_block(
+            "m60_42_36_00",
+            &layout,
+            &mapper,
+            &calls(),
+            &Default::default(),
+        );
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].kind, Door);
         assert_eq!(
-            (p[0].kind, p[0].map),
+            (p[1].kind, p[1].map),
             (PassageKind::ScriptLadder, MapName::Overworld)
         );
         let known = msb::Msb {
@@ -849,10 +1059,23 @@ mod tests {
             regions: Vec::new(),
             jumps: Vec::new(),
             yaws: Vec::new(),
+            scales: Vec::new(),
             objacts: Vec::new(),
         };
-        assert!(passages_of_block("m60_42_36_00", &known, &mapper, &calls()).is_empty());
-        assert!(passages_of_block("nonsense", &layout, &mapper, &calls()).is_empty());
+        assert!(
+            passages_of_block(
+                "m60_42_36_00",
+                &known,
+                &mapper,
+                &calls(),
+                &Default::default()
+            )
+            .is_empty()
+        );
+        assert!(
+            passages_of_block("nonsense", &layout, &mapper, &calls(), &Default::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -884,5 +1107,73 @@ mod tests {
         for c in CHECKS {
             assert!(c.1 == MapName::Dlc || c.3 == MapName::Dlc, "{}", c.0);
         }
+    }
+
+    #[test]
+    fn a_lifts_activation_names_its_locked_stop() {
+        let lift = |flag: i32, at: i32| {
+            let mut a = vec![
+                0,
+                LIFT,
+                at,
+                at + 1,
+                0,
+                at + 2,
+                at + 3,
+                0,
+                at + 4,
+                0,
+                at + 5,
+                at + 6,
+            ];
+            a.extend([at + 7, 0, flag]);
+            (2000, 6, crate::emevd::tests::ints(&a))
+        };
+        let on = |func: i32, flag: i32, lever: i32| {
+            (
+                2000,
+                6,
+                crate::emevd::tests::ints(&[0, func, flag, lever, 1]),
+            )
+        };
+        let script = crate::links::tests::script(&[
+            // Started from an event of its own, as in the tunnels.
+            (
+                77,
+                vec![lift(901, 100), lift(902, 200), lift(903, 300)],
+                vec![],
+            ),
+            (78, vec![lift(0, 400), lift(16000850, 500)], vec![]),
+            (
+                0,
+                vec![
+                    on(LIFT_ACTIVATION[0], 901, 103),
+                    on(LIFT_ACTIVATION[1], 902, 204),
+                    // The lift call itself carries no flag.
+                    on(LIFT_ACTIVATION[0], 904, 403),
+                ],
+                vec![],
+            ),
+        ]);
+        let mut calls = Calls::default();
+        calls.add(&script);
+        calls.controls.sort_by_key(|c| c.platform);
+        use codex_core::ways::actions::Locked;
+        let got: Vec<_> = calls
+            .controls
+            .iter()
+            .map(|c| calls.activation(c).map(|a| (a.flag, a.locked)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some((901, Locked::Upper)),
+                Some((902, Locked::Lower)),
+                // A flag nothing explains: the lift stays as it was.
+                None,
+                Some((904, Locked::Upper)),
+                Some((16000850, Locked::Both)),
+            ]
+        );
     }
 }

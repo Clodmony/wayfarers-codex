@@ -1,0 +1,13 @@
+# Places a first-time player does not reach while a lift waits for its other stop, or (run shut) with every gate shut at the start. run, place, reason, with tabs. A line with OPEN is a fault still to be mended.
+shut	p700	10001560 (Stormveil): on the ledge by its front; a drop leads into the pit below, no way up from there is known
+shut	p701	10001560 (Stormveil): on the ledge by its front; a drop leads into the pit below, no way up from there is known
+shut	p702	10001560 (Stormveil): on the ledge by its front; a drop leads into the pit below, no way up from there is known
+shut	p4251	31111700 (Sellia Hideaway): through a breakable thing and a wall nobody knows how to open, see shut/known.tsv
+shut	p22834	31111700 (Sellia Hideaway): through a breakable thing and a wall nobody knows how to open, see shut/known.tsv
+shut	p15281	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15311	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15312	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15313	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15314	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15315	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards
+shut	p15320	on the ground that falls with the star: walkable until Radahn is beaten, gone afterwards

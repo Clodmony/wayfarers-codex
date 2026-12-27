@@ -16,7 +16,8 @@
 use std::collections::HashSet;
 
 use codex_core::coords::{Layer, MapName, WorldMapper};
-use codex_map::pathgraph::{Passage, PassageKind};
+use codex_core::ways::GateKind;
+use codex_map::pathgraph::{HandState, Passage, PassageKind};
 
 use crate::{Result, Source, msb, parse_block, to_level0};
 
@@ -141,6 +142,81 @@ pub const MODELS: &[(&str, PassageKind)] = &[
 /// layout only.
 pub const DUNGEON_MARK: &str = "AEG099_090";
 
+/// Passages nothing closes for a player alone, with what was read.
+pub const FREE: &[(i32, &str)] = &[
+    // Common 91005600 shows this fog only with other players there.
+    (30191695, "91005600"),
+];
+
+const NEEDS_SOMETHING: &str = "This way is closed. Something is needed here to open it.";
+/// The line of every boss's fog wall: the page adds the boss's name to it.
+const BOSS_FOG: &str = "A boss's fog wall: open once the boss is beaten";
+
+const fn by_hand(
+    entity: u32,
+    kind: GateKind,
+    flag: u32,
+    text: &'static str,
+    source: &'static str,
+) -> HandState {
+    HandState {
+        entity,
+        kind,
+        flag,
+        text,
+        source,
+    }
+}
+
+/// Passages whose flag the readers do not find, read from the scripts by
+/// hand (stage 67). The lines do not give away what a secret way asks for.
+pub const HAND: &[HandState] = &[
+    by_hand(
+        30171540,
+        GateKind::Door,
+        30170540,
+        NEEDS_SOMETHING,
+        "common 90005652",
+    ),
+    by_hand(
+        35001500,
+        GateKind::Door,
+        35000500,
+        NEEDS_SOMETHING,
+        "event 35002500",
+    ),
+    // The dungeon's mark in that doorway, 4 cm beside the door: as long as
+    // the door is closed there is no way through the mark either.
+    by_hand(
+        35001501,
+        GateKind::Door,
+        35000500,
+        NEEDS_SOMETHING,
+        "event 35002500, the mark in the doorway of 35001500",
+    ),
+    by_hand(
+        2047441500,
+        GateKind::Door,
+        2047448500,
+        "This door is closed. A lever opens it.",
+        "event 2047442500",
+    ),
+    by_hand(
+        2051451800,
+        GateKind::Boss,
+        2051450800,
+        BOSS_FOG,
+        "events 2051452841, 2051452844",
+    ),
+    by_hand(
+        2051451801,
+        GateKind::Boss,
+        2051450800,
+        BOSS_FOG,
+        "events 2051452841, 2051452844",
+    ),
+];
+
 /// What a model is, if it is a passage.
 pub fn kind(model: &str) -> Option<PassageKind> {
     MODELS.iter().find(|(m, _)| *m == model).map(|(_, k)| *k)
@@ -180,18 +256,27 @@ pub fn of_block_with(
         .iter()
         .filter(|p| p.kind == msb::PART_ASSET && p.entity != 0)
         .filter_map(|p| {
-            let kind = kind(p.model())
-                .or_else(|| ladders.contains(&p.entity).then_some(Ladder))
-                .or_else(|| {
-                    (p.model() == DUNGEON_MARK && crate::inside::is_small(block)).then_some(Door)
-                })?;
+            // An asset the scripts register as a ladder is one, whatever
+            // its model (stage 67).
+            let known = if ladders.contains(&p.entity) {
+                Some(Ladder)
+            } else {
+                kind(p.model())
+            };
+            let mark =
+                known.is_none() && p.model() == DUNGEON_MARK && crate::inside::is_small(block);
+            let kind = known.or(mark.then_some(Door))?;
             let (b, pos) = to_level0(block, p.pos);
             let g = mapper.to_global(b, pos)?;
             let map = MapName::walking(Layer::of(b, Some(&g)), &g)?;
             Some(Passage {
+                entity: p.entity.max(0) as u32,
+                activation_flag: None,
                 map,
                 kind,
                 at: [g.x, g.y, g.z],
+                free: mark || FREE.iter().any(|f| f.0 == p.entity),
+                hand: HAND.iter().find(|h| h.entity as i32 == p.entity),
             })
         })
         .collect()
@@ -240,6 +325,7 @@ mod tests {
             regions: Vec::new(),
             jumps: Vec::new(),
             yaws: Vec::new(),
+            scales: Vec::new(),
             objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
@@ -249,11 +335,14 @@ mod tests {
         assert_eq!(p[0].map, MapName::Overworld);
         assert_eq!(p[0].at, [42.0 * 256.0 + 1.0, 2.0, 36.0 * 256.0 + 3.0]);
         assert_eq!(p[1].kind, PassageKind::Lift);
-        // A large block's part lands in its small block.
+        // A large block's part lands in its small block: the middle of
+        // m60_21_18_01 is the corner where 42, 43 and 36, 37 meet, half a
+        // block from the middle of m60_42_36_00 (true places of such parts:
+        // `large_grid_blocks_stand_on_the_ground`).
         let p = of_block("m60_21_18_01", &layout, &mapper);
         assert_eq!(
             p[0].at,
-            [42.0 * 256.0 + 256.0 + 1.0, 2.0, 36.0 * 256.0 + 256.0 + 3.0]
+            [42.0 * 256.0 + 128.0 + 1.0, 2.0, 36.0 * 256.0 + 128.0 + 3.0]
         );
     }
 
@@ -280,6 +369,7 @@ mod tests {
             regions: Vec::new(),
             jumps: Vec::new(),
             yaws: Vec::new(),
+            scales: Vec::new(),
             objacts: Vec::new(),
         };
         let mapper = WorldMapper::new(Vec::new());
@@ -290,6 +380,61 @@ mod tests {
     }
 
     #[test]
+    fn marks_are_free_and_a_registered_ladder_is_no_door() {
+        let door = MODELS.iter().find(|m| m.1 == Door).unwrap().0;
+        let layout = msb::Msb {
+            parts: vec![
+                part(&format!("{DUNGEON_MARK}_9000"), 30121150, [1.0, 2.0, 3.0]),
+                part(&format!("{door}_0500"), 30121500, [1.0, 2.0, 3.0]),
+                part(&format!("{door}_0501"), 30121580, [1.0, 2.0, 3.0]),
+                part("AEG099_001_9000", 30191695, [1.0, 2.0, 3.0]),
+                part(&format!("{door}_0502"), 30171540, [1.0, 2.0, 3.0]),
+            ],
+            treasures: Vec::new(),
+            regions: Vec::new(),
+            jumps: Vec::new(),
+            yaws: Vec::new(),
+            scales: Vec::new(),
+            objacts: Vec::new(),
+        };
+        let mapper = WorldMapper::new(vec![LegacyConv {
+            src: (30, 12, 0),
+            src_pos: [0.0, 0.0, 0.0],
+            dst: (60, 35, 47),
+            dst_pos: [10.0, 300.0, 20.0],
+        }]);
+        let p = of_block_with("m30_12_00_00", &layout, &mapper, &HashSet::from([30121580]));
+        let got: Vec<_> = p
+            .iter()
+            .map(|p| (p.kind, p.free, p.hand.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Door, true, false),
+                (Door, false, false),
+                (Ladder, false, false),
+                (Fog, true, false),
+                (Door, false, true),
+            ]
+        );
+        // A mark on the open land is no passage at all.
+        assert!(
+            of_block("m60_42_36_00", &layout, &WorldMapper::new(Vec::new()))
+                .iter()
+                .all(|p| p.entity != 30121150)
+        );
+    }
+
+    #[test]
+    fn the_hand_table_names_each_passage_once_with_a_flag_and_a_line() {
+        let ids: HashSet<u32> = HAND.iter().map(|h| h.entity).collect();
+        assert_eq!(ids.len(), HAND.len());
+        assert!(HAND.iter().all(|h| h.flag > 0 && !h.text.is_empty()));
+        assert!(FREE.iter().all(|f| !ids.contains(&(f.0 as u32))));
+    }
+
+    #[test]
     fn a_legacy_dungeon_is_placed_by_its_conversion_row() {
         let layout = msb::Msb {
             parts: vec![part("AEG099_260_1000", 14001500, [5.0, 1.0, -5.0])],
@@ -297,6 +442,7 @@ mod tests {
             regions: Vec::new(),
             jumps: Vec::new(),
             yaws: Vec::new(),
+            scales: Vec::new(),
             objacts: Vec::new(),
         };
         let none = WorldMapper::new(Vec::new());

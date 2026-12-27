@@ -38,10 +38,12 @@ pub mod emevd;
 pub mod esd;
 pub mod fights;
 pub mod fmg;
+pub mod found_ways;
 pub mod gates;
 pub mod geom;
 pub mod icons;
 pub mod inside;
+pub mod item_gates;
 pub mod legacy_areas;
 pub mod links;
 pub mod merchants;
@@ -59,7 +61,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
-use codex_core::coords::{BlockId, Global, Layer, LegacyConv, MapName, WorldMapper, map_px};
+use codex_core::coords::{
+    BlockId, Global, Layer, LegacyConv, MapName, TILE_SIZE, WorldMapper, map_px,
+};
 use codex_map::archive::{Archive, Entry as ArchiveEntry, find_pem_keys, path_hash};
 use codex_map::mods::ModFiles;
 use codex_map::{Decompress, binder, game::decompress_dcx};
@@ -71,8 +75,10 @@ pub use rewards::Source as EntrySource;
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// Bumped when the file's layout or its contents' rules change.
-pub const FORMAT: u32 = 16;
+/// Bumped when the file's layout or its contents' rules change. (20: what
+/// the 512 m and 1 km blocks place stood 128 m too far east and north. 21: the
+/// plants of [`OUT_OF_REACH`] are left out; 22: 15 more of them.)
+pub const FORMAT: u32 = 22;
 /// [`ItemsFile::texts_from`]: the names come from the game's memory, or from
 /// its text files.
 pub const TEXTS_GAME: &str = "game";
@@ -938,7 +944,15 @@ pub struct Place {
     /// under the land; no map shows it). A walking path leads there.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub inner: Option<[f32; 3]>,
+    /// The map pixel the lists before format 20 gave for it, when that was
+    /// wrong (a 512 m or 1 km block's): a route stop saved there belongs
+    /// here.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub was: Option<[f32; 2]>,
 }
+
+/// How far too far east and north those lists had it, in metres.
+const WAS_OFF: f32 = TILE_SIZE / 2.0;
 
 /// One pickup: its flag, items and places (the first is the main one).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -976,6 +990,10 @@ pub struct ItemEntry {
     /// [`geom`]).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub instance: Option<i32>,
+    /// What blocks it, by id ([`ItemsFile::gates`]), the first to pass
+    /// first. Empty: none found, which does not mean free.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub gates: Vec<String>,
 }
 
 /// The keys of gathered pickups ([`ItemEntry::asset`]): above every event
@@ -997,6 +1015,40 @@ pub fn enemy_lot_flags(lots: &BTreeMap<i32, LotRow>, lot: i32) -> Vec<(i32, u32)
         id += 1;
     }
     out
+}
+
+/// Plants nobody can pick, as map layout and part. No route leads there;
+/// each group has other plants, and every key stays as it was. Each stands
+/// where its map file puts it, and no event moves it.
+const OUT_OF_REACH: &[(&str, &str)] = &[
+    // Two inside a rock, one under a fallen slab.
+    ("m60_43_34_00", "AEG099_720_9088"),
+    ("m60_43_34_00", "AEG099_720_9089"),
+    ("m60_50_40_00", "AEG099_660_9023"),
+    // Under the ground, 4 to 90 m, with no floor near them.
+    ("m60_46_36_00", "AEG099_720_9018"),
+    ("m60_46_36_00", "AEG099_720_9020"),
+    ("m60_44_35_00", "AEG099_720_9025"),
+    ("m60_44_35_00", "AEG099_720_9026"),
+    ("m60_35_50_00", "AEG099_730_9042"),
+    // In the air, 139 m over the sea bed; and far below the whole river.
+    ("m60_42_35_00", "AEG099_680_9010"),
+    ("m12_01_00_00", "AEG099_710_9000"),
+    // Eight crystals in the rock behind the boss's hall of Raya Lucaria
+    // Crystal Tunnel: no wall, no floor and nothing drawn within 10 m, while
+    // the tunnel's other crystals sit on a wall.
+    ("m32_02_00_00", "AEG099_780_9075"),
+    ("m32_02_00_00", "AEG099_780_9076"),
+    ("m32_02_00_00", "AEG099_780_9077"),
+    ("m32_02_00_00", "AEG099_780_9078"),
+    ("m32_02_00_00", "AEG099_780_9079"),
+    ("m32_02_00_00", "AEG099_780_9080"),
+    ("m32_02_00_00", "AEG099_780_9081"),
+    ("m32_02_00_00", "AEG099_780_9082"),
+];
+
+fn out_of_reach(layout: &str, part: &str) -> bool {
+    OUT_OF_REACH.contains(&(layout, part))
 }
 
 /// Whether a key is a gathered pickup's, not an event flag.
@@ -1080,6 +1132,14 @@ pub struct Stats {
     pub treasures_without_part: usize,
     pub treasures_without_lot_row: usize,
     pub treasures_flag_0: usize,
+    /// Treasures whose lot gives nothing, or only goods the game does not
+    /// have.
+    #[serde(default)]
+    pub treasures_without_items: usize,
+    /// Pickups in the rows after a treasure's or an enemy's lot, with a
+    /// flag of their own.
+    #[serde(default)]
+    pub chained_pickups: usize,
     pub enemy_drops: usize,
     pub enemy_drops_without_lot_row: usize,
     pub enemy_drops_flag_0: usize,
@@ -1153,6 +1213,9 @@ pub struct GatherStats {
     pub instance_not_suffix: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_examples: Vec<String>,
+    /// Plants nobody can pick, left out of their group.
+    #[serde(default)]
+    pub out_of_reach: usize,
 }
 
 /// What the event scripts gave (phase B).
@@ -1218,6 +1281,13 @@ pub struct RewardStats {
     /// marker.
     #[serde(default)]
     pub npc_place_unknown: Vec<u32>,
+    /// Gifts of such a character that an event hands over, or leaves, at
+    /// one spot: listed there.
+    #[serde(default)]
+    pub npc_place_given: Vec<u32>,
+    /// Entries that name the item of another reward with the same flag too.
+    #[serde(default)]
+    pub other_items: Vec<u32>,
 }
 
 /// `items.json`.
@@ -1262,6 +1332,10 @@ pub struct ItemsFile {
     #[serde(default)]
     pub areas: Vec<Area>,
     pub entries: Vec<ItemEntry>,
+    /// What blocks items ([`item_gates`]): read by the server against the
+    /// game, shown by the page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<codex_core::itemgates::Gate>,
     /// The merchants and the shops they open (a shop can be opened by
     /// several: its own merchant and the Twin Maiden Husks).
     #[serde(default)]
@@ -1601,6 +1675,12 @@ fn talk_path(block: &str) -> String {
 
 /// The binders that hold the talk scripts of a whole open world.
 const WORLD_TALKS: [&str; 2] = ["m60_00_00_00", "m61_00_00_00"];
+/// The binder of the talk scripts tied to no map: the graces' menu, and
+/// Melina, who comes to whichever grace the player rests at.
+const GRACE_TALKS: &str = "m00_00_00_00";
+/// Melina's talk script and her `NpcParam` row: the game puts her at a
+/// grace itself, so no map layout ties the two.
+const GRACE_TALKERS: [(i32, i32); 1] = [(3000, 21_800_000)];
 
 impl<'a> GameFiles<'a> {
     /// Opens the archives of `game_dir`; a file `mods` has replaces the
@@ -1678,7 +1758,8 @@ impl<'a> GameFiles<'a> {
             .iter()
             .map(|m| m.0.clone())
             .filter(|b| !b.starts_with("m60") && !b.starts_with("m61"))
-            .chain(WORLD_TALKS.map(str::to_string));
+            .chain(WORLD_TALKS.map(str::to_string))
+            .chain([GRACE_TALKS.to_string()]);
         for name in blocks {
             let path = talk_path(&name);
             let h = path_hash(&path);
@@ -1709,6 +1790,12 @@ impl<'a> GameFiles<'a> {
             mods,
             oodle,
         })
+    }
+
+    /// Pass the opened game archives on to another reader on this thread.
+    /// These are the stock files only, without loose mod overrides.
+    pub fn into_archives(self) -> Vec<(&'static str, Archive)> {
+        self.archives.into_inner()
     }
 
     /// A packed file: the mods' if they have it (and `mods`), else Data0's.
@@ -1937,21 +2024,29 @@ pub fn model_number(model: &str) -> Option<i32> {
 /// parts' names say which small block they belong to
 /// (`m60_42_37_00-AEG100_101_1000`), and that holds for them all but a few
 /// large assets reaching over a block's edge.
+///
+/// Like every position in a 256 m block, the result counts from that
+/// block's middle ([`WorldMapper::to_global`]): from -128 m to 128 m.
 pub fn to_level0(block: BlockId, pos: [f32; 3]) -> (BlockId, [f32; 3]) {
     let level = block.index();
     if !matches!(block.area(), 60 | 61) || level == 0 || level > 3 {
         return (block, pos);
     }
     let n = 1u32 << level;
-    let gx = (block.block() as u32 * n) as f32 * 256.0 + n as f32 * 128.0 + pos[0];
-    let gz = (block.region() as u32 * n) as f32 * 256.0 + n as f32 * 128.0 + pos[2];
-    let (bx, bz) = ((gx / 256.0).floor(), (gz / 256.0).floor());
+    // From the middle of the grid's first small block.
+    let middle = |k: u8| (k as u32 * n) as f32 * TILE_SIZE + (n - 1) as f32 * TILE_SIZE / 2.0;
+    let (gx, gz) = (
+        middle(block.block()) + pos[0],
+        middle(block.region()) + pos[2],
+    );
+    let small = |g: f32| (g / TILE_SIZE + 0.5).floor();
+    let (bx, bz) = (small(gx), small(gz));
     if !(0.0..=99.0).contains(&bx) || !(0.0..=99.0).contains(&bz) {
         return (block, pos);
     }
     (
         BlockId::from_parts(block.area(), bx as u8, bz as u8, 0),
-        [gx - bx * 256.0, pos[1], gz - bz * 256.0],
+        [gx - bx * TILE_SIZE, pos[1], gz - bz * TILE_SIZE],
     )
 }
 
@@ -1995,6 +2090,12 @@ struct Builder<'a> {
     gathered_count: u32,
     /// The entry of the nodes that grow back, by block and lot.
     gathered_groups: HashMap<(String, i32), u32>,
+    /// The treasures and enemies whose lot may go on with other pickups.
+    chains: Vec<Chain>,
+    /// Flag → every place an event that names one gives its item.
+    given_at: BTreeMap<u32, Vec<Place>>,
+    /// The flag and row of every reward, for [`Builder::other_items`].
+    same_flag: Vec<(u32, i32)>,
 }
 
 /// Bosses the layout keeps out of the world until their event moves them
@@ -2047,6 +2148,16 @@ const NAMES_NO_PLACE: &str = "the event names no place";
 /// An NPC's gift whose character stands in several places: where it is
 /// given is not known (stage 43).
 const NPC_PLACE_UNKNOWN: &str = "the NPC stands in several places";
+
+/// A treasure's or an enemy's lot, and where it is
+/// ([`Builder::chained_pickups`]).
+struct Chain {
+    lot: i32,
+    kind: Kind,
+    source: EntrySource,
+    who: Option<String>,
+    place: Place,
+}
 
 /// Whether places lie apart: in blocks that are not the same or
 /// neighbours (a character that moves with its quest).
@@ -2179,6 +2290,7 @@ impl Builder<'_> {
                 respawns: false,
                 asset: None,
                 instance: None,
+                gates: Vec::new(),
             },
         );
         true
@@ -2228,6 +2340,92 @@ impl Builder<'_> {
         })
     }
 
+    /// Whether `items(lot)` gives an item the game has (without counting).
+    fn gives_real_item(&self, lot: i32) -> bool {
+        let lots = &self.params.lots;
+        let first_flag = lots.get(&lot).map_or(0, |r| r.flag);
+        (lot..=i32::MAX)
+            .map_while(|id| Some((id, lots.get(&id)?)))
+            .take_while(|(id, r)| *id == lot || r.flag == 0 || r.flag == first_flag)
+            .flat_map(|(_, r)| &r.slots)
+            .any(|s| {
+                s.category != category::LOT_GOODS
+                    || self.params.goods.contains_key(&s.id)
+                    || self.names.item(s.category, s.id).is_some()
+            })
+    }
+
+    /// Notes a treasure or an enemy whose lot the rows after it may go on
+    /// with under flags of their own, for [`Self::chained_pickups`].
+    fn chained(
+        &mut self,
+        lot: i32,
+        kind: Kind,
+        source: EntrySource,
+        who: Option<String>,
+        place: Option<&Place>,
+    ) {
+        if let Some(place) = place {
+            self.chains.push(Chain {
+                lot,
+                kind,
+                source,
+                who,
+                place: place.clone(),
+            });
+        }
+    }
+
+    /// The pickups a treasure or an enemy gives besides its first: the rows
+    /// after its lot with a flag of their own (the chest of the sewing
+    /// needle has the tailoring tools too). Only flags nothing else gives:
+    /// what is listed already stays as it is.
+    fn chained_pickups(&mut self) {
+        let mut new: BTreeSet<u32> = BTreeSet::new();
+        for c in std::mem::take(&mut self.chains) {
+            for (flag, row) in self.pickups(c.lot).into_iter().skip(1) {
+                if self.entries.contains_key(&flag) && !new.contains(&flag)
+                    || !self.gives_real_item(row)
+                {
+                    continue;
+                }
+                new.insert(flag);
+                self.add(
+                    flag,
+                    c.kind,
+                    c.source,
+                    c.who.clone(),
+                    row,
+                    Some(c.place.clone()),
+                );
+                self.unplaced.remove(&flag);
+                self.unplaced_awards.remove(&flag);
+            }
+        }
+        self.stats.chained_pickups = new.len();
+    }
+
+    /// The items of rewards that share a listed pickup's flag but give
+    /// something else (Hyetta's seal, and the stone she drops when killed):
+    /// the player gets one or the other, and the entry names both.
+    fn other_items(&mut self) {
+        for (flag, row) in std::mem::take(&mut self.same_flag) {
+            if self.entries.get(&flag).is_none_or(|e| e.lot == row) || self.gives_only_unused(row) {
+                continue;
+            }
+            let items = self.items(row);
+            let Some(e) = self.entries.get_mut(&flag) else {
+                continue;
+            };
+            for i in items {
+                if !e.items.iter().any(|x| x.name == i.name) {
+                    e.items.push(i);
+                    self.stats.rewards.other_items.push(flag);
+                }
+            }
+        }
+    }
+
     /// Whether `items(lot)` gives anything (without counting).
     fn has_items(&self, lot: i32) -> bool {
         let first_flag = self.params.lots.get(&lot).map_or(0, |r| r.flag);
@@ -2248,7 +2446,7 @@ impl Builder<'_> {
     }
 
     fn place(&mut self, block: BlockId, pos: [f32; 3]) -> Option<Place> {
-        let (block, pos) = to_level0(block, pos);
+        let (placed_in, (block, pos)) = (block, to_level0(block, pos));
         let short = short_block(block);
         let global = self.mapper.to_global(block, pos);
         let layer = Layer::of(block, global.as_ref());
@@ -2262,6 +2460,7 @@ impl Builder<'_> {
                 h: None,
                 dungeon: Some(short),
                 inner: global.as_ref().and_then(inside::inner),
+                was: None,
             });
         }
         let placed = global.and_then(|g| {
@@ -2278,6 +2477,7 @@ impl Builder<'_> {
                 h: Some(round1(h)),
                 dungeon: None,
                 inner: None,
+                was: (block != placed_in).then(|| [round1(x + WAS_OFF), round1(y - WAS_OFF)]),
             }),
             None => {
                 *self.stats.unmapped_places.entry(short).or_default() += 1;
@@ -2331,6 +2531,7 @@ impl Builder<'_> {
                 respawns: false,
                 asset: None,
                 instance: None,
+                gates: Vec::new(),
             },
         );
         added
@@ -2363,8 +2564,16 @@ impl Builder<'_> {
                 continue;
             }
             let flag = row.flag;
+            // A treasure left over from the development, with nothing or an
+            // item the game does not have: it must not take the flag from
+            // the real one (the Meteorite Staff's).
+            if !self.gives_real_item(t.lot) {
+                self.stats.treasures_without_items += 1;
+                continue;
+            }
             let place = self.place(block, part.pos);
             let kind = kind_of(&t.name, part.model());
+            self.chained(t.lot, kind, EntrySource::Treasure, None, place.as_ref());
             self.add(flag, kind, EntrySource::Treasure, None, t.lot, place);
         }
         for part in msb.parts.iter().filter(|p| p.kind == msb::PART_ENEMY) {
@@ -2386,6 +2595,13 @@ impl Builder<'_> {
             let flag = row.flag;
             let place = self.place(block, part.pos);
             let who = self.who(part.npc_param);
+            self.chained(
+                lot,
+                Kind::Enemy,
+                EntrySource::Enemy,
+                who.clone(),
+                place.as_ref(),
+            );
             self.add(flag, Kind::Enemy, EntrySource::Enemy, who, lot, place);
         }
         // One-time drops of the enemy table: rows with a flag of their own
@@ -2484,7 +2700,9 @@ impl Builder<'_> {
             // per dungeon, so a group would show one spot of many (the
             // forges' Gas Stones, the gaols' Frozen Maggots).
             let grouped = !ap.limited && place.dungeon.is_none();
+            let left_out = out_of_reach(name, &part.name);
             let g = &mut self.stats.gathering;
+            g.out_of_reach += usize::from(left_out);
             if ap.limited {
                 g.limited += 1;
                 for i in &items {
@@ -2492,7 +2710,9 @@ impl Builder<'_> {
                 }
             } else {
                 g.respawning += 1;
-                if !grouped {
+                if !grouped && left_out {
+                    // No entry; its key stays taken below.
+                } else if !grouped {
                     g.respawning_entries += 1;
                     g.respawning_inside += 1;
                     for i in &items {
@@ -2507,24 +2727,32 @@ impl Builder<'_> {
                     g.respawning_entries += 1;
                 }
             }
-            if grouped {
-                let group = (place.block.clone(), ap.lot);
-                if let Some(&key) = self.gathered_groups.get(&group) {
-                    self.add(
-                        key,
-                        Kind::Gathered,
-                        EntrySource::Gathering,
-                        None,
-                        ap.lot,
-                        Some(place),
-                    );
-                    continue;
-                }
+            let group = grouped.then(|| (place.block.clone(), ap.lot));
+            let known = (group.as_ref()).and_then(|g| self.gathered_groups.get(g).copied());
+            // A plant left out takes its key all the same: the others keep
+            // theirs, and what players marked with them.
+            let key = known.unwrap_or_else(|| {
                 let key = GATHERED_KEYS.saturating_add(self.gathered_count);
-                self.gathered_groups.insert(group, key);
+                self.gathered_count += 1;
+                if let Some(g) = group {
+                    self.gathered_groups.insert(g, key);
+                }
+                key
+            });
+            if left_out {
+                continue;
             }
-            let key = GATHERED_KEYS.saturating_add(self.gathered_count);
-            self.gathered_count += 1;
+            if known.is_some() && self.entries.contains_key(&key) {
+                self.add(
+                    key,
+                    Kind::Gathered,
+                    EntrySource::Gathering,
+                    None,
+                    ap.lot,
+                    Some(place),
+                );
+                continue;
+            }
             self.add_new(
                 key,
                 Kind::Gathered,
@@ -2627,6 +2855,7 @@ impl Builder<'_> {
     fn talk_lots(&mut self, talks: &[merchants::Talk]) {
         for talk in talks.iter().filter(|t| !t.lots.is_empty()) {
             let Some(parts) = self.talkers.get(&talk.id).cloned() else {
+                self.grace_lots(talk);
                 continue;
             };
             let mut places = Vec::new();
@@ -2671,6 +2900,32 @@ impl Builder<'_> {
                         e.who = who.clone();
                     }
                 }
+            }
+        }
+    }
+
+    /// What someone gives at whichever grace the player rests (Melina's
+    /// whistle and medallion): listed without a place.
+    fn grace_lots(&mut self, talk: &merchants::Talk) {
+        let Some(&(_, npc)) = GRACE_TALKERS.iter().find(|g| g.0 == talk.id) else {
+            return;
+        };
+        let who = self.who(npc);
+        for &lot in &talk.lots {
+            for (flag, row) in self.pickups(lot) {
+                if flag == 0 || self.entries.contains_key(&flag) || !self.gives_real_item(row) {
+                    continue;
+                }
+                self.unplaced.entry(flag).or_insert(NAMES_NO_PLACE);
+                self.unplaced_awards
+                    .entry(flag)
+                    .or_insert_with(|| UnplacedAward {
+                        row,
+                        source: EntrySource::Npc,
+                        who: who.clone(),
+                        block: "common".to_string(),
+                        map: None,
+                    });
             }
         }
     }
@@ -2916,7 +3171,31 @@ impl Builder<'_> {
                 .filter(|p| p.x.is_some() || p.dungeon.is_some())
                 .cloned()
                 .collect();
-            if !npcs || !spread(&placed) {
+            if !npcs {
+                continue;
+            }
+            // Where the events hand it over or leave it, when they name one
+            // spot (Thops's body in the Academy, not where he stands before).
+            let given = self.given_at.get(&flag).filter(|g| !g.is_empty());
+            let all: Vec<Place> = placed
+                .iter()
+                .chain(given.into_iter().flatten())
+                .cloned()
+                .collect();
+            if !spread(&all) {
+                continue;
+            }
+            if let Some(given) = given
+                && !spread(given)
+            {
+                let given = given.clone();
+                if let Some(e) = self.entries.get_mut(&flag) {
+                    e.places = given;
+                }
+                self.stats.rewards.npc_place_given.push(flag);
+                continue;
+            }
+            if !spread(&placed) {
                 continue;
             }
             let maps: BTreeSet<Option<MapName>> = placed
@@ -2944,6 +3223,7 @@ impl Builder<'_> {
                     h: None,
                     dungeon: None,
                     inner: None,
+                    was: None,
                 }];
             }
             self.stats.rewards.npc_place_unknown.push(flag);
@@ -2965,6 +3245,7 @@ impl Builder<'_> {
                 h: None,
                 dungeon: None,
                 inner: None,
+                was: None,
             };
             let mut who = a.who;
             // A boss's reward whose event names no boss, in a block with
@@ -3130,11 +3411,21 @@ impl Builder<'_> {
                 EntrySource::Treasure => Kind::Ground,
                 _ => Kind::Reward,
             };
+            let by_event = r.at != Where::Nowhere;
             for (flag, row) in pickups {
                 self.stats.rewards.pickups += 1;
                 if flag == 0 {
                     self.stats.rewards.pickups_flag_0 += 1;
                     continue;
+                }
+                self.same_flag.push((flag, row));
+                if by_event {
+                    let at = self.given_at.entry(flag).or_default();
+                    for p in &places {
+                        if !at.contains(p) {
+                            at.push(p.clone());
+                        }
+                    }
                 }
                 if self.phase_a.contains(&flag) {
                     // The treasure or enemy drop stays.
@@ -3359,6 +3650,9 @@ pub fn build(
         flag_talks: HashMap::new(),
         gathered_count: 0,
         gathered_groups: HashMap::new(),
+        chains: Vec::new(),
+        given_at: BTreeMap::new(),
+        same_flag: Vec::new(),
     };
     // The event scripts first: the rewards say which entities to keep
     // from the map layouts.
@@ -3461,7 +3755,9 @@ pub fn build(
     b.phase_a = b.entries.keys().copied().collect();
     b.rewards(&scan);
     b.talk_lots(&talks);
+    b.chained_pickups();
     b.list_without_place();
+    b.other_items();
     b.npc_places_unknown();
     let (merchants, shops) = b.merchants(&talks);
     drop(talks);
@@ -3502,6 +3798,8 @@ pub fn build(
             b.stats.entries_without_items += 1;
             continue;
         }
+        let mut e = e;
+        e.gates = item_gates::of(&e);
         entries.push(e);
     }
     // The areas: blocks with a layout of their own whose entries lie on a
@@ -3603,6 +3901,7 @@ pub fn build(
         graces_inside: std::mem::take(&mut b.bonfires),
         areas,
         entries,
+        gates: item_gates::table(),
         merchants,
         shops,
         stats: b.stats,

@@ -127,6 +127,9 @@ pub struct Msb {
     /// Each part's turn about the vertical (degrees; `parts`' order):
     /// stage 57's doors lie across their local z.
     pub yaws: Vec<f32>,
+    /// Each part's scale along its local x, y, z (`+0x38`), by the parts'
+    /// order (stage 57b: a fog wall's model is scaled to the doorway).
+    pub scales: Vec<[f32; 3]>,
     /// The ObjAct entries: an asset the player acts on (a door, a lever,
     /// a chest), its `ObjActParam` row and its flag.
     pub objacts: Vec<ObjAct>,
@@ -359,6 +362,13 @@ pub fn parse(b: &[u8]) -> Result<Msb> {
                 msb.yaws = entries
                     .iter()
                     .map(|&o| f32_at(b, o + 0x30).unwrap_or(0.0))
+                    .collect();
+                msb.scales = entries
+                    .iter()
+                    .map(|&o| {
+                        let f = |k: usize| f32_at(b, o + 0x38 + 4 * k).unwrap_or(1.0);
+                        [f(0), f(1), f(2)]
+                    })
                     .collect();
                 msb.parts = entries
                     .into_iter()

@@ -73,7 +73,7 @@ const lbKm = (m) => (m == null ? DASH : `${(m / 1000).toFixed(1)} km`);
 const lbPct = (v) => (v == null ? DASH : `${v.toFixed(1)}%`);
 const lbDay = (t) => new Date(t).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const lbDate = (t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-const lbClock = (t) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+const lbClock = clockText;
 const lbWhen = (t) => `${lbDate(t)}, ${lbClock(t)}`;
 function lbGlyph(kind, cls = "lb-glyph") {
   const k = LB_KINDS[kind] || LB_KINDS.map;

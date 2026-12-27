@@ -115,6 +115,13 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Another character may be loaded: the unloaded tiles' last state is
+    /// not theirs.
+    pub fn forget(&mut self) {
+        self.table = None;
+        self.misses = 0;
+    }
+
     /// Whether the last read had the unloaded tiles' table too: only then
     /// is every listed pickup's state known.
     pub fn complete(&self) -> bool {

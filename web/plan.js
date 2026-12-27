@@ -64,23 +64,24 @@ async function fetchData() {
   render();
 }
 
-function toast(text) {
+function toast(text, ms = 5000) {
   const el = $("toast");
   el.textContent = text;
   el.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { el.hidden = true; }, 5000);
+  toast.timer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
 const activeRoute = () => plan.data.routes.find((r) => r.id === plan.data.active) || null;
 
 // Sends a changed copy of route `r` with the rev it was based on; the
 // saved route replaces it. A conflict (another device changed it) reloads
-// instead and gives null.
-async function putRoute(r, copy) {
+// instead and gives null. `byHand`: the player moved a waypoint, so the one
+// that comes first by it is walked to first, as after "Make next".
+async function putRoute(r, copy, byHand = false) {
   try {
     const saved = await api("PUT", `/api/routes/${r.id}`, {
-      rev: r.rev, name: copy.name, radius_m: copy.radius_m, waypoints: copy.waypoints,
+      rev: r.rev, name: copy.name, radius_m: copy.radius_m, waypoints: copy.waypoints, by_hand: byHand,
     });
     plan.data.routes = plan.data.routes.map((x) => (x.id === saved.id ? saved : x));
     render();
@@ -93,13 +94,13 @@ async function putRoute(r, copy) {
 }
 
 // Changes the active route: `mutate` edits a copy.
-function editRoute(mutate) {
+function editRoute(mutate, byHand = false) {
   return enqueue(async () => {
     const r = activeRoute();
     if (!r) return;
     const copy = structuredClone(r);
     mutate(copy);
-    await putRoute(r, copy);
+    await putRoute(r, copy, byHand);
   });
 }
 
@@ -132,7 +133,162 @@ function waypointFrom(src) {
   // and a Site of Grace also by lighting it (its flag).
   if (typeof src.dungeon === "string" && /^m\d\d_\d\d$/.test(src.dungeon)) wp.dungeon = src.dungeon;
   if (Number.isInteger(src.grace) && src.grace > 0) wp.grace = src.grace;
+  // What was put on an item is reached by picking it up (its flags).
+  if (Array.isArray(src.items) && src.items.length) wp.items = src.items;
+  // Its items wait on a quest (stage 72): said on the page and in the game.
+  const need = questNeed(wp);
+  if (need) wp.needs = need.needs;
   return wp;
+}
+
+// --- stops that wait on a quest (stage 72) -------------------------------------
+
+// What the stop `w` waits on (quests.js `stopNeeds`): null for nothing,
+// undefined while the quests or the flags are not known.
+function questNeed(w) {
+  const Q = window.codexQuests;
+  return Q && Q.stopNeeds ? Q.stopNeeds(w) : undefined;
+}
+// Whether it waits: from the quests, else from what the page last wrote.
+function waitsOnQuest(w) {
+  if (w.death) return false;
+  const need = questNeed(w);
+  return need === undefined ? !!w.needs : !!need;
+}
+
+// What blocks its item now (gates.js): null for nothing known.
+function stopGate(w) {
+  return window.codexGates ? window.codexGates.stopGate(w) : null;
+}
+// Whether it goes last in an order: it waits on a quest or is locked. What
+// an enemy drops, or what is there at night, is worth the walk.
+function waitsLast(w) {
+  return waitsOnQuest(w) || !!stopGate(w)?.lock;
+}
+// "2 wait on a quest", "1 is locked", or both.
+function lastWhy(list) {
+  const q = list.filter((w) => waitsOnQuest(w)).length;
+  const l = list.length - q;
+  return [q && `${q} wait${q === 1 ? "s" : ""} on a quest`, l && `${l} ${l === 1 ? "is" : "are"} locked`]
+    .filter(Boolean).join(" and ");
+}
+
+// The route followed keeps `needs` on its stops in step with the quest
+// flags, so that the game's banner (which cannot read the quests) says
+// it: written when a stop starts to wait, cleared when its step is
+// reached. Every open page works out the same, so they agree.
+let needsWriting = null;
+function syncNeeds() {
+  const r = activeRoute();
+  if (!r) return;
+  // Not known (yet): what was written stays.
+  const want = (w) => {
+    const need = w.death ? null : questNeed(w);
+    return need === undefined ? w.needs || "" : need ? need.needs : "";
+  };
+  const diff = r.waypoints.filter((w) => want(w) !== (w.needs || ""));
+  if (!diff.length) return;
+  const key = `${r.id}:${r.rev}:${diff.map((w) => `${w.id}=${want(w)}`).join()}`;
+  if (needsWriting === key) return;
+  needsWriting = key;
+  // Quietly: two pages writing the same at once is no conflict to report.
+  enqueue(async () => {
+    const now = activeRoute();
+    if (!now || now.id !== r.id) return;
+    const copy = structuredClone(now);
+    for (const w of copy.waypoints) {
+      const n = want(w);
+      if (n) w.needs = n;
+      else delete w.needs;
+    }
+    try {
+      const saved = await api("PUT", `/api/routes/${now.id}`, {
+        rev: now.rev, name: copy.name, radius_m: copy.radius_m, waypoints: copy.waypoints,
+      });
+      plan.data.routes = plan.data.routes.map((x) => (x.id === saved.id ? saved : x));
+    } catch {
+      await fetchData();
+      return;
+    }
+    render();
+  }).then(() => { if (needsWriting === key) needsWriting = null; });
+}
+// Called by quests.js when the flags or the quests change.
+function questStopsChanged() {
+  syncNeeds();
+  if (plan.dragging || !activeRoute()) return; // redrawn on drag end
+  if (typingInPanel()) plan.panelStale = true; // once the field is left
+  else renderPanel();
+}
+
+// "Make the quest my route": the quest tracker's steps still ahead, each
+// where "Go here" would lead, as the route followed now. The route made
+// for that questline before (its `quest`, the line's id) is used again:
+// its waypoints still ahead become the steps ahead now, those reached
+// (and the place of the last death) stay. Otherwise a new route, named after the quest.
+function questAsRoute(need) {
+  const Q = window.codexQuests;
+  const spots = Q && Q.stepsAhead ? Q.stepsAhead(need.line) : [];
+  if (!spots.length) {
+    toast(`No step of ${need.quest} ahead has a place on the map.`);
+    return;
+  }
+  const was = activeRoute();
+  enqueue(async () => {
+    const mine = plan.data.routes.find((x) => x.quest === need.line.id);
+    let r;
+    if (mine) {
+      if (plan.data.active !== mine.id) await api("POST", "/api/active", { route: mine.id });
+      await fetchData();
+      r = activeRoute();
+    } else {
+      const names = new Set(plan.data.routes.map((x) => x.name));
+      let name = need.quest.slice(0, 80);
+      for (let n = 2; names.has(name); n++) name = `${need.quest.slice(0, 74)} ${n}`;
+      const made = await api("POST", "/api/routes", { name, quest: need.line.id });
+      await api("POST", "/api/active", { route: made.id });
+      await fetchData();
+      r = activeRoute();
+    }
+    if (!r) return;
+    const copy = structuredClone(r);
+    // The place of the last death stays, as do the waypoints reached.
+    copy.waypoints = [...r.waypoints.filter((w) => w.death || doneOf(r, w)), ...spots.map((s) => waypointFrom(s))];
+    const saved = await putRoute(r, copy);
+    if (!saved) return;
+    const kept = was && was.id !== saved.id ? `; “${was.name}” is kept with its stop` : "";
+    toast(mine ? `Following “${saved.name}” again, with the steps ahead now${kept}.` : `Following “${saved.name}” now${kept}.`);
+  });
+}
+
+// The line under a stop that waits on a quest: what it waits on, then
+// "Make the quest my route" (not when out of reach) and "Skip this stop".
+function questRow(r, w, need, which) {
+  const box = el("div", { class: `wp-quest${need && need.lost ? " lost" : ""}` });
+  box.append(el("span", { class: "wp-quest-text",
+    textContent: need ? need.text : `Needs ${w.needs}` }));
+  const buttons = el("span", { class: "wp-quest-buttons" });
+  if (need && !need.lost) {
+    buttons.append(el("button", { class: "small wp-quest-route", type: "button", textContent: "Make the quest my route",
+      "aria-label": `Make ${need.quest} your route`, onclick: () => questAsRoute(need) }));
+  }
+  buttons.append(el("button", { class: "small wp-quest-skip", type: "button", textContent: "Skip this stop",
+    "aria-label": `Skip ${which}`, onclick: () => progress({ action: "skip", waypoint: w.id }) }));
+  box.append(buttons);
+  return box;
+}
+
+// The line under a stop something blocks: what opens it, or how to get it
+// (gates.js `line`: not where the tag says it all).
+function gateRow(w, g, which) {
+  const box = el("div", { class: `wp-quest wp-block wp-block-${g.kind}`, "data-gate": g.gate },
+    el("span", { class: "wp-quest-text", textContent: g.text }));
+  if (g.lock) {
+    box.append(el("span", { class: "wp-quest-buttons" },
+      el("button", { class: "small wp-quest-skip", type: "button", textContent: "Skip this stop",
+        "aria-label": `Skip ${which}`, onclick: () => progress({ action: "skip", waypoint: w.id }) })));
+  }
+  return box;
 }
 
 // Adds the waypoint `wp` ({name, x, y, map}) to the route followed (a
@@ -154,11 +310,32 @@ async function putWaypoint(r, point, { now = false, quiet = false } = {}) {
   let at = now && r.next !== null && r.next !== undefined ? r.next : copy.waypoints.length;
   // Stage 53: a single new waypoint goes where it adds the least walking
   // (unless the route setting says at the end, or it is "Go here").
-  const best = now ? null : await bestSlot(r, point);
+  // Stage 72: a stop that waits on a quest goes last (its stops stay
+  // last), any other before those.
+  const waits = !now && waitsLast(point);
+  const best = now || waits ? null : await bestSlot(r, point);
   if (best && best.at !== null) at = best.at;
+  if (!now && !waits) at = Math.min(at, questTail(r));
   copy.waypoints.splice(at, 0, point);
-  const saved = await putRoute(r, copy);
+  let saved = await putRoute(r, copy);
   if (!saved) return;
+  // Stage 62: the legs it changes that travel, marked as "Best order"
+  // marks them (the new waypoint has its id now).
+  if (best?.at != null && (best.travel_in || best.travel_on || best.travel_later.length)) {
+    const marked = structuredClone(saved);
+    const ws = marked.waypoints;
+    const mark = (w, via, before) => {
+      if (!w || !via) return;
+      w.travel = { grace: via.grace, foot_m: Math.round(via.foot_m), after: before ? before.id : 0 };
+      if (via.unlocks?.length) w.travel.unlocks = via.unlocks.map((i) => ws[best.positions[i]].id);
+    };
+    mark(ws[at], best.travel_in, ws[at - 1]);
+    mark(ws[at + 1], best.travel_on, ws[at]);
+    for (const [dest, via] of best.travel_later) {
+      mark(ws[dest], via, ws[dest - 1]);
+    }
+    saved = (await putRoute(saved, marked)) || saved;
+  }
   if (best) {
     const text = slotText(saved, at, point, best);
     // Map clicks (quiet) say where only when it is not the end, and why
@@ -188,15 +365,28 @@ async function putWaypoint(r, point, { now = false, quiet = false } = {}) {
 // `{ at, moved, reason, added_m, at_end_m }`: `at` an index into the
 // route's waypoints, null to put it at the end.
 plan.slotSaid = new Set();
+// Where the stops still ahead that wait on a quest or are locked begin at the end of
+// route `r` (stage 72): its length when none is there.
+function questTail(r) {
+  let at = r.waypoints.length;
+  while (at > 0 && (doneOf(r, r.waypoints[at - 1]) || waitsLast(r.waypoints[at - 1]))) at--;
+  // Done ones just before them are not part of the tail.
+  while (at < r.waypoints.length && doneOf(r, r.waypoints[at])) at++;
+  return at;
+}
+
 async function bestSlot(r, point) {
   const s = typeof guide === "object" && guide.view ? guide.view.settings : null;
   if (s && s.insert_best === false) return null;
-  const ahead = r.waypoints.map((w, i) => ({ w, i })).filter(({ w }) => !doneOf(r, w));
+  // The stops waiting on a quest at the end (stage 72) stay there.
+  const tail = questTail(r);
+  const ahead = r.waypoints.map((w, i) => ({ w, i })).filter(({ w, i }) => !doneOf(r, w) && i < tail);
   if (!ahead.length) return null;
   const stop = (p) => {
     const o = { map: mapOf(p), x: p.x, y: p.y };
     if (typeof p.h === "number") o.h = p.h;
     if (p.dungeon) o.dungeon = p.dungeon;
+    if (Number.isInteger(p.grace) && p.grace > 0) o.grace = p.grace;
     return o;
   };
   let ans;
@@ -206,13 +396,21 @@ async function bestSlot(r, point) {
       points: ahead.map(({ w }) => stop(w)),
       keep_first: ahead[0].w.death ? 1 : 0,
       insert: stop(point),
+      // The Route setting "Use travel between Sites of Grace" (select.js):
+      // on unless switched off.
+      travel: localStorage.getItem("wayfarers-codex.travel") !== "0",
     });
   } catch (e) {
     return { at: null, moved: false, reason: e.status === 400 ? "too_many" : "no_graph" };
   }
   if (ans.at === null || ans.at === undefined) return { at: null, moved: false, reason: ans.reason || "no_graph" };
-  const at = ans.at < ahead.length ? ahead[ans.at].i : r.waypoints.length;
-  return { at, moved: at < r.waypoints.length, reason: null, added_m: ans.added_m, at_end_m: ans.at_end_m };
+  const at = ans.at < ahead.length ? ahead[ans.at].i : tail;
+  return { at, moved: at < tail, reason: null, added_m: ans.added_m, at_end_m: ans.at_end_m,
+    // The API indexes unfinished stops before insertion. Each later
+    // destination moves one position to the right in the saved route.
+    positions: [...ahead.map(({ i }) => i < at ? i : i + 1), at],
+    travel_later: (ans.travel_later || []).map(([i, via]) => [ahead[i].i + 1, via]),
+    travel_in: ans.travel_in || null, travel_on: ans.travel_on || null };
 }
 
 // "Added “X” as waypoint 4 of 9, between “A” and “B”", or why it went to
@@ -231,13 +429,35 @@ function slotText(r, at, point, best) {
   const next = i + 1 < r.waypoints.length ? i + 1 : null;
   const no = `waypoint ${wpNo(r, i)} of ${wpCount(r)}`;
   const Cap = what[0].toUpperCase() + what.slice(1);
-  if (next === null) return `Added ${what} as ${no}, at the end: the least walking there.`;
+  if (next === null) return `Added ${what} as ${no}, at the end: the least ${best.travel_in ? "walking and travel" : "walking"} there.`;
   const after = prev !== undefined ? name(prev) : plan.player && plan.player.live ? "where you are" : null;
   return after ? `Added ${what} as ${no}, between ${after} and ${name(next)}.`
     : `${Cap} is ${no}, before ${name(next)}.`;
 }
 
 // --- new route, or go on with a walked one ---------------------------------------------
+
+// Where in the route the stop is that is walked to now: the guide's
+// target. That is the route's next one, or a later one beside the player
+// the guide takes first, as long as the stop it was taken before
+// (`before`) is still the route's next. The route's order stays.
+function walkedTo(r) {
+  if (!r || r.next === null || r.next === undefined) return null;
+  const t = typeof guide === "object" && guide.view && guide.view.target;
+  if (!t || !t.before || t.route !== r.id || r.waypoints[r.next]?.id !== t.before) return r.next;
+  const at = r.waypoints.findIndex((w) => w.id === t.waypoint);
+  return at >= 0 && !doneOf(r, r.waypoints[at]) ? at : r.next;
+}
+
+// Whether that is another stop than the one drawn as the next.
+function walkedToChanged() {
+  const r = activeRoute();
+  const at = walkedTo(r);
+  const now = at === null ? "" : `${r.id}/${r.waypoints[at].id}`;
+  const changed = now !== plan.walkedTo;
+  plan.walkedTo = now;
+  return changed;
+}
 
 // Walked to its end: it has waypoints and none is left.
 const isWalked = (r) => !!r && r.waypoints.length > 0 && (r.next === null || r.next === undefined);
@@ -329,7 +549,7 @@ function routeButtons(wp, cls = "spot") {
     el("button", { class: `${cls}-add`, textContent: "Add to route", onclick: add }));
   if (!at) return buttons;
   return el("div", { class: "wp-here" },
-    el("p", { class: "wp-here-line", textContent: `${at.w.death ? "The place you died, on" : `Waypoint ${wpNo(at.r, at.i)} of`} your route${at.i === at.r.next ? ": the next one" : ""}` }),
+    el("p", { class: "wp-here-line", textContent: `${at.w.death ? "The place you died, on" : `Waypoint ${wpNo(at.r, at.i)} of`} your route${at.i === walkedTo(at.r) ? ": the next one" : ""}` }),
     ...waypointActions(at.r, at.i, false),
     buttons);
 }
@@ -344,7 +564,7 @@ function waypointAt(p) {
   const here = r.waypoints.map((w, i) => ({ w, i }))
     .filter(({ w }) => !isHidden(r, w) && mapOf(w) === pm && Math.abs(w.x - p.x) <= 0.5 && Math.abs(w.y - p.y) <= 0.5);
   if (!here.length) return null;
-  const pick = here.find(({ i }) => i === r.next) || here[0];
+  const pick = here.find(({ i }) => i === walkedTo(r)) || here[0];
   return { r, ...pick };
 }
 
@@ -358,7 +578,7 @@ function waypointActions(r, i, withNext = true) {
   const move = (by) => moveWaypoint(r, id, by);
   return [
     el("div", { class: "row buttons wp-actions" },
-      el("button", { class: "small wp-pop-next", textContent: "Make next", hidden: !withNext || i === r.next,
+      el("button", { class: "small wp-pop-next", textContent: "Make next", hidden: !withNext || i === walkedTo(r),
         onclick: act(() => progress({ action: "set_next", waypoint: id })) }),
       el("button", { class: "small wp-pop-up", textContent: "↑ Earlier", disabled: w === first, onclick: act(() => move(-1)) }),
       el("button", { class: "small wp-pop-down", textContent: "↓ Later", disabled: w === last, onclick: act(() => move(1)) })),
@@ -427,7 +647,7 @@ function moveWaypoint(r, id, by) {
     const [x] = c.waypoints.splice(k, 1);
     const o = c.waypoints.findIndex((v) => v.id === other);
     c.waypoints.splice(o + (by > 0 ? 1 : 0), 0, x);
-  });
+  }, true);
 }
 const mapOf = (p) => p.map || "overworld";
 const onShown = (p) => mapOf(p) === shownMap;
@@ -465,11 +685,16 @@ const routeLine = L.polyline([], {
 const CROW = { color: "#f6f0e0", weight: 1.5, opacity: 0.5, dashArray: "3 9", className: "crow-line" };
 const CROW_TITLE = "As the crow flies: the straight line to the waypoint, not a way to walk.";
 const NO_PATH = "no walking path: find your own way";
+// The path only leads near a stop no way onto whose floor is known
+// (`no_way_in`, finding 23): its end is no place to go to.
+const NO_WAY_IN = "no way in is known";
+const NO_WAY_IN_TITLE = "No way onto the waypoint's floor is known from here: the path only leads to the nearest ground beside, over or under it.";
+const NO_WAY_IN_DOOR = "No way in is known from here: the way goes through a door that opens only from its other side, and no way round to that side is known.";
 const guideLine = L.polyline([], CROW).bindTooltip(CROW_TITLE, { sticky: true });
 
 function waypointIcon(r, w, i) {
   const d = doneOf(r, w);
-  const state = d ? d.state : i === r.next ? "next" : "pending";
+  const state = d ? d.state : i === walkedTo(r) ? "next" : "pending";
   const size = state === "next" ? 34 : 29;
   return L.divIcon({
     className: `wp wp-${state}${w.death ? " wp-death" : ""}`,
@@ -516,7 +741,7 @@ function drawRoute() {
       draggable: !fixed,
       keyboard: false,
       title: fixed ? `${wpTitle(r, i)} (stays on ${fixed})` : `${wpTitle(r, i)} (drag to move it)`,
-      zIndexOffset: i === r.next ? 2000 : 1500,
+      zIndexOffset: i === walkedTo(r) ? 2000 : 1500,
     });
     m.on("dragstart", () => { plan.dragging = true; });
     m.on("dragend", () => {
@@ -736,12 +961,15 @@ $("panel").addEventListener("focusout", () => setTimeout(() => {
 }, 0));
 
 function render() {
+  // Before anything is put off: a changed route ends what was said of it.
+  window.codexSelect?.watchRoute();
   if (plan.dragging) return; // redrawn on drag end
   // The question goes when its route is no longer the walked one (walked
   // again or deleted on another device, another chosen).
   if (asking && walkedRoute()?.id !== asking.id) closeAsk();
   plan.panelStale = typingInPanel();
   if (!plan.panelStale) renderPanel();
+  syncNeeds();
   drawRoute();
   drawMarkers();
   const probs = $("problems");
@@ -752,7 +980,7 @@ function render() {
     "Your routes and markers cannot be saved",
     `The mod's data folder (wayfarers_codex, next to wayfarers_codex.dll) cannot be written: ${plan.data.folder_error}`,
     "The game keeps running and the live position works, but changes are lost when the game closes, " +
-      "and the map cannot be built there. Install the mod into a folder you own (the installer does that), " +
+      "and the map cannot be built there. Put the mod's folder into a folder you own, " +
       "not under Program Files or a protected folder, and start the game again.",
   ] : null);
 }
@@ -801,8 +1029,13 @@ function renderPanel() {
     $("wp-empty").textContent = r.waypoints.length
       ? "Walked to its end: “Walk again” brings its waypoints back."
       : "Add your first waypoint to start planning.";
+    const held = rowBox.contains(document.activeElement) ? document.activeElement : null;
     $("waypoints").replaceChildren(...r.waypoints.map((w, i) => waypointRow(r, w, i))
       .filter((_, i) => !isHidden(r, r.waypoints[i])));
+    // The travel hint moves over to the new row, an open offer with it.
+    const at = walkedTo(r);
+    drawRowHint(r, at, at === null ? null : travelHint(r, r.waypoints[at]));
+    if (held?.isConnected) held.focus({ preventScroll: true });
     updateRanges(r, plan.player);
   }
   if (window.codexSelect) window.codexSelect.renderBest();
@@ -812,7 +1045,7 @@ function renderPanel() {
 
 function waypointRow(r, w, i) {
   const d = doneOf(r, w);
-  const state = d ? d.state : i === r.next ? "next" : "pending";
+  const state = d ? d.state : i === walkedTo(r) ? "next" : "pending";
   const shown = shownWaypoints(r);
   const move = (by) => moveWaypoint(r, w.id, by);
   // What the row's labels call it.
@@ -834,13 +1067,21 @@ function waypointRow(r, w, i) {
   });
   if (w.death) mark.innerHTML = DEATH_ICON;
   else mark.textContent = String(wpNo(r, i));
-  return el("li", { class: `wp-row wp-row-${state}${w.death ? " wp-row-death" : ""}`, "data-id": w.id },
+  const travel = d ? null : travelRow(r, i);
+  // Waits on a quest (stage 72): marked, with what to do about it.
+  const need = d || w.death ? null : questNeed(w);
+  const quest = need || (need === undefined && !d && w.needs) ? questRow(r, w, need, which) : null;
+  // Else what blocks its item (gates.js): the first gate still closed.
+  const gate = d || quest ? null : stopGate(w);
+  return el("li", { class: `wp-row wp-row-${state}${w.death ? " wp-row-death" : ""}${quest ? " wp-row-quest" : ""}`, "data-id": w.id },
     el("span", { class: "wp-grip", "aria-hidden": "true" }),
     mark,
     el("div", { class: "wp-info" }, name, el("div", { class: "wp-sub" },
       el("span", { class: "wp-distance" }),
       ...mapTag(r.waypoints, w),
-      ...(state === "pending" ? [] : [el("span", { class: "wp-tag", textContent: state })]))),
+      ...(state === "pending" ? [] : [el("span", { class: "wp-tag", textContent: state })]),
+      ...(quest ? [el("span", { class: "wp-tag wp-tag-quest", textContent: need && need.lost ? "out of reach" : "needs quest" })] : []),
+      ...(gate ? [el("span", { class: `wp-tag wp-tag-gate${gate.lock ? " wp-tag-lock" : ""}`, title: gate.text, textContent: gate.tag })] : []))),
     el("button", { class: "wp-focus", "aria-label": `Show ${which} on the map`,
       onclick: () => { window.codexPanel.map(); flyTo(w); } }),
     el("button", { class: "wp-more", "aria-expanded": "false", "aria-label": `Edit ${which}`,
@@ -859,7 +1100,122 @@ function waypointRow(r, w, i) {
         "aria-label": `Move ${which} down`, onclick: () => move(1) }),
       el("button", { class: "small danger wp-del", textContent: "Remove",
         "aria-label": `Delete ${which}`,
-        onclick: () => editRoute((c) => { c.waypoints = c.waypoints.filter((v) => v.id !== w.id); }) })));
+        onclick: () => editRoute((c) => { c.waypoints = c.waypoints.filter((v) => v.id !== w.id); }) })),
+    ...(travel ? [travel] : []),
+    ...(quest ? [quest] : gate && gate.line ? [gateRow(w, gate, which)] : []));
+}
+
+// The leg to a waypoint "Best order" reaches by travel (stage 60): "Travel
+// to <grace>, then 120 m on foot" under its row; a click offers the
+// grace travel from the page (stage 55, travel.js) when the grace is lit.
+function travelRow(r, i) {
+  const W = window.codexWalk;
+  const leg = W && W.travelLeg(r, i);
+  if (!leg) return null;
+  const box = el("div", { class: "wp-travel" });
+  const T = window.codexTravel;
+  if (!leg.place || !T) {
+    box.append(W.travelText(leg));
+    return box;
+  }
+  const text = el("button", { type: "button", class: "link wp-travel-leg", textContent: W.travelText(leg),
+    title: "Travel to this Site of Grace from the page" });
+  travelOffer(text, box, () => leg);
+  box.append(text);
+  return box;
+}
+
+// Makes `button` open and close the travel offer (travel.js) for the grace
+// `grace()` gives ({ place, lit, name }) at the end of `into`. The offer
+// also goes when another one opens or the travel starts. Gives back what
+// closes it.
+function travelOffer(button, into, grace) {
+  let offer = null;
+  const open = (is) => button.setAttribute("aria-expanded", String(is));
+  const ended = (focused) => {
+    // The focus in what goes moves to what opened it.
+    if (focused) button.focus({ preventScroll: true });
+    offer = null;
+    open(false);
+  };
+  open(false);
+  button.addEventListener("click", () => {
+    const T = window.codexTravel; // (loaded after this file)
+    if (offer) return T.close(offer);
+    const g = grace();
+    if (!g) return;
+    offer = T.row(g.place, g.lit, g.name || "this Site of Grace", ended);
+    if (!offer) {
+      toast(!g.lit ? "Travel is possible once the Site of Grace is lit in the game."
+        : "Travel from the page is switched off or not available (Places tab).");
+      return;
+    }
+    open(true);
+    into.append(offer);
+  });
+  return () => { if (offer) window.codexTravel.close(offer); };
+}
+
+// --- the travel hint as a button (finding 44) ----------------------------------------
+
+// The travel the guide suggests to the stop walked to: { key (stop and
+// grace), text, lead (the route's own travel), place, lit, name, can (a
+// click can offer it) }, or null.
+function travelHint(r, next) {
+  const ft = typeof barTravel === "function" ? barTravel(r, next) : null;
+  if (!ft) return null;
+  const W = window.codexWalk, T = window.codexTravel;
+  const g = W ? W.graceOf(ft.grace) : { place: null, name: null, lit: false };
+  const lead = !!travelLead(r, next);
+  return {
+    key: `${r.id}/${next.id}/${ft.grace}`, lead, place: g.place, lit: g.lit, name: g.name || ft.name,
+    text: lead ? `Travel to ${ft.name || "a Site of Grace"}` : fastTravelText(r, next),
+    can: !!(g.place && g.lit && T && T.ready()),
+  };
+}
+
+// A hint's button, one node for good: the bar is drawn with every position
+// and the list with every change, and an open offer and the focus stay.
+// `set` gives it the hint now; another stop or grace closes the offer.
+function hintButton(cls, into) {
+  let now = null;
+  const button = el("button", { type: "button", class: cls, title: "Travel to this Site of Grace from the page" });
+  const close = travelOffer(button, into, () => now);
+  return { button, set(h) {
+    if (now && (!h || h.key !== now.key)) close();
+    now = h;
+    if (h && button.textContent !== h.text) button.textContent = h.text;
+  } };
+}
+const barHint = hintButton("hud-travel", $("hud-offer"));
+const rowBox = el("div", { class: "wp-travel wp-hint" });
+const rowHint = hintButton("link wp-travel-hint", rowBox);
+rowBox.append(rowHint.button);
+
+// The hint in the bar: a button where it can be clicked, else the text
+// (none for the route's own travel, which the bar's text says).
+function drawBarHint(h) {
+  const box = $("hud-ft");
+  const can = !!h && h.can;
+  barHint.set(can ? h : null);
+  if (can) {
+    if (barHint.button.parentNode !== box) box.replaceChildren(barHint.button);
+  } else box.textContent = h && !h.lead ? h.text : "";
+  box.hidden = !box.textContent;
+}
+
+// The same button in the next stop's row, unless "Best order" gave that
+// row a travel of its own. The list is not drawn anew for it.
+function drawRowHint(r, at, h) {
+  const own = h && window.codexWalk && window.codexWalk.travelLeg(r, at);
+  const id = h && h.can && !own ? String(r.waypoints[at].id) : null;
+  const row = id && [...$("waypoints").children].find((e) => e.dataset.id === id);
+  rowHint.set(row ? h : null);
+  if (!row) { rowBox.remove(); return; }
+  if (rowBox.parentNode === row) return;
+  const held = rowBox.contains(document.activeElement) ? document.activeElement : null;
+  row.querySelector(".wp-tools").after(rowBox);
+  held?.focus({ preventScroll: true });
 }
 
 // Drag a waypoint's grip to move it in the route (stage 40): pointer
@@ -918,7 +1274,7 @@ function waypointRow(r, w, i) {
         const [x] = c.waypoints.splice(k, 1);
         const at = c.waypoints.findIndex((v) => String(v.id) === before);
         c.waypoints.splice(at < 0 ? c.waypoints.length : at, 0, x);
-      });
+      }, true);
     } else render();
   }
   list.addEventListener("pointerdown", (e) => {
@@ -964,7 +1320,7 @@ function updateRanges(r, player) {
     // The next waypoint's leg through a closed way (stage 57): what opens
     // it, under the row.
     let gate = row.querySelector(".wp-gate");
-    const g = r.next !== null && r.next !== undefined && r.waypoints[r.next] === w && player && window.codexWalk
+    const g = r.waypoints[walkedTo(r)] === w && player && window.codexWalk
       ? window.codexWalk.guide(w, player) : null;
     if (g && g.found && (g.blocked || g.shorterClosed)) {
       if (!gate) {
@@ -983,7 +1339,7 @@ $("fit-route").addEventListener("click", () => {
   followBox.checked = false;
   const all = shownWaypoints(r);
   if (!all.length) return;
-  if (!all.some(onShown)) pickMap(mapOf(r.waypoints[r.next] || all[0]));
+  if (!all.some(onShown)) pickMap(mapOf(r.waypoints[walkedTo(r)] || all[0]));
   const points = all.filter(onShown);
   map.invalidateSize({pan:false});
   map.fitBounds(points.map(w => ll(w.x,w.y)), {paddingTopLeft:[48,80], paddingBottomRight:[68,108],maxZoom:1});
@@ -1156,17 +1512,22 @@ function updateGuide() {
   const hud = $("hud");
   const done = doneBar();
   $("hud-close").hidden = !done;
-  const next = r && r.next !== null && r.next !== undefined ? r.waypoints[r.next] : null;
+  const at = walkedTo(r);
+  const next = at !== null ? r.waypoints[at] : null;
   const p = plan.player;
   updateRanges(r, p);
   $("hud-range").hidden = true;
   $("hud-gate").hidden = true;
+  $("hud-walls").hidden = !next;
+  if (!next) $("wall-answer").hidden = true;
   $("hud-kicker").textContent = !next ? "Journey"
-    : next.death ? "Back to where you died" : `Next waypoint · ${wpNo(r, r.next)}/${wpCount(r)}`;
+    : next.death ? "Back to where you died" : `Next waypoint · ${wpNo(r, at)}/${wpCount(r)}`;
+  // The route's own travel still waits: the bar's text leads with it.
+  const lead = typeof travelLead === "function" ? travelLead(r, next) : "";
   // "Fast travel to <grace> (120 m from it)" from the guide (guide.js).
-  const ft = typeof fastTravelText === "function" ? fastTravelText(r, next) : "";
-  $("hud-ft").textContent = ft;
-  $("hud-ft").hidden = !ft;
+  const hint = travelHint(r, next);
+  drawBarHint(hint);
+  drawRowHint(r, at, hint);
   if (!next && !done) {
     hud.hidden = true;
     guideLine.setLatLngs([]);
@@ -1184,10 +1545,10 @@ function updateGuide() {
     if (window.codexWalk) window.codexWalk.draw();
     return;
   }
-  const label = next.death ? wpTitle(r, r.next) : `${wpNo(r, r.next)}/${wpCount(r)} ${wpTitle(r, r.next)}`;
+  const label = next.death ? wpTitle(r, at) : `${wpNo(r, at)}/${wpCount(r)} ${wpTitle(r, at)}`;
   // The bar's heading gives "Next waypoint · 2/4" (stage 40): its text
   // starts with the waypoint's name.
-  const name = wpTitle(r, r.next);
+  const name = wpTitle(r, at);
   const arrow = $("hud-arrow");
   arrow.classList.remove("done", "away");
   // On another map than the player's (or than the shown one, with no
@@ -1196,17 +1557,63 @@ function updateGuide() {
   // The walking path (paths.js): its length left, or why there is none.
   const w = p && window.codexWalk ? window.codexWalk.guide(next, p) : null;
   // A closed way on it (stage 57): what opens it, on a line of its own.
-  if (window.codexWalk) window.codexWalk.gateLine($("hud-gate"), w);
+  if (window.codexWalk && !lead) window.codexWalk.gateLine($("hud-gate"), w);
+  // Before the warp the walk from here does not count: no notes of it
+  // (drops, closed ways, its length), only the travel and the walk after.
+  if (lead) {
+    $("hud-text").textContent = `${name} · ${lead}` + (p && !p.live ? " (from last known position)" : "");
+    $("hud").title = "";
+    if (!p || elsewhere) {
+      arrow.classList.add(elsewhere ? "away" : "done");
+      arrow.style.transform = "";
+    } else {
+      const deg = bearing(p, next);
+      $("hud-range").hidden = false;
+      $("hud-range").textContent = `${fmtDistance(distance(p, next))} ${compass(deg)}`;
+      arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
+    }
+    guideLine.setLatLngs(p && p.name === shownMap && !(w && w.found) ? [ll(p.x, p.y), ll(next.x, next.y)] : []);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
+  // Where the enemy is that drops it: no way, only that and the direction.
+  const look = typeof lookText === "function" ? lookText(r, next) : "";
+  if (look && p && !elsewhere && !p.inside) {
+    const deg = bearing(p, next);
+    $("hud-text").textContent = `${name} · ${look}` + (p.live ? "" : " (from last known position)");
+    $("hud").title = "";
+    $("hud-range").hidden = false;
+    $("hud-range").textContent = `${fmtDistance(distance(p, next))} ${compass(deg)}`;
+    arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
+    guideLine.setLatLngs([]);
+    if (window.codexWalk) window.codexWalk.draw();
+    return;
+  }
   // Through connections between the maps (a lift, a sending gate, a way
   // down): what to take and how far it is after it; the arrow points to
   // the first connection.
   if (w && w.found && w.via.length) {
-    const at = { x: w.via[0].from.at[0], y: w.via[0].from.at[1] };
+    const [x, y] = (w.aboard ? w.via[0].to : w.via[0].from).at;
+    const at = { x, y };
     $("hud-text").textContent = `${p.inside ? `In ${dungeonName(p.inside)} · ` : ""}${name} · ${window.codexWalk.crossText(w)}`
       + (elsewhere ? ` · ${MAP_TITLE[mapOf(next)] || mapOf(next)}` : "")
       + (p.live ? "" : " (from last known position)");
     $("hud").title = "";
     arrow.style.transform = `rotate(${bearing(p, at).toFixed(0)}deg)`;
+    guideLine.setLatLngs([]);
+    window.codexWalk.draw();
+    return;
+  }
+  // On another map, with a closed way or a staged descent before
+  // the first connection. Only point to the end of the walk.
+  if (p && elsewhere && w && w.found && (w.blocked || w.descent)) {
+    $("hud-text").textContent = `${p.inside ? `In ${dungeonName(p.inside)} · ` : ""}${name}`
+      + (w.off ? "" : ` · ${fmtDistance(w.rest)} on foot${window.codexWalk.toClosed(w)}`)
+      + (w.descent && !w.off ? window.codexWalk.noteText(w.notes) : "")
+      + ` · ${MAP_TITLE[mapOf(next)] || mapOf(next)}` + (p.live ? "" : " (from last known position)");
+    $("hud").title = "";
+    const [x, y] = w.blocked?.at || w.notes.at(-1).at;
+    arrow.style.transform = `rotate(${bearing(p, { x, y }).toFixed(0)}deg)`;
     guideLine.setLatLngs([]);
     window.codexWalk.draw();
     return;
@@ -1228,12 +1635,14 @@ function updateGuide() {
     const where = `In ${dungeonName(p.inside)}`;
     let t = `${where} · ${name}`;
     // The walking path ends short of the waypoint: from there on, none.
-    const then = w && w.short ? `, then ${NO_PATH}` : "";
-    if (w && w.short && w.short.past) t += ` · ${NO_PATH}`;
+    const none = w && w.noWayIn ? NO_WAY_IN : NO_PATH;
+    const then = w && w.short ? `, then ${none}` : "";
+    if (w && w.short && w.short.past) t += ` · ${none}`;
     else if (w && w.found && !w.off && w.entrance) {
       t = `${where}: ${fmtDistance(w.rest)} on foot to the entrance of ${w.entrance.name || dungeonName(w.entrance.dungeon)}, the rest is inside${then}`;
     } else if (w && w.found && !w.off) {
-      t = `${where}: ${fmtDistance(w.rest)} to ${label} on foot`;
+      t = w.descent ? `${where} · ${label} · ${fmtDistance(w.rest)} to the descent`
+        : `${where}: ${fmtDistance(w.rest)} to ${label} on foot`;
       // The waypoint is outside: how far the way out is.
       if (w.out) t += ` · ${fmtDistance(w.out.rest)} to the way out`;
       t += window.codexWalk.noteText(w.notes) + then;
@@ -1241,7 +1650,7 @@ function updateGuide() {
     else if (w && w.found === false) t += ` · ${NO_PATH}`;
     else if (w && w.building !== undefined) t += ` · paths ${w.building}%`;
     $("hud-text").textContent = t;
-    $("hud").title = w && w.found === false ? (window.codexWalk.REASON_TEXT[w.reason] || "") : "";
+    $("hud").title = w && w.found === false ? (window.codexWalk.REASON_TEXT[w.reason] || "") : w && w.noWayIn ? NO_WAY_IN_TITLE : "";
     arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
     guideLine.setLatLngs([]);
     if (window.codexWalk) window.codexWalk.draw();
@@ -1251,31 +1660,44 @@ function updateGuide() {
   let walkTitle = "";
   // The walking path ends short of the waypoint (`short`): it is said
   // after the way on foot, and alone once the player is past its end.
-  const then = w && w.short ? `, then ${NO_PATH}` : "";
+  // No way onto its floor known (finding 23): that is what is said.
+  const none = w && w.noWayIn ? NO_WAY_IN : NO_PATH;
+  const then = w && w.short ? `, then ${none}` : "";
   if (w && w.short && w.short.past) {
-    walkText = ` · ${NO_PATH}`;
+    walkText = ` · ${none}`;
+    if (w.noWayIn) walkTitle = NO_WAY_IN_TITLE;
   } else if (w && w.found && !w.off && w.entrance) {
     // Inside a small dungeon no way reaches from out here (stage 50): the
     // path leads to its entrance, the rest is inside.
     const e = w.entrance;
     walkText = ` · ${fmtDistance(w.rest)} on foot to the entrance of ${e.name || dungeonName(e.dungeon)}, the rest is inside${then}`;
     walkTitle = window.codexWalk.entranceText(e);
+  } else if (w && w.found && !w.off && w.blocked && w.noWayIn) {
+    // The path ends at the back of a door that opens from its other side
+    // (finding 23): nothing to do there, no way in is known.
+    walkText = ` · ${fmtDistance(w.rest)} on foot, then ${NO_WAY_IN}`;
+    walkTitle = NO_WAY_IN_DOOR;
+  } else if (w && w.found && !w.off && w.blocked?.kind === "wall") {
+    // A hidden wall still stands on the way (stage 67): the path leads to
+    // it. In spoiler-free mode neither text says that there is one.
+    walkText = ` · ${fmtDistance(w.rest)} on foot`;
+    walkTitle = window.codexWalk.closedSays(w.blocked);
   } else if (w && w.found && !w.off && w.blocked) {
     // The way is closed in the player's world (stage 57): the path leads
     // to the closed door or gate, the line under says what opens it.
     walkText = ` · ${fmtDistance(w.rest)} on foot to a closed way`;
     walkTitle = "The way to the waypoint is closed in your world: the path leads to the closed door or gate.";
   } else if (w && w.found && !w.off) {
-    walkText = ` · ${fmtDistance(w.rest)} on foot`;
+    walkText = ` · ${fmtDistance(w.rest)} ${w.descent ? "to the descent" : "on foot"}`;
     // The waypoint's own floor is not reached (no way known): the path
     // ends on the ground over or under it.
     if (Math.abs(w.endsOff) > 0) {
       walkText += ` (ends ${Math.round(Math.abs(w.endsOff))} m ${w.endsOff > 0 ? "above" : "below"} it)`;
       walkTitle = "No walking path is known to the waypoint's own floor from here: the path ends on the ground over or under it.";
-    }
+    } else if (w.noWayIn) walkTitle = NO_WAY_IN_TITLE;
     // Ladders, lifts and drops that hurt on the way (stage 61).
     walkText += window.codexWalk.noteText(w.notes);
-    const drop = (w.notes || []).find((n) => n.kind === "drop");
+    const drop = (w.notes || []).find((n) => n.kind === "drop" || n.kind === "jump");
     if (drop) walkTitle = (walkTitle ? walkTitle + " " : "") + window.codexWalk.noteTitle(drop) + ".";
     walkText += then;
   } else if (w && w.found === false) {
@@ -1303,7 +1725,8 @@ hooks.position.push((p, last) => {
     ? { name: inside.name, x: inside.x, y: inside.y, live: true, inside: String(p.block || "").slice(0, 6),
       h: p.global ? p.global.y : undefined }
     : last
-      ? { name: last.name, x: last.x, y: last.y, live: !!(p.map && p.map.live && p.status === "tracking") }
+      ? { name: last.name, x: last.x, y: last.y, live: !!(p.map && p.map.live && p.status === "tracking"),
+        h: p.map?.live && p.status === "tracking" ? p.global?.y : undefined, block: p.block }
       : null;
   updateGuide();
 });

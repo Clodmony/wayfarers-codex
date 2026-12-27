@@ -1,14 +1,6 @@
-//! A way as a smooth curve: the corner points of a walking path (or the
-//! straight hops between waypoints) rounded into one line, and that line
-//! measured out in even steps. What is laid along a way in the game (the
-//! grace light's line, `crate::line`) takes its places and directions
-//! from here, so it turns where the way turns.
-//!
-//! The rounding is a centripetal Catmull-Rom spline: it goes through every
-//! point given, has no loops or cusps however unevenly the points are
-//! spaced, and a straight run of points stays straight. Positions are
-//! `[x, height, z]`; lengths are measured on the ground plane, as the
-//! walking paths are.
+//! Distances along a polyline on the ground plane, with positions in
+//! `[x, height, z]`. Walking paths use [`Curve::new`] and keep every
+//! distinct 3D bend. Only the optional spline helpers round corners.
 
 /// Points nearer than this to the one before are left out.
 const SAME: f32 = 0.05;
@@ -101,7 +93,14 @@ pub struct Curve {
 
 impl Curve {
     pub fn new(points: &[[f32; 3]]) -> Curve {
-        let points = distinct(points);
+        // Never join across invalid coordinates or discard a short bend
+        // or vertical transition in a graph-backed walking run.
+        let mut points: Vec<_> = points
+            .iter()
+            .copied()
+            .take_while(|p| p.iter().all(|v| v.is_finite()))
+            .collect();
+        points.dedup();
         let mut along = Vec::with_capacity(points.len());
         let mut s = 0.0;
         for (i, p) in points.iter().enumerate() {
@@ -290,6 +289,14 @@ mod tests {
         ];
         let c = Curve::through(&back, 0.25);
         assert!(c.len() > 58.0 && c.len() < 75.0, "{}", c.len());
+    }
+
+    #[test]
+    fn hard_anchors_keep_short_bends_and_vertical_landings() {
+        let points = [[0., 0., 0.], [0.01, 0., 0.], [0.01, 8., 0.], [0.01, 8., 1.]];
+        let c = Curve::new(&points);
+        assert_eq!(c.points, points);
+        assert_eq!(c.at(0.51), [0.01, 8., 0.5]);
     }
 
     #[test]

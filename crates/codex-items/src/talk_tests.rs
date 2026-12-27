@@ -3,6 +3,7 @@
 //! the areas, and goods the game does not have.
 
 use super::*;
+use crate::emevd::tests::{build as emevd, i};
 use crate::esd::tests::{A, build as esd, flag_is_set, holds_goods, merchant};
 use crate::esd::{BANK_COMMAND, BANK_CONDITIONAL};
 use crate::msb::tests::{P, build as msb};
@@ -636,4 +637,80 @@ fn an_npcs_gift_where_the_character_stands_in_several_places_has_no_marker() {
     let e = g.entries.iter().find(|e| e.flag == 400_033).unwrap();
     assert!(e.places[0].x.is_some());
     assert!(g.stats.rewards.npc_place_unknown.is_empty());
+}
+
+#[test]
+fn a_gift_lies_where_the_one_event_that_gives_it_says() {
+    let mut src = talk_source();
+    let mut p = talk_params();
+    // Kalé stands in two areas and drops his gift when killed; an event
+    // leaves another item under the same flag at one of them.
+    p.npc_map_lots.insert(523_000_010, 100_330);
+    p.lots.insert(100_360, row(400_033, vec![slot(8920, 1, 1)]));
+    src.inner.msbs.0.push((
+        "m30_00_00_00",
+        msb(
+            &[],
+            &[P {
+                entity: 30_000_700,
+                ..talker("c0000_9010", [1.0, 2.0, 3.0], 523_000_010, KALE)
+            }],
+        ),
+    ));
+    let without = build(&src, &p, &talk_names(), &mut |_, _| {}).unwrap();
+    let e = without.entries.iter().find(|e| e.flag == 400_033).unwrap();
+    assert!(!e.has_position());
+    src.inner.scripts.push((
+        "m30_00_00_00",
+        emevd(&[(
+            0,
+            vec![i(2000, 6, &[0, 90005750, 30_000_700, 4350, 100_360], &[])],
+        )]),
+    ));
+    let f = build(&src, &p, &talk_names(), &mut |_, _| {}).unwrap();
+    let e = f.entries.iter().find(|e| e.flag == 400_033).unwrap();
+    assert_eq!(e.source, EntrySource::Enemy);
+    assert_eq!(e.places.len(), 1);
+    assert_eq!(e.places[0].dungeon.as_deref(), Some("m30_00"));
+    assert_eq!(f.stats.rewards.npc_place_given, vec![400_033]);
+    assert!(f.stats.rewards.npc_place_unknown.is_empty());
+    // Both items: the player gets one or the other.
+    assert_eq!(
+        e.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![1190, 8920]
+    );
+    assert_eq!(f.stats.rewards.other_items, vec![400_033]);
+}
+
+#[test]
+fn melinas_gifts_at_a_grace_are_listed_without_a_place() {
+    let mut src = talk_source();
+    let mut p = talk_params();
+    p.lots.insert(100_000, row(60_100, vec![slot(1190, 1, 1)]));
+    p.lots.insert(100_370, row(400_036, vec![slot(8920, 1, 1)]));
+    p.npc_names.insert(21_800_000, 133_600);
+    let gives = esd(&[(
+        1,
+        vec![(BANK_COMMAND, esd::AWARD_LOT, vec![A::Int(100_000)])],
+    )]);
+    src.talks.push((
+        "m00_00_00_00",
+        Ok(bnd4(&[
+            ("t000003000.esd", &gives),
+            // Another script no character carries: not listed.
+            (
+                "t000003001.esd",
+                &esd(&[(
+                    1,
+                    vec![(BANK_COMMAND, esd::AWARD_LOT, vec![A::Int(100_370)])],
+                )]),
+            ),
+        ])),
+    ));
+    let f = build(&src, &p, &talk_names(), &mut |_, _| {}).unwrap();
+    let e = f.entries.iter().find(|e| e.flag == 60_100).unwrap();
+    assert_eq!(e.source, EntrySource::Npc);
+    assert!(e.who.is_some() && !e.has_position());
+    assert!(f.stats.rewards.listed_without_place.contains(&60_100));
+    assert!(!f.entries.iter().any(|e| e.flag == 400_036));
 }

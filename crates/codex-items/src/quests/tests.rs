@@ -347,6 +347,7 @@ fn places() -> PlacesFile {
         graces_inside: Default::default(),
         entries: Vec::new(),
         areas: Vec::new(),
+        gates: Vec::new(),
         merchants: Vec::new(),
         shops: Vec::new(),
         stats: crate::Stats::default(),

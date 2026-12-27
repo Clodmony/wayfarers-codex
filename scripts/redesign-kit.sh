@@ -13,12 +13,12 @@
 #
 # Steps (scripts/redesign-kit/): a page-preview with that data and
 # made-up progress (a route, two markers, items near the walk picked up, a
-# logbook), record.mjs tours the page in a headless brave and records its
+# logbook), record.mjs tours the page in a headless browser and records its
 # answers and 90 s of the event stream, trim.py cuts them down to central
 # Limgrave and ten questlines, build.py makes the site (the page's own
 # files, demo-shim.js standing in for the server, the pictures it needs),
 # check.mjs opens it from disk, checks it and takes the screenshots.
-# Stops only what it started. Needs node, brave, python3 with PIL.
+# Stops only what it started. Needs node, a browser (scripts/page-browser.sh), python3 with PIL.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 K=$ROOT/scripts/redesign-kit
@@ -35,7 +35,8 @@ for f in map/map.json map-underground/map.json map-dlc/map.json items.json detai
   [[ -e $G/$f ]] || die "$G has no $f (a test run's data folder is needed)"
 done
 python3 -c "import PIL" 2> /dev/null || die "python3 needs PIL (python-pillow)"
-command -v brave > /dev/null || die "brave is not installed"
+. "$ROOT/scripts/page-browser.sh"
+[[ -n $PAGE_BROWSER ]] || die "$NO_PAGE_BROWSER"
 curl -s -m 1 "http://127.0.0.1:$PORT/" > /dev/null && die "port $PORT is in use"
 
 cargo build -q -p codex-core --example page-preview --manifest-path "$ROOT/Cargo.toml"
@@ -56,7 +57,8 @@ PY
 echo 3 > "$OUT/deaths.txt"
 
 PREVIEW=""
-trap '[[ -n $PREVIEW ]] && kill "$PREVIEW" 2> /dev/null && wait "$PREVIEW" 2> /dev/null; true' EXIT
+. "$ROOT/scripts/browser-sweep.sh"
+trap 'browser_sweep "$OUT/brave-record" "$OUT/brave-check"; [[ -n $PREVIEW ]] && kill "$PREVIEW" 2> /dev/null && wait "$PREVIEW" 2> /dev/null; true' EXIT
 PREVIEW_LOGBOOK=1 PREVIEW_DEATHS_FILE=$OUT/deaths.txt PREVIEW_ITEMS=$G/items.json PREVIEW_ICONS=$G/icons \
   PREVIEW_DETAILS=$G/details.json PREVIEW_PLACES=$OUT/places PREVIEW_QUESTS=$G/quests.json \
   PREVIEW_PICKED_FILE=$OUT/picked.txt PREVIEW_GRACE=1 PREVIEW_CHARACTER="Demo Wayfarer" \

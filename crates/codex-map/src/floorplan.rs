@@ -2125,6 +2125,9 @@ impl<'a> Ways<'a> {
             let kind = match (j.kind, j.two_way) {
                 ("", true) => "stairs",
                 ("", false) => "drop",
+                (codex_core::fall::JUMP | codex_core::fall::LEDGE | codex_core::fall::GAP, _) => {
+                    "drop"
+                }
                 (k, _) => k,
             };
             pairs.push((kind, j.from, j.to, j.two_way, j.via));

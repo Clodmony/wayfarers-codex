@@ -41,6 +41,8 @@ pub const LOOKAHEAD: usize = 3;
 pub const MAX_ROUTES: usize = 500;
 pub const MAX_WAYPOINTS: usize = 1000;
 pub const MAX_MARKERS: usize = 5000;
+/// Item flags a waypoint may carry.
+pub const MAX_STOP_ITEMS: usize = 32;
 pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_NOTE_CHARS: usize = 1000;
 /// Positions must lie on the map image (10 496 px square, the same for
@@ -77,12 +79,58 @@ pub struct Waypoint {
     /// also reached when that grace is lit while it is the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace: Option<u32>,
+    /// The flags of the items it was put on (stage 71): it is reached when
+    /// they are picked up, not by being near. Empty in older files; those
+    /// stops are known by their spot ([`crate::itemstops`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
     /// The place of the last death (stage 51), put there by the mod: at
     /// most one in all routes, removed once reached, never exported.
     #[serde(default, skip_serializing_if = "is_false")]
     pub death: bool,
+    /// Reached by travel (stage 60): "Best order" found the leg to it
+    /// shortest by travelling to a lit Site of Grace and walking on from
+    /// there. Only for the leg from the waypoint `after`: once the route
+    /// is edited so that another waypoint comes before it, the mark no
+    /// longer fits ([`Waypoint::travel_fits`]) and goes on the next save.
+    /// None in older files; a reader without the field skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub travel: Option<Travel>,
+    /// What the stop waits on (stage 72), written by the page from the
+    /// quest tracker: its items are quest rewards whose step is not
+    /// reached yet ("Sorcerer Thops's quest"). The guide's banner says so
+    /// when it is the target. The page clears it once the step is
+    /// reached; empty in older files and for every other stop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub needs: String,
+}
+
+/// The travel to a grace before a waypoint (stage 60).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Travel {
+    /// The grace's `BonfireWarpParam` row (`g<row>` in `places.json`).
+    pub grace: u32,
+    /// The walk on from the grace to the waypoint, in metres.
+    pub foot_m: f32,
+    /// The id of the waypoint before it when the mark was made; 0: it was
+    /// the route's first.
+    #[serde(default)]
+    pub after: u32,
+    /// Earlier waypoints needed to light the grace and clear any bosses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocks: Vec<u32>,
+}
+
+impl Waypoint {
+    /// Its travel mark, if it still fits the leg from `before` (the
+    /// waypoint before it in the route, `None` for the first).
+    pub fn travel_fits(&self, before: Option<&Waypoint>) -> Option<&Travel> {
+        self.travel
+            .as_ref()
+            .filter(|t| t.after == before.map_or(0, |b| b.id))
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -164,6 +212,11 @@ pub struct RouteFile {
     /// The route was made for a death waypoint alone: it goes with it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub for_death: bool,
+    /// The questline it was made for by the page's "Make the quest my
+    /// route" (stage 72, the line's id in quests.json): the page finds it
+    /// again by this. Empty for every other route and in older files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quest: String,
 }
 
 fn default_radius() -> f32 {
@@ -179,6 +232,14 @@ pub struct RouteEdit {
     #[serde(default = "default_radius")]
     pub radius_m: f32,
     pub waypoints: Vec<Waypoint>,
+    /// The questline it is for (stage 72); left out: kept as it is.
+    #[serde(default)]
+    pub quest: Option<String>,
+    /// The player moved a stop by hand: the one that comes first by it is
+    /// their choice, as by "Make next". Never for an order worked out
+    /// ("Best order", its undo, where a new stop goes).
+    #[serde(default)]
+    pub by_hand: bool,
 }
 
 /// A new route: either just a name, or a whole route file (import).
@@ -193,6 +254,9 @@ pub struct NewRoute {
     pub radius_m: f32,
     #[serde(default)]
     pub waypoints: Vec<Waypoint>,
+    /// The questline it is for (stage 72, [`RouteFile::quest`]).
+    #[serde(default)]
+    pub quest: String,
 }
 
 /// The waypoint the player is on the way to.
@@ -208,6 +272,19 @@ pub struct NextWaypoint {
     /// The waypoints still to visit after it, in the route's order, as
     /// far as they are on the same map (at most [`ONWARD`]).
     pub onward: Vec<Waypoint>,
+    /// A later stop is walked to first ([`Store::set_detour`]): the
+    /// route's own next one it goes before.
+    pub before: Option<u32>,
+}
+
+/// A later stop of a route walked to before the route's own next one.
+#[derive(Clone, Debug, PartialEq)]
+struct Detour {
+    /// The route and the stop.
+    stop: (String, u32),
+    /// The route's own next stop when it was taken: it goes before this
+    /// one, not before whatever comes first later.
+    over: u32,
 }
 
 /// How many waypoints past the next one the guide looks ahead.
@@ -231,6 +308,9 @@ pub struct Route {
     /// Made for a death waypoint alone.
     #[serde(skip_serializing_if = "is_false")]
     pub for_death: bool,
+    /// The questline it was made for ([`RouteFile::quest`]).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quest: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +367,9 @@ pub enum ProgressAction {
     SetNext { waypoint: u32 },
     /// Tick a pending waypoint off by hand, or make a done one pending.
     Toggle { waypoint: u32 },
+    /// Skip a pending waypoint (stage 72: a stop that waits on a quest),
+    /// leaving the others as they are; a done one stays done.
+    Skip { waypoint: u32 },
 }
 
 /// Everything the page shows (`/api/data`).
@@ -362,6 +445,10 @@ fn check_point(what: &str, x: f32, y: f32) -> Result<(), StoreError> {
 /// already in use stay, so progress and other devices keep pointing at the
 /// same waypoints; new ones are above `ids_from` (the highest id the route
 /// had), so a new waypoint never takes over a deleted one's progress.
+/// A travel mark's walk on from the grace is at most this long (the
+/// world map's width, with room).
+const MAX_TRAVEL_FOOT_M: f32 = 20_000.0;
+
 fn clean_route(
     name: &str,
     radius_m: f32,
@@ -404,10 +491,20 @@ fn clean_route(
             return invalid(format!("the grace of {what} has no flag"));
         }
         let mut w = w.clone();
+        w.items.retain(|&f| f != 0);
+        w.items.sort_unstable();
+        w.items.dedup();
+        w.items.truncate(MAX_STOP_ITEMS);
         w.name = clean_text(&format!("the name of {what}"), &w.name, MAX_NAME_CHARS)?;
         w.note = clean_text(&format!("the note of {what}"), &w.note, MAX_NOTE_CHARS)?;
+        w.needs = clean_text(&format!("the quest of {what}"), &w.needs, MAX_NAME_CHARS)?;
         if w.id != 0 && !seen.insert(w.id) {
             w.id = 0;
+        }
+        if w.travel.as_ref().is_some_and(|t| {
+            t.grace == 0 || !t.foot_m.is_finite() || !(0.0..=MAX_TRAVEL_FOOT_M).contains(&t.foot_m)
+        }) {
+            return invalid(format!("the travel of {what} is not a grace and a walk"));
         }
         out.push(w);
     }
@@ -415,6 +512,20 @@ fn clean_route(
     for w in out.iter_mut().filter(|w| w.id == 0) {
         next_id += 1;
         w.id = next_id;
+    }
+    // A travel mark that no longer fits its leg (the route was edited:
+    // reordered, a waypoint deleted or put in before it) goes.
+    let mut earlier = std::collections::HashSet::new();
+    let mut prev = 0;
+    for w in &mut out {
+        if w.travel
+            .as_ref()
+            .is_some_and(|t| t.after != prev || t.unlocks.iter().any(|id| !earlier.contains(id)))
+        {
+            w.travel = None;
+        }
+        earlier.insert(w.id);
+        prev = w.id;
     }
     Ok((name, radius_m, out))
 }
@@ -448,9 +559,23 @@ fn slug(name: &str) -> String {
 struct StoredRoute {
     rev: u64,
     file: RouteFile,
+    /// The stop the player put first ("Make next", or moved there by
+    /// hand): nothing is taken before it ([`StoredRoute::next_is_fixed`]).
+    /// For this session only, never in the file. Kept while the stop is
+    /// done, so a tick taken back leaves all as it was.
+    chosen: Option<u32>,
 }
 
 impl StoredRoute {
+    /// Whether the route's next stop is walked to first whatever lies
+    /// beside the player: the place of the last death, or the player's
+    /// own choice.
+    fn next_is_fixed(&self) -> bool {
+        next_index(&self.file)
+            .map(|i| &self.file.waypoints[i])
+            .is_some_and(|w| w.death || self.chosen == Some(w.id))
+    }
+
     fn view(&self, id: &str, options: RouteOptions) -> Route {
         Route {
             id: id.to_string(),
@@ -466,6 +591,7 @@ impl StoredRoute {
                 Vec::new()
             },
             for_death: self.file.for_death,
+            quest: self.file.quest.clone(),
         }
     }
 }
@@ -476,6 +602,24 @@ fn is_done(file: &RouteFile, id: u32) -> bool {
 
 fn next_index(file: &RouteFile) -> Option<usize> {
     file.waypoints.iter().position(|w| !is_done(file, w.id))
+}
+
+fn next_id(file: &RouteFile) -> Option<u32> {
+    next_index(file).map(|i| file.waypoints[i].id)
+}
+
+/// The next one after the place of a death.
+fn next_own_id(file: &RouteFile) -> Option<u32> {
+    let mut own = file.waypoints.iter().filter(|w| !w.death);
+    own.find(|w| !is_done(file, w.id)).map(|w| w.id)
+}
+
+/// Where the stop of the detour `d` is in the route, while it still goes
+/// before the route's next one.
+fn detour_index(file: &RouteFile, d: &Detour) -> Option<usize> {
+    let next = next_index(file).filter(|&i| file.waypoints[i].id == d.over)?;
+    let at = file.waypoints.iter().position(|w| w.id == d.stop.1)?;
+    (at > next && !is_done(file, d.stop.1)).then_some(at)
 }
 
 /// Walked to its end: it has waypoints and none is left.
@@ -511,12 +655,12 @@ fn drop_passed_death(file: &mut RouteFile) -> bool {
     !gone.is_empty()
 }
 
-/// A waypoint this far under the player's feet is not reached by walking
-/// over it: it lies in a cave under the land, or at a cliff's foot.
-pub const REACH_BELOW_M: f32 = 20.0;
-/// Inside a small dungeon a waypoint is reached on its own floor: its
-/// height within this of the player's.
-pub const REACH_INSIDE_M: f32 = 8.0;
+/// Known-height waypoints use the same vertical tolerance as the
+/// walking graph, both above and below the player.
+pub const REACH_FLOOR_M: f32 = crate::paths::START_HEIGHT_M;
+/// Retained for consumers of the older constant names.
+pub const REACH_BELOW_M: f32 = REACH_FLOOR_M;
+pub const REACH_INSIDE_M: f32 = REACH_FLOOR_M;
 
 /// The player's height for [`Store::observe_at`], and whether the player
 /// is inside a small dungeon (under the map).
@@ -556,10 +700,20 @@ impl Height {
             // click on the map means the land above.
             (true, Some(w), Some(h)) => (w - h).abs() <= REACH_INSIDE_M,
             (true, ..) => false,
-            (false, Some(w), Some(h)) => w >= h - REACH_BELOW_M,
+            (false, Some(w), Some(h)) => (w - h).abs() <= REACH_FLOOR_M,
             (false, ..) => true,
         }
     }
+}
+
+/// Whose save the flags are from: the character, or while it is not known
+/// this one load alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Who {
+    Character(String),
+    Load(u64),
+    #[default]
+    Nobody,
 }
 
 /// Watches the grace of the next waypoint: the waypoint is reached when
@@ -568,11 +722,23 @@ impl Height {
 /// became the next one says nothing: the player may be far from it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraceWatch {
+    who: Who,
     /// The (route, waypoint, flag) last seen unlit.
     unlit: Option<(String, u32, u32)>,
 }
 
 impl GraceWatch {
+    /// Says whose save is looked at from now on: what another character
+    /// left unlit says nothing about this one.
+    pub fn of(&mut self, who: &Who) {
+        if self.who != *who {
+            *self = GraceWatch {
+                who: who.clone(),
+                unlit: None,
+            };
+        }
+    }
+
     /// One look: `next` is [`Store::next_grace`], `lit` whether a flag
     /// is set in the save. True when the waypoint counts as reached.
     pub fn step(&mut self, next: Option<&(String, u32, u32)>, lit: impl Fn(u32) -> bool) -> bool {
@@ -596,53 +762,295 @@ impl GraceWatch {
 /// route still open, lights nothing here.
 pub const GRACE_NEAR_M: f32 = 150.0;
 
+/// Where a waypoint put on items stands (stage 71).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemState {
+    /// No item stop: the distance rule.
+    NotItem,
+    /// No item stop either, and the player was at it while that was not
+    /// known: reached.
+    Passed,
+    /// Whether it is one, or is picked up, is not known now: it waits.
+    Waits,
+    /// Not picked up yet.
+    Left,
+    /// Picked up just now, here.
+    Taken,
+    /// Picked up before it was seen on this route: being at it is enough.
+    Before,
+}
+
+/// What was seen of one waypoint's items.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// They were still there.
+    left: bool,
+    /// The player was near at the last look that saw them there.
+    near: bool,
+    /// The player was at them while their state was not known.
+    visited: bool,
+}
+
+/// Watches the items of the followed route's waypoints: one counts as
+/// picked up when its flags were seen off and are on now, with the player
+/// near now or when they were last off. All of it is about one character:
+/// another one's save, loaded with the route still open, starts anew.
+#[derive(Clone, Debug, Default)]
+pub struct ItemWatch {
+    route: String,
+    who: Who,
+    seen: std::collections::HashMap<u32, Seen>,
+}
+
+impl ItemWatch {
+    /// Says which route and whose save the next looks are about.
+    pub fn of(&mut self, route: &str, who: &Who) {
+        if self.route != route || self.who != *who {
+            *self = ItemWatch {
+                route: route.to_string(),
+                who: who.clone(),
+                seen: Default::default(),
+            };
+        }
+    }
+
+    /// One look at `waypoint`: whether all its flags are on (`None`: not
+    /// known now) and whether the player is near it.
+    pub fn step(&mut self, waypoint: u32, picked: Option<bool>, near: bool) -> ItemState {
+        match picked {
+            None => ItemState::Waits,
+            Some(false) => {
+                self.seen.insert(
+                    waypoint,
+                    Seen {
+                        left: true,
+                        near,
+                        visited: false,
+                    },
+                );
+                ItemState::Left
+            }
+            Some(true) => match self.seen.get(&waypoint) {
+                Some(s) if s.visited || (s.left && (near || s.near)) => ItemState::Taken,
+                _ => ItemState::Before,
+            },
+        }
+    }
+
+    /// A waypoint now known to be no item stop.
+    pub fn plain(&self, waypoint: u32) -> ItemState {
+        if self.seen.get(&waypoint).is_some_and(|s| s.visited) {
+            ItemState::Passed
+        } else {
+            ItemState::NotItem
+        }
+    }
+
+    /// The player is at a waypoint that waits: once its items are known
+    /// to be picked up, or it to have none, it was passed.
+    pub fn visited(&mut self, waypoint: u32) {
+        self.seen.entry(waypoint).or_default().visited = true;
+    }
+
+    /// The waypoints just written as done: what was seen of them is used.
+    pub fn done(&mut self, waypoints: &[u32]) {
+        for w in waypoints {
+            self.seen.remove(w);
+        }
+    }
+}
+
+/// The followed route as it was at one look. What the look finds is
+/// worked out on this copy, away from the store, and written only if the
+/// same route is still followed and unchanged ([`Store::keep_look`]).
+#[derive(Clone, Debug)]
+pub struct Followed {
+    route: String,
+    file: RouteFile,
+}
+
+impl Followed {
+    pub fn route(&self) -> &str {
+        &self.route
+    }
+
+    pub fn radius_m(&self) -> f32 {
+        self.file.radius_m
+    }
+
+    /// The waypoints still ahead.
+    pub fn pending(&self) -> impl Iterator<Item = &Waypoint> {
+        self.file
+            .waypoints
+            .iter()
+            .filter(|w| !is_done(&self.file, w.id))
+    }
+
+    /// The waypoints that being there could tick off, near in a straight
+    /// line: the walk to them has to be looked at.
+    pub fn near(
+        &self,
+        map: MapName,
+        at: [f32; 2],
+        height: Height,
+        items: &dyn Fn(&Waypoint) -> ItemState,
+        stands: &dyn Fn(&Waypoint) -> Option<f32>,
+    ) -> Vec<&Waypoint> {
+        let plain = in_reach(&self.file, items);
+        self.file
+            .waypoints
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| {
+                !w.death
+                    && !is_done(&self.file, w.id)
+                    && near_flat(&self.file, w, map, at, height, stands)
+                    && (plain.contains(i)
+                        || matches!(items(w), ItemState::Before | ItemState::Waits))
+            })
+            .map(|(_, w)| w)
+            .collect()
+    }
+
+    /// What the player's position ticks off: the route's file after it,
+    /// `None` when nothing changes.
+    pub fn look(
+        &self,
+        map: MapName,
+        at: [f32; 2],
+        height: Height,
+        looks: &Looks,
+        unix_ms: u64,
+    ) -> Option<Progressed> {
+        let mut file = self.file.clone();
+        observe_route(&mut file, map, at, height, looks, unix_ms).then(|| Progressed {
+            done: file.progress[self.file.progress.len()..]
+                .iter()
+                .map(|d| d.waypoint)
+                .collect(),
+            file,
+        })
+    }
+}
+
+/// What [`Followed::look`] found, to be written.
+#[derive(Clone, Debug)]
+pub struct Progressed {
+    file: RouteFile,
+    /// The waypoints done by it.
+    pub done: Vec<u32>,
+}
+
+/// What the caller knows of the waypoints beyond the position.
+pub struct Looks<'a> {
+    pub items: &'a dyn Fn(&Waypoint) -> ItemState,
+    /// Whether a waypoint near in a straight line is near on foot too.
+    pub walked: &'a dyn Fn(&Waypoint) -> bool,
+    /// The height the player stands at for a waypoint, where that is not the
+    /// marker's own (a boss's marker 29 m under its arena).
+    pub stands: &'a dyn Fn(&Waypoint) -> Option<f32>,
+}
+
+/// The waypoints the distance rule looks at: the first pending ones that
+/// are no item stops ([`LOOKAHEAD`]). Item stops, done in any order, do
+/// not move this window.
+fn in_reach(file: &RouteFile, items: &dyn Fn(&Waypoint) -> ItemState) -> Vec<usize> {
+    file.waypoints
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.death && !is_done(file, w.id))
+        .filter(|(_, w)| matches!(items(w), ItemState::NotItem | ItemState::Passed))
+        .map(|(i, _)| i)
+        .take(LOOKAHEAD)
+        .collect()
+}
+
+/// `stands`: the height the player has at a waypoint whose marker hangs over
+/// its floor or lies under it.
+fn near_flat(
+    file: &RouteFile,
+    w: &Waypoint,
+    map: MapName,
+    at: [f32; 2],
+    height: Height,
+    stands: &dyn Fn(&Waypoint) -> Option<f32>,
+) -> bool {
+    w.map == map
+        && (w.x - at[0]).powi(2) + (w.y - at[1]).powi(2) <= file.radius_m * file.radius_m
+        && (height.reaches_waypoint(w)
+            || stands(w).is_some_and(|h| {
+                height.reaches_waypoint(&Waypoint {
+                    h: Some(h),
+                    ..w.clone()
+                })
+            }))
+}
+
 /// Ticks off a waypoint the player is at, on `map`; true when the progress
 /// changed. Waypoints on other maps count in the look-ahead but are reached
-/// only on their own map.
+/// only on their own map. Item stops go when their items are picked up, in
+/// any order, skip nothing and are never skipped.
 fn observe_route(
     file: &mut RouteFile,
     map: MapName,
-    x: f32,
-    y: f32,
+    at: [f32; 2],
     height: Height,
+    looks: &Looks,
     unix_ms: u64,
 ) -> bool {
-    let r2 = file.radius_m * file.radius_m;
-    let here = |w: &Waypoint| {
-        w.map == map && (w.x - x).powi(2) + (w.y - y).powi(2) <= r2 && height.reaches_waypoint(w)
+    let done = |w: &Waypoint, state| Done {
+        waypoint: w.id,
+        state,
+        unix_ms,
     };
     // The place of the last death is reached on its own: it skips nothing,
     // and passing later waypoints does not skip it.
+    let here = |w: &Waypoint| near_flat(file, w, map, at, height, looks.stands);
     if let Some(w) = file
         .waypoints
         .iter()
         .find(|w| w.death && !is_done(file, w.id) && here(w))
     {
-        file.progress.push(Done {
-            waypoint: w.id,
-            state: DoneState::Reached,
-            unix_ms,
-        });
+        let d = done(w, DoneState::Reached);
+        file.progress.push(d);
         return true;
     }
-    let pending: Vec<usize> = (0..file.waypoints.len())
-        .filter(|&i| !file.waypoints[i].death && !is_done(file, file.waypoints[i].id))
-        .take(LOOKAHEAD)
+    // Item stops: picked up now, or before and the player is at them.
+    let taken: Vec<Done> = file
+        .waypoints
+        .iter()
+        .filter(|w| !w.death && !is_done(file, w.id))
+        .filter(|w| match (looks.items)(w) {
+            ItemState::Taken => true,
+            ItemState::Before => here(w) && (looks.walked)(w),
+            _ => false,
+        })
+        .map(|w| done(w, DoneState::Reached))
         .collect();
-    let Some(pos) = pending.iter().position(|&i| here(&file.waypoints[i])) else {
+    if !taken.is_empty() {
+        file.progress.extend(taken);
+        return true;
+    }
+    let pending = in_reach(file, looks.items);
+    let Some(pos) = pending.iter().position(|&i| {
+        let w = &file.waypoints[i];
+        (looks.items)(w) == ItemState::Passed || (here(w) && (looks.walked)(w))
+    }) else {
         return false;
     };
-    for (k, &i) in pending[..=pos].iter().enumerate() {
-        file.progress.push(Done {
-            waypoint: file.waypoints[i].id,
-            state: if k == pos {
+    let passed: Vec<Done> = pending[..=pos]
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let state = if k == pos {
                 DoneState::Reached
             } else {
                 DoneState::Skipped
-            },
-            unix_ms,
-        });
-    }
+            };
+            done(&file.waypoints[i], state)
+        })
+        .collect();
+    file.progress.extend(passed);
     true
 }
 
@@ -681,6 +1089,16 @@ fn apply_progress(
                 file.progress.push(Done {
                     waypoint,
                     state: DoneState::Reached,
+                    unix_ms,
+                });
+            }
+        }
+        ProgressAction::Skip { waypoint } => {
+            find(waypoint)?;
+            if !is_done(file, waypoint) {
+                file.progress.push(Done {
+                    waypoint,
+                    state: DoneState::Skipped,
                     unix_ms,
                 });
             }
@@ -738,6 +1156,9 @@ pub struct Store {
     problems: Vec<String>,
     folder_error: Option<String>,
     next_rev: u64,
+    /// A later stop of the active route right beside the player, walked
+    /// to before the route's next one (route id, waypoint id; not saved).
+    detour: Option<Detour>,
 }
 
 impl Store {
@@ -756,6 +1177,7 @@ impl Store {
             problems: Vec::new(),
             folder_error: writable(dir).err(),
             next_rev: 1,
+            detour: None,
         };
         store.load_routes();
         store.load_markers();
@@ -815,7 +1237,14 @@ impl Store {
             {
                 Ok(file) => {
                     let rev = self.take_rev();
-                    self.routes.insert(id, StoredRoute { rev, file });
+                    self.routes.insert(
+                        id,
+                        StoredRoute {
+                            rev,
+                            file,
+                            chosen: None,
+                        },
+                    );
                 }
                 Err(e) => self.problems.push(format!("{shown}: {e}")),
             }
@@ -840,6 +1269,8 @@ impl Store {
         let ids: Vec<u32> = waypoints.iter().map(|w| w.id).collect();
         let mut progress = file.progress;
         progress.retain(|d| ids.contains(&d.waypoint));
+        let quest = clean_text("the route's quest", &file.quest, MAX_NAME_CHARS)
+            .map_err(|e| e.to_string())?;
         Ok(RouteFile {
             format: ROUTE_FORMAT.into(),
             version: FORMAT_VERSION,
@@ -848,6 +1279,7 @@ impl Store {
             waypoints,
             progress,
             for_death: file.for_death,
+            quest,
         })
     }
 
@@ -935,12 +1367,107 @@ impl Store {
         self.active.as_deref().or(self.walked_off.as_deref())
     }
 
+    /// The later stops of the active route with items still to pick up,
+    /// past its next one (route id, waypoint): the ones a detour may take
+    /// ([`Store::set_detour`]). None while the next one goes first
+    /// whatever is near ([`StoredRoute::next_is_fixed`]).
+    pub fn detour_candidates(&self) -> Vec<(String, Waypoint)> {
+        let Some(id) = self.active.as_deref() else {
+            return Vec::new();
+        };
+        let Some(stored) = self.routes.get(id).filter(|r| !r.next_is_fixed()) else {
+            return Vec::new();
+        };
+        let file = &stored.file;
+        let Some(next) = next_index(file) else {
+            return Vec::new();
+        };
+        file.waypoints[next + 1..]
+            .iter()
+            .filter(|w| !w.items.is_empty() && !is_done(file, w.id))
+            .map(|w| (id.to_string(), w.clone()))
+            .collect()
+    }
+
+    /// The active route's next stop by its own order, whatever detour is
+    /// taken.
+    pub fn route_next_waypoint(&self) -> Option<Waypoint> {
+        let file = &self.routes.get(self.active.as_deref()?)?.file;
+        file.waypoints.get(next_index(file)?).cloned()
+    }
+
+    /// The detour taken, if any.
+    pub fn detour(&self) -> Option<&(String, u32)> {
+        let d = self.detour.as_ref()?;
+        let file = &self.routes.get(self.active.as_deref()?)?.file;
+        (self.active.as_ref() == Some(&d.stop.0) && detour_index(file, d).is_some())
+            .then_some(&d.stop)
+    }
+
+    /// The player is elsewhere (a load, fast travel, a death): whatever
+    /// lies beside them there is looked at afresh.
+    pub fn end_detour(&mut self) {
+        self.detour = None;
+    }
+
+    /// Walks to a later stop of the active route first (`None`: the
+    /// route's order again). The route itself does not change. Refused
+    /// before a stop that goes first (chosen while this one was looked
+    /// for). True when the stop walked to changed.
+    pub fn set_detour(&mut self, detour: Option<(String, u32)>) -> bool {
+        let was = self.detour().cloned();
+        self.detour = detour.and_then(|stop| {
+            let stored = self.routes.get(&stop.0).filter(|r| !r.next_is_fixed())?;
+            let over = next_id(&stored.file)?;
+            Some(Detour { stop, over })
+        });
+        self.detour() != was.as_ref()
+    }
+
+    /// The player put `waypoint` of route `id` first: a nearby stop taken
+    /// before it ends, and none is taken until it is done or another one
+    /// is chosen. The place of a death says so by itself.
+    fn choose(&mut self, id: &str, waypoint: u32) {
+        self.detour.take_if(|d| d.stop.0 == id);
+        if let Some(r) = self.routes.get_mut(id)
+            && r.file
+                .waypoints
+                .iter()
+                .any(|w| w.id == waypoint && !w.death)
+        {
+            r.chosen = Some(waypoint);
+        }
+    }
+
+    /// The stop walked to: the detour while it is still to be picked up,
+    /// else the route's next one.
+    fn current_index(&self, id: &str, file: &RouteFile) -> Option<usize> {
+        self.detour
+            .as_ref()
+            .filter(|d| d.stop.0 == id)
+            .and_then(|d| detour_index(file, d))
+            .or_else(|| next_index(file))
+    }
+
     pub fn next_waypoint(&self) -> Option<NextWaypoint> {
         let id = self.active.as_deref()?;
         let stored = self.routes.get(id)?;
-        let index = next_index(&stored.file)?;
-        let waypoint = stored.file.waypoints[index].clone();
-        let onward = stored.file.waypoints[index + 1..]
+        let index = self.current_index(id, &stored.file)?;
+        let first = next_index(&stored.file)?;
+        let detour = index != first;
+        let mut waypoint = stored.file.waypoints[index].clone();
+        // A travel mark only for the leg it was made for (a death waypoint
+        // put in before it is another leg).
+        let before = index.checked_sub(1).map(|i| &stored.file.waypoints[i]);
+        if waypoint.travel_fits(before).is_none() {
+            waypoint.travel = None;
+        }
+        // On a detour the route's order goes on afterwards: no legs after.
+        let onward = stored.file.waypoints[if detour {
+            stored.file.waypoints.len()
+        } else {
+            index + 1
+        }..]
             .iter()
             .filter(|w| !is_done(&stored.file, w.id))
             .take_while(|w| w.map == waypoint.map)
@@ -953,6 +1480,7 @@ impl Store {
             total: stored.file.waypoints.len(),
             waypoint,
             onward,
+            before: detour.then(|| stored.file.waypoints[first].id),
         })
     }
 
@@ -1023,6 +1551,7 @@ impl Store {
             clean_route(&new.name, new.radius_m, &new.waypoints, 0)?;
         // A death is the player's own: never one from a file.
         waypoints.iter_mut().for_each(|w| w.death = false);
+        let quest = clean_text("the route's quest", &new.quest, MAX_NAME_CHARS)?;
         let id = self.new_id(&name);
         let file = RouteFile {
             format: ROUTE_FORMAT.into(),
@@ -1032,10 +1561,15 @@ impl Store {
             waypoints,
             progress: Vec::new(),
             for_death: false,
+            quest,
         };
         self.save_route(&id, &file)?;
         let rev = self.take_rev();
-        let stored = StoredRoute { rev, file };
+        let stored = StoredRoute {
+            rev,
+            file,
+            chosen: None,
+        };
         let view = stored.view(&id, self.options);
         self.routes.insert(id, stored);
         Ok(view)
@@ -1057,7 +1591,14 @@ impl Store {
             .unwrap_or(0);
         let (name, radius_m, waypoints) =
             clean_route(&edit.name, edit.radius_m, &edit.waypoints, highest)?;
+        let quest = match &edit.quest {
+            Some(q) => Some(clean_text("the route's quest", q, MAX_NAME_CHARS)?),
+            None => None,
+        };
         let mut file = current.file.clone();
+        if let Some(q) = quest {
+            file.quest = q;
+        }
         let ids: Vec<u32> = waypoints.iter().map(|w| w.id).collect();
         file.progress.retain(|d| ids.contains(&d.waypoint));
         // A name of the player's own: the route is theirs to keep.
@@ -1065,10 +1606,49 @@ impl Store {
         (file.name, file.radius_m, file.waypoints) = (name, radius_m, waypoints);
         self.save_route(id, &file)?;
         let rev = self.take_rev();
-        let stored = StoredRoute { rev, file };
+        let stored = self.routes.get_mut(id).ok_or(StoreError::NotFound)?;
+        let firsts = |f: &RouteFile| [next_id(f), next_own_id(f)];
+        let was = firsts(&stored.file);
+        // Taken out: its id may be another stop's later.
+        stored.chosen = stored.chosen.filter(|c| ids.contains(c));
+        (stored.rev, stored.file) = (rev, file);
         let view = stored.view(id, self.options);
-        self.routes.insert(id.to_string(), stored);
+        if edit.by_hand {
+            let now = firsts(&stored.file);
+            let put = now.into_iter().zip(was).filter(|(n, w)| n != w);
+            for first in put.filter_map(|(n, _)| n) {
+                self.choose(id, first);
+            }
+        }
         Ok(view)
+    }
+
+    /// Puts waypoints where `to` says they belong (an item an older list had
+    /// at a wrong spot). Nothing else of a route changes. How many moved.
+    pub fn move_waypoints(
+        &mut self,
+        to: impl Fn(&Waypoint) -> Option<[f32; 2]>,
+    ) -> Result<usize, StoreError> {
+        let ids: Vec<String> = self.routes.keys().cloned().collect();
+        let mut moved = 0;
+        for id in ids {
+            let mut file = match self.routes.get(&id) {
+                Some(r) if r.file.waypoints.iter().any(|w| to(w).is_some()) => r.file.clone(),
+                _ => continue,
+            };
+            for w in &mut file.waypoints {
+                if let Some([x, y]) = to(w) {
+                    (w.x, w.y) = (x, y);
+                    moved += 1;
+                }
+            }
+            self.save_route(&id, &file)?;
+            let rev = self.take_rev();
+            if let Some(stored) = self.routes.get_mut(&id) {
+                (stored.rev, stored.file) = (rev, file);
+            }
+        }
+        Ok(moved)
     }
 
     /// Deletes a route. Its file is kept as `routes/<id>.json.deleted` (the
@@ -1112,6 +1692,9 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         self.save_state(id, None)?;
+        if self.active.as_deref() != id {
+            self.end_detour();
+        }
         self.active = id.map(String::from);
         self.finished = None;
         self.walked_off = None;
@@ -1124,12 +1707,17 @@ impl Store {
         action: &ProgressAction,
         unix_ms: u64,
     ) -> Result<Route, StoreError> {
-        let mut file = self
-            .routes
-            .get(id)
-            .ok_or(StoreError::NotFound)?
-            .file
-            .clone();
+        let stored = self.routes.get(id).ok_or(StoreError::NotFound)?;
+        // "Make next" on the route's next stop only ends what is taken
+        // before it: stops done early or skipped keep their marks.
+        if let ProgressAction::SetNext { waypoint } = *action
+            && next_id(&stored.file) == Some(waypoint)
+        {
+            let view = stored.view(id, self.options);
+            self.choose(id, waypoint);
+            return Ok(view);
+        }
+        let mut file = stored.file.clone();
         let was_walking = next_index(&file).is_some();
         apply_progress(&mut file, action, unix_ms)?;
         let died = drop_passed_death(&mut file);
@@ -1146,6 +1734,12 @@ impl Store {
         stored.file = file;
         stored.rev = rev.unwrap_or(stored.rev);
         let view = stored.view(id, self.options);
+        match *action {
+            ProgressAction::SetNext { waypoint } => self.choose(id, waypoint),
+            // Walked again from the start: nothing chosen on this walk.
+            ProgressAction::Reset => stored.chosen = None,
+            _ => {}
+        }
         self.settle(id, was_walking, died);
         Ok(view)
     }
@@ -1329,13 +1923,18 @@ impl Store {
             dungeon: spot.dungeon.clone().filter(|d| dungeon_id(d).is_some()),
             grace: None,
             note: String::new(),
+            items: Vec::new(),
             death: true,
+            travel: None,
+            needs: String::new(),
         };
         let at = next_index(&file).unwrap_or(file.waypoints.len());
         file.waypoints.insert(at, waypoint);
         self.save_route(&id, &file)?;
         let rev = self.take_rev();
-        self.routes.insert(id, StoredRoute { rev, file });
+        if let Some(stored) = self.routes.get_mut(&id) {
+            (stored.rev, stored.file) = (rev, file);
+        }
         Ok(true)
     }
 
@@ -1350,6 +1949,7 @@ impl Store {
         let finished = self.finished.clone();
         let id = self
             .create_route(&NewRoute {
+                quest: String::new(),
                 format: None,
                 version: None,
                 name,
@@ -1372,9 +1972,8 @@ impl Store {
         self.observe_at(map, x, y, Height::default(), unix_ms)
     }
 
-    /// [`Store::observe`] with the player's height: a waypoint far under
-    /// the player's feet is not reached, and inside a small dungeon only
-    /// one on the player's floor is (see [`Height`]).
+    /// [`Store::observe`] with the player's height. A waypoint with
+    /// a known elevation is reached on its own floor (see [`Height`]).
     pub fn observe_at(
         &mut self,
         map: MapName,
@@ -1383,19 +1982,63 @@ impl Store {
         height: Height,
         unix_ms: u64,
     ) -> bool {
-        let Some(id) = self.active.clone() else {
+        self.observe_looks(
+            map,
+            [x, y],
+            height,
+            &Looks {
+                items: &|w| {
+                    if w.items.is_empty() {
+                        ItemState::NotItem
+                    } else {
+                        ItemState::Left
+                    }
+                },
+                walked: &|_| true,
+                stands: &|_| None,
+            },
+            unix_ms,
+        )
+    }
+
+    /// The route followed, as it is now.
+    pub fn followed(&self) -> Option<Followed> {
+        let route = self.active.clone()?;
+        let file = self.routes.get(&route)?.file.clone();
+        Some(Followed { route, file })
+    }
+
+    /// [`Store::observe_at`] with what is known of the waypoints' items
+    /// and of the walk to them (stage 71).
+    pub fn observe_looks(
+        &mut self,
+        map: MapName,
+        at: [f32; 2],
+        height: Height,
+        looks: &Looks,
+        unix_ms: u64,
+    ) -> bool {
+        let Some(seen) = self.followed() else {
             return false;
         };
-        let Some(stored) = self.routes.get(&id) else {
-            return false;
-        };
-        let mut file = stored.file.clone();
-        let was_walking = next_index(&file).is_some();
-        if !observe_route(&mut file, map, x, y, height, unix_ms) {
-            return false;
+        seen.look(map, at, height, looks, unix_ms)
+            .is_some_and(|new| self.keep_look(&seen, new))
+    }
+
+    /// Writes what a look at `seen` found. False, and nothing written,
+    /// when another route is followed by now or the route was changed
+    /// (edited, ticked off by hand): the next look starts from that.
+    pub fn keep_look(&mut self, seen: &Followed, new: Progressed) -> bool {
+        let same = self.active.as_deref() == Some(&seen.route)
+            && self
+                .routes
+                .get(&seen.route)
+                .is_some_and(|s| s.file == seen.file);
+        if same {
+            let was_walking = next_index(&seen.file).is_some();
+            self.keep_progress(&seen.route, new.file, was_walking);
         }
-        self.keep_progress(&id, file, was_walking);
-        true
+        same
     }
 
     /// Takes in a route's file after progress made while playing.
@@ -1510,12 +2153,155 @@ mod tests {
             dungeon: None,
             grace: None,
             note: String::new(),
+            items: Vec::new(),
             death: false,
+            travel: None,
+            needs: String::new(),
         }
+    }
+
+    #[test]
+    fn later_travel_requires_the_unlock_before_its_destination() {
+        let mut w = vec![
+            wp("Grace", 1., 1.),
+            wp("Boss", 2., 2.),
+            wp("A", 3., 3.),
+            wp("B", 4., 4.),
+        ];
+        for (i, stop) in w.iter_mut().enumerate() {
+            stop.id = (i + 1) as u32;
+        }
+        w[3].travel = Some(Travel {
+            grace: 7,
+            foot_m: 10.,
+            after: 3,
+            unlocks: vec![1, 2],
+        });
+        let clean = |points: &[Waypoint]| clean_route("test", 12., points, 0).unwrap().2;
+        assert_eq!(clean(&w)[3].travel, w[3].travel);
+        for i in 0..2 {
+            let mut edited = w.clone();
+            let dependency = edited.remove(i);
+            assert!(clean(&edited)[2].travel.is_none());
+            edited.push(dependency);
+            assert!(clean(&edited)[2].travel.is_none());
+        }
+    }
+
+    #[test]
+    fn a_travel_mark_stays_with_its_leg_and_old_routes_read_without_one() {
+        let dir = temp_dir("travel-mark");
+        let mut s = Store::open(&dir);
+        let r = s
+            .create_route(&new_route(
+                "T",
+                vec![wp("a", 1.0, 1.0), wp("b", 2.0, 2.0), wp("c", 3.0, 3.0)],
+            ))
+            .unwrap();
+        assert!(
+            r.waypoints.iter().all(|w| w.travel.is_none()),
+            "none without one"
+        );
+        // Best order marks c, reached from b by travel.
+        let mut w = r.waypoints.clone();
+        w[2].travel = Some(Travel {
+            grace: 160000,
+            foot_m: 85.0,
+            unlocks: vec![],
+            after: w[1].id,
+        });
+        let edit = |rev, waypoints| RouteEdit {
+            quest: None,
+            rev,
+            name: "T".into(),
+            radius_m: 12.0,
+            waypoints,
+            by_hand: false,
+        };
+        let e = s.update_route(&r.id, &edit(r.rev, w)).unwrap();
+        assert_eq!(
+            e.waypoints[2].travel.as_ref().map(|t| t.grace),
+            Some(160000)
+        );
+        // Written as an added field, and read back.
+        let text =
+            std::fs::read_to_string(dir.join("routes").join(format!("{}.json", r.id))).unwrap();
+        assert!(text.contains("\"travel\""), "{text}");
+        assert_eq!(
+            Store::open(&dir).route(&r.id).unwrap().waypoints[2].travel,
+            e.waypoints[2].travel
+        );
+        // Renamed, the leg the same: kept. Then reordered (c after a): gone.
+        let mut w = e.waypoints.clone();
+        w[0].name = "first".into();
+        let e = s.update_route(&r.id, &edit(e.rev, w)).unwrap();
+        assert!(e.waypoints[2].travel.is_some());
+        let mut w = e.waypoints.clone();
+        w.swap(1, 2);
+        let e = s.update_route(&r.id, &edit(e.rev, w)).unwrap();
+        assert!(e.waypoints.iter().all(|w| w.travel.is_none()));
+        // A waypoint put in before it, or the one before deleted: gone too.
+        let mut w = e.waypoints.clone();
+        w[1].travel = Some(Travel {
+            grace: 1,
+            foot_m: 10.0,
+            unlocks: vec![],
+            after: w[0].id,
+        });
+        let e = s.update_route(&r.id, &edit(e.rev, w)).unwrap();
+        assert!(e.waypoints[1].travel.is_some());
+        let mut w = e.waypoints.clone();
+        w.remove(0);
+        let e = s.update_route(&r.id, &edit(e.rev, w)).unwrap();
+        assert!(e.waypoints[0].travel.is_none());
+        // A mark that is no grace and a walk is refused.
+        let mut w = e.waypoints.clone();
+        w[1].travel = Some(Travel {
+            grace: 0,
+            foot_m: 10.0,
+            unlocks: vec![],
+            after: w[0].id,
+        });
+        assert!(s.update_route(&r.id, &edit(e.rev, w)).is_err());
+        // A waypoint of an older file (no field) and one with a field this
+        // version does not know (the way 0.5.6 reads a mark) both read.
+        let old: Waypoint = serde_json::from_str(r#"{"id":1,"name":"x","x":1,"y":2}"#).unwrap();
+        assert_eq!(old.travel, None);
+        let newer: Waypoint = serde_json::from_str(
+            r#"{"id":1,"x":1,"y":2,"travel":{"grace":5,"foot_m":3},"later":{"a":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            newer.travel,
+            Some(Travel {
+                grace: 5,
+                foot_m: 3.0,
+                unlocks: vec![],
+                after: 0
+            })
+        );
+        // The guide's next waypoint: only a mark that fits its leg.
+        // (The route's first: after 0.)
+        let mut w = e.waypoints.clone();
+        w[0].travel = Some(Travel {
+            grace: 7,
+            foot_m: 10.0,
+            unlocks: vec![],
+            after: 0,
+        });
+        let e = s.update_route(&r.id, &edit(e.rev, w)).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        let n = s.next_waypoint().unwrap();
+        assert_eq!(
+            (n.waypoint.id, n.waypoint.travel.map(|t| t.grace)),
+            (e.waypoints[0].id, Some(7))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn new_route(name: &str, waypoints: Vec<Waypoint>) -> NewRoute {
         NewRoute {
+            quest: String::new(),
             format: None,
             version: None,
             name: name.into(),
@@ -1577,10 +2363,12 @@ mod tests {
         w.remove(4);
         w.push(wp("new", 5.0, 6.0));
         let edit = RouteEdit {
+            quest: None,
             rev: r.rev,
             name: "Renamed".into(),
             radius_m: 12.0,
             waypoints: w,
+            by_hand: false,
         };
         let e = s.update_route(&r.id, &edit).unwrap();
         assert_eq!(e.id, "margit-the-fell", "a rename keeps the file");
@@ -1741,12 +2529,18 @@ mod tests {
         // map is never reached from inside.
         assert!(!s.observe_at(MapName::Overworld, 1060.0, 2000.0, cave(62.0), 4));
         assert!(s.observe_at(MapName::Overworld, 1060.0, 2000.0, land(100.0), 5));
-        // A waypoint over the player (a tower's top) is reached at its
-        // foot, as before; without a height known, everything is.
-        assert!(s.observe_at(MapName::Overworld, 1500.0, 2000.0, land(100.0), 6));
+        // The foot of a tower cannot complete its rooftop waypoint.
+        for h in [100., 180., 135.9, 144.1] {
+            assert!(!s.observe_at(MapName::Overworld, 1500., 2000., land(h), 6));
+            assert_eq!(next(&s), Some(2));
+        }
+        assert!(s.observe_at(MapName::Overworld, 1500., 2000., land(136.), 7));
         assert_eq!(next(&s), None);
         assert!(Height::default().reaches(Some(-500.0)) && Height::default().reaches(None));
-        assert!(!land(100.0).reaches(Some(79.0)) && land(100.0).reaches(Some(81.0)));
+        assert!(!land(100.).reaches(Some(95.9)) && land(100.).reaches(Some(104.)));
+        assert!(!land(341.5).reaches(Some(287.5)));
+        assert!(!land(341.5).reaches(Some(348.5)));
+        assert!(!cave(100.).reaches(Some(105.)));
     }
 
     /// The route recorded in a live game (stage 30): the Site of Grace
@@ -1981,6 +2775,316 @@ mod tests {
     }
 
     #[test]
+    fn a_route_of_places_never_takes_a_detour() {
+        // Finding 28, the owner's hard rule: only the route's own later
+        // item stops can go first; a route of places only, however many
+        // items lie beside it, never can.
+        let dir = temp_dir("detour-places");
+        let mut s = Store::open(&dir);
+        let r = s.create_route(&new_route("p", line_route())).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        assert!(
+            active_route(&s)
+                .waypoints
+                .iter()
+                .all(|w| w.items.is_empty())
+        );
+        assert!(s.detour_candidates().is_empty());
+        // The next stop by the route's own order, a detour or not.
+        let mut w = line_route();
+        w[2].items = vec![14007870];
+        let r = s.create_route(&new_route("i", w)).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        let ids: Vec<u32> = active_route(&s).waypoints.iter().map(|w| w.id).collect();
+        let c = s.detour_candidates();
+        assert_eq!(c.iter().map(|(_, w)| w.id).collect::<Vec<_>>(), [ids[2]]);
+        s.set_detour(Some((r.id.clone(), ids[2])));
+        assert_eq!(s.next_waypoint().unwrap().waypoint.id, ids[2]);
+        assert_eq!(s.route_next_waypoint().unwrap().id, ids[0]);
+    }
+
+    #[test]
+    fn a_detour_to_a_later_item_stop_keeps_the_route_and_ends_once_picked() {
+        let dir = temp_dir("detour");
+        let mut s = Store::open(&dir);
+        let mut w = line_route();
+        w[3].items = vec![14007870];
+        let r = s.create_route(&new_route("d", w)).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        let ids: Vec<u32> = active_route(&s).waypoints.iter().map(|w| w.id).collect();
+        // Only later stops with items to pick up.
+        let c = s.detour_candidates();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1.name, "w3");
+        assert!(s.set_detour(Some((r.id.clone(), ids[3]))));
+        assert!(!s.set_detour(Some((r.id.clone(), ids[3]))));
+        let n = s.next_waypoint().unwrap();
+        assert_eq!((n.waypoint.name.as_str(), n.index), ("w3", 3));
+        assert!(n.onward.is_empty());
+        assert_eq!(crate::navigate::Target::next(&s).unwrap().waypoint, ids[3]);
+        // The route's own order is untouched.
+        assert_eq!(active_route(&s).next, Some(0));
+        // Picked: the route's order again, though the detour is still set.
+        s.progress(&r.id, &ProgressAction::Toggle { waypoint: ids[3] }, 1)
+            .unwrap();
+        assert_eq!(s.next_waypoint().unwrap().waypoint.name, "w0");
+        assert!(s.detour_candidates().is_empty());
+    }
+
+    /// Everything that puts another stop first ends a detour: it was taken
+    /// before the route's next stop of then, and only the walks changing
+    /// is no reason to drop it.
+    #[test]
+    fn a_detour_gives_way_to_whatever_changes_the_routes_next_stop() {
+        let mut w = line_route();
+        w[2].items = vec![1];
+        w[3].items = vec![2];
+        let taken = |name: &str| {
+            let mut s = Store::open(&temp_dir(&format!("detour-{name}")));
+            let r = s.create_route(&new_route("d", w.clone())).unwrap();
+            s.set_active(Some(&r.id)).unwrap();
+            let ids: Vec<u32> = r.waypoints.iter().map(|w| w.id).collect();
+            s.set_detour(Some((r.id.clone(), ids[3])));
+            assert_eq!(s.next_waypoint().unwrap().before, Some(ids[0]));
+            (s, r.id, ids)
+        };
+        let next = |s: &Store| {
+            let n = s.next_waypoint().unwrap();
+            assert_eq!(n.before, None);
+            n.waypoint.id
+        };
+        let free = |s: &Store| {
+            let c = s.detour_candidates();
+            c.iter().map(|(_, w)| w.id).collect::<Vec<_>>()
+        };
+        // Put first by the player, or by a death: that one is walked to,
+        // and nothing is taken before it.
+        let set = |waypoint| ProgressAction::SetNext { waypoint };
+        let (mut s, id, ids) = taken("make-next");
+        s.progress(&id, &set(ids[1]), 1).unwrap();
+        assert_eq!((next(&s), free(&s)), (ids[1], vec![]));
+        assert!(!s.set_detour(Some((id.clone(), ids[3]))));
+        assert_eq!(next(&s), ids[1]);
+        // ... also the one that is the route's next already.
+        let (mut s, id, ids) = taken("make-first-next");
+        s.progress(&id, &set(ids[0]), 1).unwrap();
+        assert_eq!((next(&s), free(&s)), (ids[0], vec![]));
+        // Not after a load either; once that one is done: free.
+        s.end_detour();
+        assert!(free(&s).is_empty());
+        s.progress(&id, &ProgressAction::Skip { waypoint: ids[0] }, 1)
+            .unwrap();
+        assert_eq!(free(&s), [ids[2], ids[3]]);
+        let (mut s, _, ids) = taken("a-death");
+        assert!(s.set_death_waypoint(&spot(3000.0, 3000.0)).unwrap());
+        assert!(!ids.contains(&next(&s)));
+        s.end_detour();
+        assert!(free(&s).is_empty());
+        // A second death: its place, not the first one's.
+        assert!(s.set_death_waypoint(&spot(3100.0, 3000.0)).unwrap());
+        assert!(!ids.contains(&next(&s)));
+        assert!(free(&s).is_empty());
+        let reorder = |s: &mut Store, id: &str, order: &[usize]| {
+            let r = s.route(id).unwrap();
+            let waypoints = order.iter().map(|&i| r.waypoints[i].clone()).collect();
+            let edit = RouteEdit {
+                rev: r.rev,
+                name: r.name,
+                radius_m: r.radius_m,
+                waypoints,
+                quest: None,
+                by_hand: false,
+            };
+            s.update_route(id, &edit).unwrap();
+        };
+        let (mut s, id, ids) = taken("reorder");
+        reorder(&mut s, &id, &[1, 0, 2, 3]);
+        // An order worked out is no choice: looked at anew.
+        assert_eq!((next(&s), free(&s)), (ids[1], vec![ids[2], ids[3]]));
+        // Put back or walked again: an earlier stop is next.
+        let (mut s, id, ids) = taken("untick");
+        s.end_detour();
+        let toggle = ProgressAction::Toggle { waypoint: ids[0] };
+        s.progress(&id, &toggle, 1).unwrap();
+        s.set_detour(Some((id.clone(), ids[3])));
+        s.progress(&id, &toggle, 1).unwrap();
+        assert_eq!(next(&s), ids[0]);
+
+        // Its first stop skipped, picked up or taken out: looked at anew.
+        for name in ["skip", "reached", "removed"] {
+            let (mut s, id, ids) = taken(name);
+            match name {
+                "skip" => {
+                    let skip = ProgressAction::Skip { waypoint: ids[0] };
+                    s.progress(&id, &skip, 1).unwrap();
+                }
+                "reached" => assert!(s.reach_next(&id, ids[0], 1)),
+                _ => reorder(&mut s, &id, &[1, 2, 3]),
+            }
+            assert_eq!(next(&s), ids[1], "{name}");
+            assert_eq!(free(&s), [ids[2], ids[3]], "{name}");
+        }
+        // Another route, and back; a load.
+        let (mut s, id, ids) = taken("another-route");
+        s.set_active(None).unwrap();
+        s.set_active(Some(&id)).unwrap();
+        assert_eq!(next(&s), ids[0]);
+        let (mut s, _, ids) = taken("a-load");
+        s.end_detour();
+        assert_eq!((next(&s), free(&s)), (ids[0], vec![ids[2], ids[3]]));
+
+        // Nothing of that: an edit after the next stop, a later one done.
+        let (mut s, id, ids) = taken("stays");
+        reorder(&mut s, &id, &[0, 2, 1, 3]);
+        let toggle = ProgressAction::Toggle { waypoint: ids[1] };
+        s.progress(&id, &toggle, 1).unwrap();
+        assert_eq!(s.next_waypoint().unwrap().waypoint.id, ids[3]);
+        // Put first itself: it is the route's next one.
+        reorder(&mut s, &id, &[3, 0, 1, 2]);
+        assert_eq!(next(&s), ids[3]);
+    }
+
+    /// A route of four stops, the last two on items, followed.
+    fn chosen_route(name: &str) -> (Store, String, Vec<u32>) {
+        let mut w = line_route();
+        w.truncate(4);
+        w[2].items = vec![1];
+        w[3].items = vec![2];
+        let mut s = Store::open(&temp_dir(name));
+        let r = s.create_route(&new_route("c", w)).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        (s, r.id, r.waypoints.iter().map(|w| w.id).collect())
+    }
+
+    fn reordered(s: &mut Store, id: &str, order: &[u32], by_hand: bool) {
+        let r = s.route(id).unwrap();
+        let at = |id: &u32| r.waypoints.iter().find(|w| w.id == *id).unwrap().clone();
+        let edit = RouteEdit {
+            rev: r.rev,
+            name: r.name.clone(),
+            radius_m: r.radius_m,
+            waypoints: order.iter().map(at).collect(),
+            quest: None,
+            by_hand,
+        };
+        s.update_route(id, &edit).unwrap();
+    }
+
+    /// Back to the first stop from a nearby one: what was picked up early
+    /// or skipped stays done, and no file is written.
+    #[test]
+    fn make_next_on_the_next_stop_only_ends_the_nearby_one() {
+        let (mut s, id, ids) = chosen_route("choose-keeps");
+        s.progress(&id, &ProgressAction::Toggle { waypoint: ids[2] }, 1)
+            .unwrap();
+        s.progress(&id, &ProgressAction::Skip { waypoint: ids[1] }, 2)
+            .unwrap();
+        assert!(s.set_detour(Some((id.clone(), ids[3]))));
+        let before = s.route(&id).unwrap();
+        assert_eq!(before.progress.len(), 2);
+        let file = s.route_path(&id);
+        std::fs::remove_file(&file).unwrap();
+        let set = ProgressAction::SetNext { waypoint: ids[0] };
+        assert_eq!(s.progress(&id, &set, 3).unwrap(), before);
+        assert_eq!(s.route(&id).unwrap(), before);
+        assert!(!file.exists(), "saved over");
+        assert_eq!(s.detour(), None);
+        assert_eq!(s.next_waypoint().unwrap().waypoint.id, ids[0]);
+        // On another stop it goes there as ever: from it on all is ahead.
+        let set = ProgressAction::SetNext { waypoint: ids[1] };
+        let r = s.progress(&id, &set, 4).unwrap();
+        let done: Vec<_> = r.progress.iter().map(|d| (d.waypoint, d.state)).collect();
+        assert_eq!(done, [(ids[0], DoneState::Skipped)]);
+        let none = ProgressAction::SetNext { waypoint: 99 };
+        assert!(s.progress(&id, &none, 5).is_err());
+    }
+
+    /// The player's choice lasts until its stop is done or gone, or
+    /// another one is chosen, and is nothing the route's file knows.
+    #[test]
+    fn nothing_is_taken_before_a_stop_the_player_chose() {
+        let free = |s: &Store| s.detour_candidates().len();
+        let next = |s: &Store| s.next_waypoint().unwrap().waypoint.id;
+        let toggle = |waypoint| ProgressAction::Toggle { waypoint };
+        let set = |waypoint| ProgressAction::SetNext { waypoint };
+
+        // Moved first by hand; a later one moved changes nothing.
+        let (mut s, id, i) = chosen_route("choose-move");
+        s.set_detour(Some((id.clone(), i[3])));
+        reordered(&mut s, &id, &[i[0], i[2], i[1], i[3]], true);
+        assert_eq!((next(&s), free(&s)), (i[3], 2));
+        reordered(&mut s, &id, &[i[1], i[0], i[2], i[3]], true);
+        assert_eq!((next(&s), free(&s)), (i[1], 0));
+        // And back before the next look: the old detour does not return.
+        reordered(&mut s, &id, &i, true);
+        assert_eq!((next(&s), free(&s)), (i[0], 0));
+        // Best order puts another one first; its undo brings the choice back.
+        reordered(&mut s, &id, &[i[1], i[0], i[2], i[3]], false);
+        assert_eq!((next(&s), free(&s)), (i[1], 2));
+        reordered(&mut s, &id, &i, false);
+        assert_eq!((next(&s), free(&s)), (i[0], 0));
+        // Another route in between.
+        s.set_active(None).unwrap();
+        s.set_active(Some(&id)).unwrap();
+        assert_eq!(free(&s), 0);
+        // A tick by mistake, taken back.
+        s.progress(&id, &toggle(i[0]), 1).unwrap();
+        assert_eq!((next(&s), free(&s)), (i[1], 2));
+        s.progress(&id, &toggle(i[0]), 1).unwrap();
+        assert_eq!((next(&s), free(&s)), (i[0], 0));
+        // Walked again: a new walk.
+        s.progress(&id, &ProgressAction::Reset, 1).unwrap();
+        assert_eq!((next(&s), free(&s)), (i[0], 2));
+
+        // A death goes before it, and leaves it the next one again. What
+        // is moved behind the death is a choice too.
+        let (mut s, id, i) = chosen_route("choose-death");
+        s.progress(&id, &set(i[0]), 1).unwrap();
+        s.set_death_waypoint(&spot(3000.0, 3000.0)).unwrap();
+        let runes = next(&s);
+        assert_eq!(free(&s), 0);
+        assert!(!s.set_detour(Some((id.clone(), i[3]))));
+        assert!(s.reach_next(&id, runes, 1));
+        assert_eq!((next(&s), free(&s)), (i[0], 0));
+        s.set_death_waypoint(&spot(3000.0, 3000.0)).unwrap();
+        let runes = next(&s);
+        reordered(&mut s, &id, &[runes, i[1], i[0], i[2], i[3]], true);
+        assert!(s.reach_next(&id, runes, 1));
+        assert_eq!((next(&s), free(&s)), (i[1], 0));
+
+        // Taken out: a new stop with its id is not the chosen one.
+        let (mut s, id, i) = chosen_route("choose-removed");
+        reordered(&mut s, &id, &[i[3], i[0], i[1], i[2]], true);
+        assert_eq!(free(&s), 0);
+        reordered(&mut s, &id, &i[..3], false);
+        let r = s.route(&id).unwrap();
+        let mut waypoints = r.waypoints.clone();
+        waypoints.insert(0, wp("new", 100.0, 100.0));
+        let edit = RouteEdit {
+            rev: r.rev,
+            name: r.name,
+            radius_m: r.radius_m,
+            waypoints,
+            quest: None,
+            by_hand: false,
+        };
+        s.update_route(&id, &edit).unwrap();
+        assert_eq!((next(&s), free(&s)), (i[3], 1));
+
+        // Not in the file: another session, an import, a route made anew
+        // under the same id know nothing of it.
+        let (mut s, id, i) = chosen_route("choose-session");
+        s.progress(&id, &set(i[0]), 1).unwrap();
+        assert_eq!(free(&s), 0);
+        assert_eq!(free(&Store::open(&s.dir)), 2);
+        let file: NewRoute = serde_json::from_slice(&s.export_route(&id).unwrap()).unwrap();
+        s.delete_route(&id).unwrap();
+        assert_eq!(s.create_route(&file).unwrap().id, id);
+        s.set_active(Some(&id)).unwrap();
+        assert_eq!(free(&s), 2);
+    }
+
+    #[test]
     fn the_place_of_death_is_the_next_waypoint_and_the_next_death_replaces_it() {
         let dir = temp_dir("death");
         let mut s = Store::open(&dir);
@@ -2080,10 +3184,12 @@ mod tests {
         s.set_death_waypoint(&spot(3000.0, 3000.0)).unwrap();
         let v = active_route(&s);
         let mut edit = RouteEdit {
+            quest: None,
             rev: v.rev,
             name: v.name.clone(),
             radius_m: v.radius_m,
             waypoints: v.waypoints.clone(),
+            by_hand: false,
         };
         edit.waypoints.push(wp("mine", 100.0, 100.0));
         s.update_route(&v.id, &edit).unwrap();
@@ -2097,10 +3203,12 @@ mod tests {
         s.update_route(
             &v.id,
             &RouteEdit {
+                quest: None,
                 rev: v.rev,
                 name: "Back there".into(),
                 radius_m: v.radius_m,
                 waypoints: v.waypoints.clone(),
+                by_hand: false,
             },
         )
         .unwrap();
@@ -2225,10 +3333,12 @@ mod tests {
             .update_route(
                 &r.id,
                 &RouteEdit {
+                    quest: None,
                     rev: r.rev,
                     name: r.name.clone(),
                     radius_m: r.radius_m,
                     waypoints: w,
+                    by_hand: false,
                 },
             )
             .unwrap();
@@ -2487,5 +3597,298 @@ mod tests {
             v.problems
         );
         assert!(dir.join("routes/moon.json").exists());
+    }
+
+    /// Stage 71: an item stop is done by picking it up, whatever the
+    /// player passes, and is never skipped.
+    #[test]
+    fn item_stops_go_when_picked_up_and_are_never_skipped() {
+        let mut s = Store::open(&temp_dir("item-stops"));
+        let item = |name: &str, x: f32, flag: u32| Waypoint {
+            items: vec![flag],
+            ..wp(name, x, 2000.)
+        };
+        let r = s
+            .create_route(&NewRoute {
+                quest: String::new(),
+                name: "Items".into(),
+                waypoints: vec![
+                    item("Rune Arc", 1000., 11),
+                    item("Stone", 1005., 12),
+                    wp("Spot", 1010., 2000.),
+                    wp("Grace", 1015., 2000.),
+                    item("Far", 3000., 13),
+                ],
+                ..serde_json::from_str("{\"name\":\"Items\"}").unwrap()
+            })
+            .unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        let mut watch = ItemWatch::default();
+        let mut on: Vec<u32> = Vec::new();
+        let mut look = |s: &mut Store, x: f32, on: &[u32]| {
+            let seen = s.followed().unwrap();
+            watch.of(seen.route(), &Who::Character("slot0".into()));
+            let states: BTreeMap<u32, ItemState> = seen
+                .pending()
+                .filter(|w| !w.items.is_empty())
+                .map(|w| {
+                    let picked = w.items.iter().all(|f| on.contains(f));
+                    let near = (w.x - x).abs() <= GRACE_NEAR_M;
+                    (w.id, watch.step(w.id, Some(picked), near))
+                })
+                .collect();
+            s.observe_looks(
+                MapName::Overworld,
+                [x, 2000.],
+                Height::default(),
+                &Looks {
+                    items: &|w| states.get(&w.id).copied().unwrap_or(ItemState::NotItem),
+                    walked: &|_| true,
+                    stands: &|_| None,
+                },
+                1,
+            )
+        };
+        // At all of them, nothing picked up: the two plain stops only.
+        while look(&mut s, 1010., &on) {}
+        let state = |s: &Store| -> Vec<(u32, DoneState)> {
+            s.routes[&r.id]
+                .file
+                .progress
+                .iter()
+                .map(|d| (d.waypoint, d.state))
+                .collect()
+        };
+        use DoneState::Reached;
+        assert_eq!(state(&s), vec![(3, Reached), (4, Reached)]);
+        assert_eq!(s.next_waypoint().unwrap().waypoint.id, 1);
+        // The second one first, then another character's save (all on, far
+        // from the last): that one stays.
+        on.push(12);
+        assert!(look(&mut s, 1010., &on));
+        on.extend([11, 13]);
+        assert!(look(&mut s, 1010., &on));
+        assert!(!look(&mut s, 1010., &on));
+        assert_eq!(
+            state(&s)[2..],
+            [(2, Reached), (1, Reached)],
+            "picked up in any order, none skipped"
+        );
+        // Picked up before: passing it is enough.
+        assert!(look(&mut s, 3000., &on));
+        assert_eq!(state(&s).len(), 5);
+    }
+
+    /// Stage 71: files of 0.5.6 and later trials load with their progress
+    /// and are written back without what they did not have.
+    #[test]
+    fn older_route_files_keep_their_progress() {
+        let dir = temp_dir("older-route");
+        std::fs::create_dir_all(dir.join("routes")).unwrap();
+        let old = r#"{"format":"wayfarers-codex-route","version":1,"name":"Old","radius_m":30.0,
+            "waypoints":[{"id":65,"name":"Academy","x":1800.7,"y":4808.0,"map":"overworld","h":360.6},
+            {"id":11,"name":"Rune Arc","x":1751.0,"y":4894.9,"map":"overworld","h":372.6},
+            {"id":63,"name":"Church","x":1794.0,"y":4893.4,"map":"overworld","h":372.6,"grace":71402}],
+            "progress":[{"waypoint":65,"state":"reached","unix_ms":5},
+            {"waypoint":11,"state":"skipped","unix_ms":6}]}"#;
+        std::fs::write(dir.join("routes/old.json"), old).unwrap();
+        let mut s = Store::open(&dir);
+        s.set_active(Some("old")).unwrap();
+        assert_eq!(s.next_waypoint().unwrap().waypoint.id, 63);
+        assert!(s.observe_at(
+            MapName::Overworld,
+            1794.,
+            4893.4,
+            Height {
+                h: Some(372.6),
+                ..Default::default()
+            },
+            9
+        ));
+        let file: RouteFile =
+            serde_json::from_slice(&std::fs::read(dir.join("routes/old.json")).unwrap()).unwrap();
+        assert_eq!(file.progress.len(), 3);
+        assert_eq!(file.progress[1].state, DoneState::Skipped);
+        assert!(file.waypoints.iter().all(|w| w.items.is_empty()));
+        assert!(file.waypoints.iter().all(|w| w.needs.is_empty()));
+        let text = std::fs::read_to_string(dir.join("routes/old.json")).unwrap();
+        assert!(!text.contains("needs"), "no empty field written: {text}");
+        assert!(!text.contains("quest"), "no empty field written: {text}");
+    }
+
+    /// Stage 72: a route made for a questline keeps the line's id, which
+    /// the page finds it again by; an edit that does not send it keeps it.
+    #[test]
+    fn a_quest_s_route_keeps_its_quest_through_edits() {
+        let dir = temp_dir("quest-route");
+        let mut s = Store::open(&dir);
+        let mut new = new_route("Sorcerer Thops's quest", vec![wp("Step 3", 1933.0, 4972.1)]);
+        new.quest = " thops ".into();
+        let r = s.create_route(&new).unwrap();
+        assert_eq!(r.quest, "thops");
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains(r#""quest":"thops""#), "{json}");
+        let file = std::fs::read_to_string(dir.join(format!("routes/{}.json", r.id))).unwrap();
+        assert!(file.contains(r#""quest": "thops""#), "{file}");
+        // An older page's edit (no "quest"): kept.
+        let edit: RouteEdit = serde_json::from_str(&format!(
+            r#"{{"rev":{},"name":"Thops","radius_m":30,"waypoints":[]}}"#,
+            r.rev
+        ))
+        .unwrap();
+        let r = s.update_route(&r.id, &edit).unwrap();
+        assert_eq!(r.quest, "thops");
+        assert_eq!(Store::open(&dir).route(&r.id).unwrap().quest, "thops");
+        // Cleared only when sent empty.
+        let r = s
+            .update_route(
+                &r.id,
+                &RouteEdit {
+                    quest: Some(String::new()),
+                    rev: r.rev,
+                    name: r.name.clone(),
+                    radius_m: r.radius_m,
+                    waypoints: Vec::new(),
+                    by_hand: false,
+                },
+            )
+            .unwrap();
+        assert!(r.quest.is_empty());
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("\"quest\":"), "{json}");
+    }
+
+    /// Stage 72: a stop that waits on a quest carries what it waits on,
+    /// through a save and to the guide; the page clears it, and "skip"
+    /// skips that stop alone.
+    #[test]
+    fn a_stop_waiting_on_a_quest_keeps_its_note_and_can_be_skipped() {
+        let dir = temp_dir("quest-stop");
+        let mut s = Store::open(&dir);
+        let gated = Waypoint {
+            items: vec![400360],
+            needs: "  Sorcerer Thops's quest ".into(),
+            ..wp("Thops's Bell Bearing", 1933.0, 4972.1)
+        };
+        let r = s
+            .create_route(&new_route(
+                "Academy",
+                vec![
+                    wp("first", 1000.0, 2000.0),
+                    wp("second", 1100.0, 2000.0),
+                    gated,
+                ],
+            ))
+            .unwrap();
+        assert_eq!(r.waypoints[2].needs, "Sorcerer Thops's quest", "trimmed");
+        let file = std::fs::read_to_string(dir.join(format!("routes/{}.json", r.id))).unwrap();
+        assert!(
+            file.contains(r#""needs": "Sorcerer Thops's quest""#),
+            "{file}"
+        );
+        assert_eq!(file.matches("needs").count(), 1, "only where set: {file}");
+        let reopened = Store::open(&dir);
+        assert_eq!(
+            reopened.route(&r.id).unwrap().waypoints[2].needs,
+            "Sorcerer Thops's quest"
+        );
+
+        // Too long for a line in the game: refused, as a long name is.
+        let mut ws = r.waypoints.clone();
+        ws[2].needs = "q".repeat(MAX_NAME_CHARS + 1);
+        let edit = RouteEdit {
+            quest: None,
+            rev: r.rev,
+            name: r.name.clone(),
+            radius_m: r.radius_m,
+            waypoints: ws,
+            by_hand: false,
+        };
+        assert!(matches!(
+            s.update_route(&r.id, &edit),
+            Err(StoreError::Invalid(_))
+        ));
+
+        // "skip" from the page's JSON: that stop alone, the others stay.
+        let skip: ProgressAction = serde_json::from_str(&format!(
+            r#"{{"action":"skip","waypoint":{}}}"#,
+            r.waypoints[2].id
+        ))
+        .unwrap();
+        let v = s.progress(&r.id, &skip, 5).unwrap();
+        assert_eq!(states(&v), [".", ".", "S"]);
+        assert_eq!(v.next, Some(0));
+        s.progress(
+            &r.id,
+            &ProgressAction::Toggle {
+                waypoint: r.waypoints[0].id,
+            },
+            6,
+        )
+        .unwrap();
+        let v = s
+            .progress(
+                &r.id,
+                &ProgressAction::Skip {
+                    waypoint: r.waypoints[0].id,
+                },
+                7,
+            )
+            .unwrap();
+        assert_eq!(states(&v), ["R", ".", "S"], "a done one stays done");
+        assert_eq!(
+            s.progress(&r.id, &ProgressAction::Skip { waypoint: 999 }, 8),
+            Err(StoreError::NotFound)
+        );
+
+        // The page clears it once the quest step is reached.
+        let v = s.progress(&r.id, &ProgressAction::Reset, 9).unwrap();
+        let mut ws = v.waypoints.clone();
+        ws[2].needs.clear();
+        let edit = RouteEdit {
+            quest: None,
+            rev: v.rev,
+            name: v.name.clone(),
+            radius_m: v.radius_m,
+            waypoints: ws,
+            by_hand: false,
+        };
+        let v = s.update_route(&r.id, &edit).unwrap();
+        assert!(v.waypoints[2].needs.is_empty());
+        let file = std::fs::read_to_string(dir.join(format!("routes/{}.json", r.id))).unwrap();
+        assert!(!file.contains("needs"), "{file}");
+    }
+
+    #[test]
+    fn a_marker_under_its_floor_is_reached_where_the_player_stands() {
+        let wp: Waypoint = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "Mimic Tear", "map": "underground",
+            "x": 4871.3, "y": 7021.1, "h": -222.9
+        }))
+        .unwrap();
+        let file = RouteFile {
+            radius_m: 30.0,
+            ..serde_json::from_value(serde_json::json!({
+                "format": ROUTE_FORMAT, "version": 1, "name": "t", "waypoints": [wp.clone()]
+            }))
+            .unwrap()
+        };
+        let here = |z: f32, stands: Option<f32>| {
+            let height = Height {
+                h: Some(z),
+                ..Height::default()
+            };
+            near_flat(
+                &file,
+                &wp,
+                MapName::Underground,
+                [4870.9, 7021.3],
+                height,
+                &|_| stands,
+            )
+        };
+        assert!(!here(-193.3, None));
+        assert!(here(-193.3, Some(-193.48)));
+        assert!(!here(-160.0, Some(-193.48)));
     }
 }

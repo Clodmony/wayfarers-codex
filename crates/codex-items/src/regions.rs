@@ -24,6 +24,8 @@
 
 use codex_core::coords::MapName;
 use codex_core::paths::{Link, LinkEnd, LinkKind};
+use codex_core::ways::actions::ROTATING_LIFT;
+use codex_core::ways::{Gate, GateKind};
 use codex_map::pathgraph::Join;
 
 const fn step(from: [f32; 3], to: [f32; 3], two_way: bool) -> Join {
@@ -121,6 +123,16 @@ const fn over(kind: LinkKind, from: [f32; 3], to: [f32; 3], two_way: bool) -> Wa
         two_way,
         needs: None,
         name: None,
+    }
+}
+
+/// A ride on the Academy of Raya Lucaria's waterwheel: it always turns,
+/// the same way round, so nothing is called or opened and nothing goes
+/// back the same way.
+const fn wheel(from: [f32; 3], to: [f32; 3]) -> Way {
+    Way {
+        name: Some(ROTATING_LIFT),
+        ..over(LinkKind::Lift, from, to, false)
     }
 }
 
@@ -246,45 +258,28 @@ pub const WAYS: &[Way] = &[
         false,
     ),
     // --- The Academy of Raya Lucaria ---
-    // The rotating lift past the graveyard behind the Church of the
-    // Cuckoo, up to the Schoolhouse Classroom's floor (stage 50c). Its
-    // part (AEG257_001_0500, the academy's only one of that model) has no
-    // entity id: no script runs it, it turns on its own, so neither the
-    // lift events nor the ladder list know it. The navmesh has its two
-    // landings 27.6 m above each other and nothing between; the guides
-    // use it the same way, stepping on and letting it carry them up
-    // (Fextralife's Raya Lucaria walkthrough). Without it the whole upper
-    // academy (the Schoolhouse, the Debate Parlor, the Red Wolf, the
-    // Grand Library, Rennala) is only reached by dropping from it.
-    over(
-        LinkKind::Lift,
-        [1927.5, 4960.2, 397.8],
-        [1927.2, 4958.8, 370.2],
-        true,
-    ),
-    // The same lift's lower part (stage 50d): it goes on down from the
-    // graveyard's landing to the waterwheel's floor (265 m), where the
-    // Abductor Virgin, the Longtail Cat Talisman and the Lost Ashes of War
-    // are; nothing else leads there (the navmesh's piece there only leads
-    // back up). On the way down the player jumps off onto a rocky
-    // platform (325 m: the Avionette Soldier Ashes) and back on. The
-    // navmesh has the lift's stops in its column (370.2, 302.2, 265.0 m)
-    // and nothing between; the guides use it the same way (Fextralife:
-    // Longtail Cat Talisman, taking the lift down; Avionette Soldier
-    // Ashes, hopping off part-way onto a ledge of rock; Academy of Raya
-    // Lucaria, going back up on it).
-    over(
-        LinkKind::Lift,
-        [1927.2, 4958.8, 370.2],
-        [1918.2, 4960.2, 265.0],
-        true,
-    ),
-    over(
-        LinkKind::Lift,
-        [1927.2, 4958.8, 370.2],
-        [1921.5, 4944.2, 325.0],
-        true,
-    ),
+    // The waterwheel behind the Church of the Cuckoo (AEG257_001_0500, the
+    // academy's only one of that model, no entity id: no script runs it,
+    // it turns on its own). Its platforms go round: up on the east side,
+    // down on the west side, 18.6 m to either side of its middle at
+    // 1905, 4950. So each ride goes one way only.
+    // Up (ridden in the game: on at the hall past the graveyard, off at
+    // the north edge of the Schoolhouse Classroom's floor), from the
+    // wheel's floor (265 m: the Abductor Virgin, the Longtail Cat
+    // Talisman) and past the hall (370 m).
+    wheel([1927.2, 4958.8, 370.2], [1925.8, 4955.5, 398.0]),
+    wheel([1923.5, 4949.0, 266.0], [1927.2, 4958.8, 370.2]),
+    wheel([1923.5, 4949.0, 266.0], [1925.8, 4955.5, 398.0]),
+    // Down: from the west end of the same floor (401 m), past a ledge of
+    // rock on the north side (321 m: the Avionette Soldier Ashes), to the
+    // wheel's floor. Nothing stands at 370 m on that side. The guides go
+    // the same way (Fextralife's walkthrough: back where the lift was
+    // left, turn left, and at the end take the lift going down; off early
+    // where the ground sticks out).
+    wheel([1884.8, 4958.0, 401.0], [1887.2, 4945.2, 321.0]),
+    wheel([1884.8, 4958.0, 401.0], [1886.5, 4950.0, 265.0]),
+    // From the ledge on down.
+    wheel([1887.2, 4945.2, 321.0], [1886.5, 4950.0, 265.0]),
     // --- The Subterranean Shunning-Grounds and Deeproot Depths ---
     // From the Frenzied Flame Proscription (the Shunning-Grounds' bottom,
     // on the land's map) through two hidden walls to the Root-Facing
@@ -417,9 +412,15 @@ pub fn links() -> Vec<Link> {
                 at: w.to.1,
             },
             two_way: w.two_way,
+            gate: (w.name == Some(ROTATING_LIFT)).then(|| Gate {
+                free: true,
+                hand: true,
+                ..Gate::transition(GateKind::Lift, 0, w.from.1, ROTATING_LIFT.into())
+            }),
             needs: w.needs.map(str::to_string),
             entity: 0,
             name: w.name.map(str::to_string),
+            doubtful: false,
         })
         .collect()
 }
@@ -464,6 +465,10 @@ mod tests {
                 // the words for how.
                 LinkKind::Warp => assert!(!l.two_way && l.name.is_some(), "{l:?}"),
                 LinkKind::Dungeon => assert!(l.name.is_some(), "{l:?}"),
+                // The waterwheel only goes round.
+                LinkKind::Lift if l.name.as_deref() == Some(ROTATING_LIFT) => {
+                    assert!(!l.two_way, "{l:?}")
+                }
                 // A lift goes both ways, top first.
                 LinkKind::Lift => assert!(l.two_way && l.from.at[2] > l.to.at[2], "{l:?}"),
                 // A way on foot upward is stairs (both ways).
@@ -485,6 +490,26 @@ mod tests {
         assert_eq!(needs("Fire Giant"), 1);
         assert_eq!(needs("Pureblood Knight's Medal"), 1);
         assert_eq!(needs("Abductor Virgin"), 1);
+        // The waterwheel's rides are open while playing, each one way.
+        let wheel: Vec<_> = links
+            .iter()
+            .filter(|l| l.name.as_deref() == Some(ROTATING_LIFT))
+            .collect();
+        assert_eq!(wheel.len(), 6);
+        let live = codex_core::ways::WorldState::observed();
+        for l in wheel {
+            assert!(l.available(false, &live) && !l.available(true, &live));
+            assert!(l.stop(false, &live).is_none() && l.action(true, &live).is_none());
+            let a = l.action(false, &live).unwrap();
+            let up = l.to.at[2] > l.from.at[2];
+            assert!(
+                a.instruction()
+                    .ends_with(if up { "ride up" } else { "ride down" })
+            );
+            // Up in the east, down in the west.
+            assert_eq!(up, l.from.at[0] > 1905.0);
+            assert!(!a.informs());
+        }
         // Stage 50c: the Study Hall's turned hall needs the statue; the
         // fights the game moves the player into and out of (Rennala's
         // second phase, the Fell Twins) are warps both ways round.

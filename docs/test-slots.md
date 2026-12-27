@@ -22,7 +22,8 @@ keeps the slot afterwards (the lock files are closed for it).
   portable me3 and downloads are links to the shared ones. Until a slot has
   built its own map, the page test uses the shared one.
 - **Ports:** the DLL serves on 47830 + n (the test flag file
-  `wayfarers_codex_port.txt` next to the DLL; never in a player install),
+  `wayfarers_codex_port.txt` next to the DLL; only a test build reads it, a
+  release's DLL serves on 47811 in a slot too, one such run at a time),
   the page test's preview on 47850 + n.
 - **Prefix and save:** every game runs in a Steam folder and Wine prefix
   of the slot's own (`$S/slot-<n>/slot-steam`; the co-op and Windows-flow

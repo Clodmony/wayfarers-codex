@@ -9,7 +9,7 @@
 //! too. Every few metres along the way, the points are a dotted golden
 //! line and their light one band on the ground that follows every bend.
 //!
-//! This module is the layout without the game: the way as a smooth curve
+//! This module is the layout without the game: the way as a polyline
 //! ([`Line`]) and the places of the lights on it ([`Line::spots`]). The
 //! places are counted from the waypoint, so a light stays where it is
 //! while the player walks; the game side lets each rise out of the ground
@@ -18,10 +18,7 @@
 use crate::curve::{Curve, flat};
 use crate::guide::{GuideSettings, GuideTarget};
 
-/// The curve has a point about every this many metres.
-pub const FINE: f32 = 0.5;
-/// The way is taken this far past the line's end before it is smoothed,
-/// so that the end of the line does not bend with what is cut off.
+/// Keep this much path beyond the visible end to measure headings.
 pub const MARGIN: f32 = 10.0;
 /// A line shorter than this is not shown (the waypoint is at the feet).
 pub const MIN_LENGTH: f32 = 2.0;
@@ -72,7 +69,7 @@ impl Look {
     pub const CLEAR: Look = Look {
         every: 1,
         ahead: AHEAD,
-        up: 0.2,
+        up: 1.2,
         gap: 3.0,
     };
 
@@ -103,6 +100,9 @@ impl Look {
 #[derive(Clone, Debug)]
 pub struct Line {
     pub curve: Curve,
+    /// Each landing has its own curve and heading, with its start
+    /// measured along the whole route including the intervening gaps.
+    landings: Vec<(f32, Line)>,
     /// Whether the curve's heights are the path's own (the floor to stand
     /// on); otherwise they are the player's and the ground is to be found.
     pub on_ground: bool,
@@ -160,7 +160,8 @@ pub fn line(
     if !settings.enabled {
         return None;
     }
-    let (mut points, on_ground, from) = crate::grace::way_from(target, player)?;
+    let (mut walks, on_ground, from) = crate::grace::stretches(target, player, look.ahead)?;
+    let mut points = walks.next()?.points;
     let to_waypoint = Curve::new(&points).len();
     // Counted from the waypoint the way turned at, while it goes round
     // one just reached: from the player to the first path point on the
@@ -185,6 +186,9 @@ pub fn line(
     };
     for ((_, p), leg) in onward.iter().zip(&target.onward_legs) {
         let own = on_ground && leg.heights;
+        if on_ground && (!own || points.last() != leg.points.first()) {
+            break;
+        }
         for q in &leg.points {
             points.push(if own { *q } else { [q[0], height, q[2]] });
         }
@@ -196,45 +200,50 @@ pub fn line(
             // waypoint: it ends there.
             break;
         }
-        points.push([p[0], height, p[2]]);
+        if !on_ground {
+            points.push([p[0], height, p[2]]);
+        }
     }
-    let (curve, knots) = Curve::through_knots(&cut(&points, look.ahead + MARGIN), FINE);
-    if curve.is_empty() {
+    // Each bend and grade change is a hard anchor. Interpolate only
+    // along the actual segments, independent of the effect density.
+    let curve = Curve::new(&cut(&points, look.ahead + MARGIN));
+    let keys = (target.route.clone(), keys_from);
+    let landings: Vec<_> = walks
+        .map(|walk| {
+            let offset = walk.offset;
+            let curve = Curve::new(&walk.points);
+            (
+                offset,
+                Line {
+                    to_waypoint: curve.len(),
+                    curve,
+                    landings: Vec::new(),
+                    on_ground,
+                    frame: target.frame.clone(),
+                    keys: keys.clone(),
+                    count_from: count_from - offset,
+                },
+            )
+        })
+        .collect();
+    if curve.is_empty() && landings.iter().all(|(_, l)| l.curve.is_empty()) {
         return None;
     }
-    // Counted along the smooth line: a corner rounded tighter or wider
-    // as the player comes nearer does not move the places past it.
-    let count_from = along_curve(&knots, count_from);
     Some(Line {
         curve,
+        landings,
         on_ground,
         frame: target.frame.clone(),
         to_waypoint,
-        keys: (target.route.clone(), keys_from),
+        keys,
         count_from,
     })
-}
-
-/// Metres `d` along the straight hops of the way as metres along its
-/// smooth line, from the `knots` ([`Curve::through_knots`]): exact at the
-/// way's points, in between in proportion; past the last one (beyond what
-/// the line shows) and before the first as they are.
-fn along_curve(knots: &[[f32; 2]], d: f32) -> f32 {
-    let i = knots.partition_point(|k| k[0] < d);
-    match (i.checked_sub(1).and_then(|j| knots.get(j)), knots.get(i)) {
-        (Some(a), Some(b)) if b[0] - a[0] > f32::EPSILON => {
-            a[1] + (b[1] - a[1]) * (d - a[0]) / (b[0] - a[0])
-        }
-        (_, Some(b)) if i == 0 => d - b[0] + b[1],
-        (_, Some(b)) => b[1],
-        (Some(a), None) => a[1] + d - a[0],
-        (None, None) => d,
-    }
 }
 
 /// A light on the line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
+    stretch: usize,
     /// Counted from the waypoint back toward the player (and below zero
     /// past it): the same number is the same place on the way, wherever
     /// the player is.
@@ -247,33 +256,64 @@ pub struct Spot {
 }
 
 impl Line {
+    /// Distinct keys also separate the moving emitters' histories. A long
+    /// frame can skip a short gap; even then no ribbon may connect it.
+    pub fn flow(&self, look: &crate::flow::Look, time: f64) -> Vec<crate::flow::Runner> {
+        let mut out = self.runners(look, time);
+        for (i, (offset, line)) in self.landings.iter().enumerate() {
+            let local = crate::flow::Look {
+                from: look.from - offset,
+                ahead: look.ahead - offset,
+                offset: *offset,
+                ..*look
+            };
+            for mut runner in line.runners(&local, time) {
+                if out.len() == crate::flow::CAP {
+                    return out;
+                }
+                runner.s += offset;
+                runner.key = ((i as i64 + 1) << 32) | i64::from(runner.key as u32);
+                out.push(runner);
+            }
+        }
+        out
+    }
+
     /// The lights of the line for `look`, nearest first: at every
     /// `look.every`-th place from the player to the line's end.
     pub fn spots(&self, look: &Look) -> Vec<Spot> {
-        let end = look.ahead.min(self.curve.len());
+        let mut out = Vec::new();
+        self.add_spots(look, 0, 0., &mut out);
+        for (i, (offset, line)) in self.landings.iter().enumerate() {
+            line.add_spots(look, i + 1, *offset, &mut out);
+        }
+        out
+    }
+
+    fn add_spots(&self, look: &Look, stretch: usize, offset: f32, out: &mut Vec<Spot>) {
+        let end = (look.ahead - offset).min(self.curve.len());
         if end < MIN_LENGTH {
-            return Vec::new();
+            return;
         }
         let every = look.every.max(1) as i32;
         // The nearest: the first place from the waypoint that is not
         // behind the player.
         let mut key = (self.count_from / STEP).floor() as i32;
         key -= key.rem_euclid(every);
-        let mut out = Vec::new();
         while out.len() < CAP {
             let s = self.count_from - key as f32 * STEP;
             if s > end {
                 break;
             }
             out.push(Spot {
+                stretch,
                 key,
-                s,
+                s: s + offset,
                 at: self.curve.at(s),
                 yaw: self.curve.heading(s, HEADING_OVER).0,
             });
             key -= every;
         }
-        out
     }
 }
 
@@ -295,11 +335,55 @@ pub const DEPTH_M: f32 = 10.0;
 /// (metres): the line does not end at the heels when the camera turns.
 pub const KEEP_PAST_M: f32 = 25.0;
 
+/// The floor and the highest safe light centre at one point on a walk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Column {
+    pub floor: f32,
+    pub limit: f32,
+}
+
+impl Column {
+    /// Leave room for the glow even at the lowest point of an arch.
+    pub fn new(floor: f32, ceiling: Option<f32>) -> Option<Self> {
+        let top = ceiling.unwrap_or(floor + 1.62);
+        let limit = (top - 0.12).min(floor + 1.5);
+        (floor.is_finite() && top.is_finite() && floor + 0.15 <= limit)
+            .then_some(Self { floor, limit })
+    }
+
+    pub(crate) fn raw(self, up: f32) -> Option<f32> {
+        (self.floor.is_finite()
+            && self.limit.is_finite()
+            && up.is_finite()
+            && up >= 0.15
+            && self.floor + 0.15 <= self.limit)
+            .then_some((self.floor + up).min(self.limit))
+    }
+}
+
+/// Only sample neighbours in this walking run. The guide splits at actions
+/// before layout. An unsupported point likewise ends the filter on both sides.
+pub fn height(samples: &[Option<Column>], i: usize, up: f32, smooth: bool) -> Option<f32> {
+    let sample = samples[i]?;
+    let mid = sample.raw(up)?;
+    if smooth
+        && i > 0
+        && i + 1 < samples.len()
+        && let (Some(a), Some(b)) = (
+            samples[i - 1].and_then(|c| c.raw(up)),
+            samples[i + 1].and_then(|c| c.raw(up)),
+        )
+    {
+        Some((0.25 * a + 0.5 * mid + 0.25 * b).clamp(sample.floor + 0.15, sample.limit))
+    } else {
+        Some(mid)
+    }
+}
+
 /// What the game side does with one light of the line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Do {
-    /// Make light `id` at `at` (on the ground: the height is the
-    /// ground's), all the way under it (risen 0).
+    /// Make light `id` below its settled centre `at` (risen 0).
     Make { id: u32, at: [f32; 3], yaw: f32 },
     /// Put light `id` again: it moved, rose or sank (`rise` from 0, under
     /// the ground, to 1, standing).
@@ -321,9 +405,10 @@ pub struct Held {
     /// on is no more (another waypoint, a way found anew): then it stays
     /// while it is behind the player and sinks where it is otherwise.
     pub key: Option<i32>,
-    /// Where it stands (frame position, on the ground) and the way's
-    /// direction there.
+    /// Settled centre in frame coordinates and the way's direction there.
     pub at: [f32; 3],
+    column: Column,
+    up: f32,
     pub yaw: f32,
     /// How far it has risen out of the ground (1: it stands), and
     /// whether it is sinking to be given back.
@@ -380,16 +465,34 @@ impl Lights {
         &self.frame
     }
 
+    /// A background solve can arrive after some lights have risen.
+    /// Retire displaced lights in place instead of moving them sideways.
+    /// The existing make budget and rise/sink animation do the handover.
+    pub fn settle(&mut self, way: &Line, look: &Look) {
+        if self.frame != way.frame || self.keys.as_ref() != Some(&way.keys) {
+            return;
+        }
+        let wanted = way.spots(look);
+        for h in &mut self.held {
+            if let Some(w) = wanted.iter().find(|w| Some(w.key) == h.key)
+                && flat(w.at, h.at) > MOVE_M
+            {
+                h.key = None;
+                h.leaving = true;
+            }
+        }
+    }
+
     /// One look: the player at `here` in `frame`, the way as it is now
     /// (none: the route's end, or nothing to show: everything sinks).
-    /// `floor`: the ground's height at a place on the way.
+    /// `sample`: floor and headroom at a new place on the way.
     pub fn step(
         &mut self,
         here: [f32; 3],
         frame: &str,
         way: Option<&Line>,
         look: &Look,
-        floor: &dyn Fn([f32; 3]) -> f32,
+        sample: &dyn Fn([f32; 3]) -> Option<Column>,
     ) -> Vec<Do> {
         let mut acts = Vec::new();
         if self.held.is_empty() && way.is_none() {
@@ -400,7 +503,8 @@ impl Lights {
             return acts;
         }
         let wanted = way.map(|w| w.spots(look)).unwrap_or_default();
-        if self.frame != frame {
+        let reframed = self.frame != frame;
+        if reframed {
             // Another frame: the places kept are in the one before. Those
             // on the way are put anew below; the others go at once.
             self.held.retain(|h| {
@@ -431,6 +535,31 @@ impl Lights {
             }
             self.keys = Some(w.keys.clone());
         }
+        // Keep the column of a standing light at its actual position, even
+        // if the path cursor shifted a little. A height change reuses it.
+        let columns: Vec<_> = wanted
+            .iter()
+            .map(|w| {
+                self.held
+                    .iter()
+                    .find(|h| !reframed && h.key == Some(w.key) && flat(h.at, w.at) <= MOVE_M)
+                    .map(|h| h.column)
+                    .or_else(|| sample(w.at))
+            })
+            .collect();
+        let placed: Vec<_> = wanted
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                let mut spot = *w;
+                let smooth = i > 0
+                    && i + 1 < wanted.len()
+                    && wanted[i - 1].stretch == w.stretch
+                    && wanted[i + 1].stretch == w.stretch;
+                spot.at[1] = height(&columns, i, look.up, smooth)?;
+                Some((spot, columns[i]?))
+            })
+            .collect();
         let nearest = wanted.first().map(|w| w.key);
         let every = look.every.max(1) as i32;
         // The way's direction at the player: what lies against it is
@@ -444,17 +573,26 @@ impl Lights {
         };
         for h in &mut self.held {
             let before = (h.at, h.rise);
-            let spot = h.key.and_then(|k| wanted.iter().find(|w| w.key == k));
+            let spot = h.key.and_then(|k| placed.iter().find(|(w, _)| w.key == k));
             match spot {
-                Some(w) if flat(h.at, w.at) <= JUMP_M => {
+                Some((w, column)) if flat(h.at, w.at) <= JUMP_M => {
                     h.leaving = false;
                     h.passed = false;
                     h.yaw = w.yaw;
-                    if flat(h.at, w.at) > MOVE_M {
-                        h.at = [w.at[0], floor(w.at), w.at[2]];
+                    if reframed || flat(h.at, w.at) > MOVE_M {
+                        h.at = w.at;
                     }
+                    h.at[1] = w.at[1];
+                    h.column = *column;
+                    h.up = look.up;
                 }
                 _ => {
+                    if h.up != look.up
+                        && let Some(y) = h.column.raw(look.up)
+                    {
+                        h.at[1] = y;
+                        h.up = look.up;
+                    }
                     if spot.is_some() {
                         h.key = None;
                     }
@@ -492,7 +630,7 @@ impl Lights {
             !gone
         });
         let mut made = 0;
-        for w in &wanted {
+        for &(w, column) in &placed {
             if made >= MAKE_A_LOOK || self.held.len() >= CAP {
                 break;
             }
@@ -502,11 +640,13 @@ impl Lights {
             made += 1;
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
-            let at = [w.at[0], floor(w.at), w.at[2]];
+            let at = w.at;
             self.held.push(Held {
                 id,
                 key: Some(w.key),
                 at,
+                column,
+                up: look.up,
                 yaw: w.yaw,
                 rise: 0.0,
                 leaving: false,
@@ -670,7 +810,7 @@ mod tests {
                 .windows(2)
                 .map(|w| Curve::new(w).nearest(p.at).1)
                 .fold(f32::MAX, f32::min);
-            assert!(off < 2.0, "{p:?} is {off} m off the path");
+            assert!(off < 0.001, "{p:?} is {off} m off the path");
             assert!((p.at[1] - p.s / 10.0).abs() < 0.3, "{p:?}");
             // Each points along its own piece of the line.
             if p.s > 1.0 && p.s < l.curve.len() - 1.0 {
@@ -686,10 +826,13 @@ mod tests {
             }
             yaws.push(p.yaw);
         }
-        // North, east and what lies between were all pointed along.
+        // Both legs stay exactly on the original path.
         assert!(yaws.iter().any(|y| y.abs() < 0.1));
         assert!(yaws.iter().any(|y| (y - FRAC_PI_2).abs() < 0.1));
-        assert!(yaws.iter().any(|y| *y > 0.4 && *y < 1.2));
+        assert!(
+            yaws.iter()
+                .all(|y| y.abs() < 0.1 || (y - FRAC_PI_2).abs() < 0.1)
+        );
     }
 
     #[test]
@@ -828,6 +971,45 @@ mod tests {
 
     const FRAME: &str = "m60_42_36_00";
 
+    #[test]
+    fn steps_are_evened_within_each_floor_and_ceiling() {
+        let low = Column::new(0., Some(0.7));
+        assert!(Column::new(0., Some(0.26)).is_none());
+        assert!(Column::new(0., Some(f32::NAN)).is_none());
+        let base = Column::new(0., None);
+        let step = Column::new(0.4, None);
+        let y = |cols: [Option<Column>; 3], up| height(&cols, 1, up, true).unwrap();
+        assert!((y([base, step, base], 1.2) - 1.4).abs() < 0.001);
+        assert!((y([base, low, step], 1.2) - 0.58).abs() < 0.001);
+        assert!((y([base, step, base], 0.2) - 0.55).abs() < 0.001);
+        assert_eq!(y([None, step, base], 1.2), 1.6);
+        assert_eq!(y([base, step, None], 1.2), 1.6);
+    }
+
+    #[test]
+    fn changing_height_moves_standing_lights_in_place_even_under_an_arch() {
+        let mut lights = Lights::default();
+        let mut look = Look::CLEAR;
+        let way = line(&to_first(), [0.; 3], &on(), &look).unwrap();
+        let sample = |p: [f32; 3]| Column::new(0., (p[2] == 12.).then_some(0.9));
+        for _ in 0..30 {
+            lights.step([0.; 3], FRAME, Some(&way), &look, &sample);
+        }
+        let before = lights.held().to_vec();
+        assert!(before.iter().any(|h| (h.at[1] - 0.78).abs() < 0.001));
+        assert!(before.iter().any(|h| h.at[1] == 1.2));
+        look.up = 0.2;
+        let acts = lights.step([0.; 3], FRAME, Some(&way), &look, &|_| {
+            panic!("lost column")
+        });
+        assert_eq!(acts.len(), before.len());
+        for (a, b) in acts.iter().zip(before) {
+            assert!(
+                matches!(a, Do::Put { id, at, rise: 1., .. } if *id == b.id && at[1] == 0.2 && flat(*at,b.at) == 0.)
+            );
+        }
+    }
+
     /// The way to waypoint 1 at (0, 60) (north), and on round a sharp
     /// corner to waypoint 2 at (30, 30) (back to the south-east).
     fn to_first() -> GuideTarget {
@@ -877,7 +1059,9 @@ mod tests {
     /// One look at the way to `t` from `player`.
     fn look_at(lights: &mut Lights, t: &GuideTarget, player: [f32; 3]) -> Vec<Do> {
         let w = line(t, player, &on(), &Look::CLEAR);
-        lights.step(player, FRAME, w.as_ref(), &Look::CLEAR, &|p| p[1])
+        lights.step(player, FRAME, w.as_ref(), &Look::CLEAR, &|p| {
+            Column::new(p[1], None)
+        })
     }
 
     /// Watches a walk: a light never vanishes at once (it sinks from as
@@ -1113,6 +1297,33 @@ mod tests {
     }
 
     #[test]
+    fn delayed_drawing_retires_displaced_lights_in_place() {
+        let mut lights = Lights::default();
+        let t = on_map_target([0., 0., 100.], Vec::new());
+        for _ in 0..20 {
+            look_at(&mut lights, &t, [0.; 3]);
+        }
+        let side = on_map_target([2., 0., 100.], vec![[2., 0., 0.], [2., 0., 100.]]);
+        let way = line(
+            &side,
+            [0.; 3],
+            &GuideSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            &Look::CLEAR,
+        )
+        .unwrap();
+        lights.settle(&way, &Look::CLEAR);
+        let acts = look_at(&mut lights, &side, [0.; 3]);
+        assert!(
+            acts.iter()
+                .all(|a| !matches!(a,Do::Put{at,..} if at[0]>0.75))
+        );
+        assert!(lights.held().iter().any(|h| h.leaving));
+    }
+
+    #[test]
     fn a_place_moved_far_is_not_jumped_to() {
         let mut lights = Lights::default();
         let t = on_map_target([0.0, 0.0, 100.0], Vec::new());
@@ -1163,8 +1374,10 @@ mod tests {
         // Nothing to show and nothing held: nothing to do.
         let mut none = Lights::default();
         assert!(
-            none.step([0.0; 3], FRAME, None, &Look::CLEAR, &|p| p[1])
-                .is_empty()
+            none.step([0.0; 3], FRAME, None, &Look::CLEAR, &|p| Column::new(
+                p[1], None
+            ))
+            .is_empty()
         );
         // The way a frame behind: nothing changes.
         let mut other = t.clone();
@@ -1172,7 +1385,9 @@ mod tests {
         let w = line(&other, [0.0; 3], &on(), &Look::CLEAR);
         assert!(
             lights
-                .step([0.0; 3], FRAME, w.as_ref(), &Look::CLEAR, &|p| p[1])
+                .step([0.0; 3], FRAME, w.as_ref(), &Look::CLEAR, &|p| Column::new(
+                    p[1], None
+                ))
                 .is_empty()
         );
         // Into another frame: those not on the way go at once (their
@@ -1184,7 +1399,9 @@ mod tests {
         let mut gone = on_map_target([0.0, 0.0, 300.0], Vec::new());
         gone.frame = other.frame.clone();
         let w2 = line(&gone, [0.0; 3], &on(), &Look::CLEAR);
-        let acts = moved.step([0.0; 3], &other.frame, w2.as_ref(), &Look::CLEAR, &|p| p[1]);
+        let acts = moved.step([0.0; 3], &other.frame, w2.as_ref(), &Look::CLEAR, &|p| {
+            Column::new(p[1], None)
+        });
         assert_eq!(
             acts.iter().filter(|a| matches!(a, Do::Give { .. })).count(),
             n

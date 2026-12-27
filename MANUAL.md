@@ -5,12 +5,13 @@ install and start it, see the [README](README.md).
 
 ## On the page
 
-The page has a header (the map tabs, the tracking status and
-**Logbook**), a rail of tools on the left (Route, Markers, Items, Places,
+The page has a header (the mod's version under its name, the map tabs, the
+tracking status and **Logbook**), a rail of tools on the left (Route, Markers, Items, Places,
 Quests, Guide, Position, Devices) with the open tool's panel beside it,
 and the map. The panel's collapse button (top right of the panel) hides
 it to give the map more room; any tool in the rail opens it again. The
-page remembers which. On phones and narrow windows (up to 780 px) the
+page remembers which. The **Devices** tab names the version too. If the mod
+is updated while a page stays open, that page says so: reload it. On phones and narrow windows (up to 780 px) the
 tools are a bar at the bottom of the screen: a tool opens its panel as a
 drawer over the map, under the header, and the arrow at its top right
 closes it. The drawer starts closed on a phone and closes by itself
@@ -41,6 +42,11 @@ left; at the bottom right the zoom buttons, the **locate** button (back
 to where you are: your map, centred on you, following again) and
 **Route**, which starts a quick route (below). While a popup is open the
 bar and the map's buttons step aside, and come back when it closes.
+At the page's top right is the **time of day**, for playing full screen or
+in the Steam overlay. It is your computer's own time, with 12 or 24 hours
+as your browser's language has it; a click on it changes that for this
+browser, and the logbook's times follow. On a phone it is left out: the
+phone shows the time itself.
 
 - **Quick route:** press **Route** on the map (it turns into **Done**) and
   click the map where you want to go: every click is a waypoint at once,
@@ -164,7 +170,17 @@ bar and the map's buttons step aside, and come back when it closes.
   a line shows where it lands; the next waypoint and the progress go
   with it). On the map, a waypoint you picked on the map can be dragged
   to another spot at any time; one put on an item, a boss, a place or a
-  Site of Grace stays there (its tooltip says so).
+  Site of Grace stays there (its tooltip says so). **Best order** puts
+  the waypoints still ahead in the order that walks the least (**Undo**
+  brings the old one back), and when you have added, removed or moved
+  waypoints (up to 150 ahead) and it would save 50 m or more, a line under "Waypoints" says
+  so and leaves the route as it is until you press it. The top of the map
+  names the area you are in ("Siofra River"): **Add all** beside it puts
+  everything still to do there on a route in that order (what the Items tab's
+  filters show, the Sites of Grace and the bosses; its caves and catacombs
+  have their own). A route is ordered for 500 places at most (that many
+  take about a quarter of a minute, big dungeons longer): in a larger
+  area it offers the 500 nearest to you, as the crow flies.
   **Fit route** frames the route's waypoints on the map shown and stops
   following. The walking paths switch and the route's settings (name,
   reach distance, Delete) are below the list. A route can go across
@@ -172,13 +188,20 @@ bar and the map's buttons step aside, and come back when it closes.
   waypoints. Choose the route to follow; the bar at the bottom shows the next
   waypoint, its distance and direction (or its map, when it is on another
   one), and waypoints tick off when you get within the reach distance on
-  their map. Export a route as a file to share it; Import… loads one.
+  their map. A waypoint on what an enemy carries leads to the ground near
+  that enemy, not up to its perch; once you are there no way is shown any
+  more and the bar says "Dropped by an enemy here",
+  and how far above or below you when it is on another floor: look for it.
+  It ticks off when you pick the item up. A later waypoint's item right
+  beside you is led to first, but never before the place you died or a
+  waypoint you put first yourself ("Make next", or moved up in the list).
+  Export a route as a file to share it; Import… loads one.
 - **Walking path:** a helper, not a guarantee: paths and routes are worked
   out from the game's data and can be wrong in places, so look where you
   go. On your map, the page draws the path on foot to the
-  next waypoint (found on the game's own navigation meshes, the ground
-  the game's enemies walk on) and the bar gives its length ("612 m on
-  foot"). It follows you and is found again when the next waypoint
+  next waypoint (calculated from the shape of the game's own map: where
+  a character can walk, hop, drop and climb) and the bar gives its length
+  ("612 m on foot", ladders and falls counted). It follows you and is found again when the next waypoint
   changes and when you leave it: as soon as you are more than 15 m off
   it, or after about 2.5 seconds more than 7 m off it without coming back
   (another way beside it, a turn it did not take; a step around an enemy
@@ -186,19 +209,47 @@ bar and the map's buttons step aside, and come back when it closes.
   most, and stays as drawn when the new search leads straight back onto
   it. A waypoint reached early (within the reach distance) does not cut
   the path short: it goes on to the waypoint's place and round it to the
-  next one, until you have passed that place. It goes through the fog gates, seals, doors,
+  next one, until you have passed that place. When the game knows both
+  heights, you must also be within 4 m of the waypoint's elevation.
+  A map click without a height keeps its usual reach distance.
+  Does it lead you against something you cannot pass? Press "Wall here"
+  in the bar: that stretch is closed, and the page looks for a way round
+  ("Undo" opens it again). "Closed walls", in the bar and on the Guide
+  tab, lists the stretches closed by you or by the guide, each with
+  "Reopen".
+  A path can lead over narrow ledges, small hops, drops and ground that
+  hurts. The bar says what is ahead: "Walk slowly over the edge here",
+  "Run straight on and jump at the edge", how deep a drop is, and from
+  16 m on about how much of your health the fall costs (from 20 m it
+  kills, and no path takes one while there is another way).
+  It goes through the fog gates, seals, doors,
   ladders and lifts your game's map layouts mark (so into Stormveil past
-  Margit's fog gate); a fog gate stays shut until its boss is beaten, a
-  seal until you have its key. It takes the **spiritsprings**, on
+  Margit's fog gate). With the game running it follows your world: a
+  boss's fog wall stays shut until the boss is beaten (the way into its
+  arena is open), a locked door, a seal or a Grand Lift until you hold its
+  key or medallion, a door that opens from one side only from that side,
+  the Shadow Keep's flooded Church District until it is drained. When
+  such a way closes the route, the path leads to it and the bar says what
+  opens it: the boss and where it stands (its name hidden in spoiler-free
+  mode), the key, whether you hold it and where the nearest one lies, or
+  the lever, the enemy or the quest step (the page names the people and
+  the tower, not in spoiler-free mode). Where a door opens once an enemy
+  is dead, the path leads to the enemy, then to the magic circle it has to
+  be lured into, then through the door. Where something has to be done
+  first (the wise beasts to hit, the flames and fire pillars to light), it
+  leads to each of them in turn, the nearest first, as far as a way to
+  them is known. A
+  **hidden wall** keeps no place out of a route: the path leads to it and
+  the bar says to hit it (in spoiler-free mode only that the way goes on
+  there), and leads on once it is gone. It takes the **spiritsprings**, on
   all maps: up on the spectral steed to the ledges the jump reaches, and
   down into one from the ground beside the wind, so also off a high wall
   the jump itself does not reach ("ride the spiritspring up", "drop
   into the spiritspring"). Where you can walk around as well, the spring
   is taken when it saves 40 m or more. They are read from your game's
   map layouts (39 in the Lands Between, 18 in the Realm of Shadow, five
-  of those sealed by a stone cairn); one in Liurnia, west of the
-  Converted Tower, has no ground above it on the path map and is only
-  marked. In the **Realm of Shadow** it takes
+  of those sealed by a stone cairn); a few whose landing is not known are
+  only marked. In the **Realm of Shadow** it takes
   the lifts, doors and kicked-down ladders of its castles and keeps
   (Belurat, Castle Ensis, the Shadow Keep and its Specimen Storehouse,
   Enir-Ilim, Midra's Manse), the Shadow Keep's stone coffin, and the
@@ -206,16 +257,13 @@ bar and the map's buttons step aside, and come back when it closes.
   Between to a waypoint in the Realm of Shadow shows its part on each
   map. A connection says what it needs (Mohg and Radahn beaten for the
   cocoon, Messmer's Kindling for the sealing tree, a spring's stone
-  cairn broken, the Church District drained). A few stretches are not
-  on the path map (the Darklight Catacombs through to the Abyssal Woods,
-  the Dragon's Pit, the climb up the Jagged Peak, the Shadow Keep's
-  lower halls, parts of the Stone Coffin Fissure): there the line ends
+  cairn broken, the Church District drained). Where a stretch is not
+  on the path map, the line ends
   with a mark, "an unmapped stretch", and goes on where the stretch
   ends. Some places have no way back on foot (the Cerulean Coast, the
-  Jagged Peak, the Abyssal Woods, the Recluses' River below the Castle
-  Watering Hole): a route out of them says "no walking path". Where no walking path is known (most
-  legacy dungeons of the Lands Between beyond their first rooms, a jump, a waypoint on another island or
-  high up a cliff, or the paths still being built) the bar says "no
+  Stone Coffin Fissure, the Abyssal Woods, the Recluses' River below the
+  Castle Watering Hole): a route out of them says "no walking path". Where no walking path is known (a few
+  places no way on foot is known to, or the paths still being built) the bar says "no
   walking path: find your own way", with the straight distance and the
   direction, and the map shows only a faint dashed line **as the crow
   flies**: where the waypoint lies, not a way to get there. A path that
@@ -291,13 +339,11 @@ bar and the map's buttons step aside, and come back when it closes.
     with its two ends: the path leads to its start and goes on at its
     end. From Farum Azula, the Haligtree and Mohgwyn Palace no way
     leads back on foot (the game has none but fast travel).
-  - Not reached: the Moonlight Altar's way back down, the inside of
-    Raya Lucaria and of most other legacy dungeons beyond their first
-    rooms (so the abduction is only found from inside the academy),
-    Rya's teleport into Volcano Manor, the Ashen Capital, and whatever
-    the land's own paths do not reach (see above). Evergaols and the
-    Roundtable Hold are left out on purpose. The Realm of Shadow is not
-    joined to the other maps.
+  - Evergaols and the Roundtable Hold are left out on purpose.
+  - **"Older walking paths are used on: …":** the paths of this version
+    are made for one state of the game's map. If a mod changes the map, or
+    a game update did, they do not fit there, and the page says that older,
+    less exact paths are used on that map.
   - **Into caves, catacombs and other small dungeons:** the path goes
     on through the entrance of a cave, catacomb, tunnel, hero's grave,
     gaol or forge and inside it, over its steps and drops and with its
@@ -418,8 +464,8 @@ bar and the map's buttons step aside, and come back when it closes.
     and spirits; keys and progress; upgrades; materials and consumables),
     each with an icon and "picked up / on this map". Untick one to take
     it off the map; "show" and "hide" do so for a group, "show all" and
-    "hide all" for everything. Crafting materials, runes, arrows and
-    bolts and multiplayer items are hidden at first. The choice is saved
+    "hide all" for everything. Crafting materials, arrows and bolts
+    and multiplayer items are hidden at first. The choice is saved
     in `config.toml` (`[items] hidden`), so your phone shows the same.
     The source filter (treasures, enemy drops, boss rewards, NPC gifts,
     map fragments) and the counts per map work as before.
@@ -609,7 +655,7 @@ bar and the map's buttons step aside, and come back when it closes.
   below): on or off, the style (drawn guide, grace light or both), the
   grace light as a line or as rays and how bright it is, which parts of
   the drawn guide, its colour,
-  and from how far a Site of Grace is suggested for fast travel.
+  and for which walks a Site of Grace is suggested for fast travel.
 - **Position tab:** the raw position values, and the explored map's
   settings (see above).
 - **Follow** keeps the map centred on you (and brings you back to your own
@@ -636,7 +682,8 @@ you are; it shows only while a controller or the arrow keys are in use.
 | L2 R2 / LT RT | | Overworld, Underground, Realm of Shadow |
 | Options / Menu | | The logbook |
 | Create / View | | Split view (windows of 1000 px and wider) |
-| L3 | | Show where I am |
+| L3 | | Follow me: your map, centred on you |
+| R3 | | Best order for the route you follow, from where you are (Undo is under the route) |
 
 With the keys, go from the panel to the map with the right arrow. Drop-down
 lists and the guide's colour open as a list on the page. To type in a
@@ -647,39 +694,78 @@ the browser sees of the controller, and has a switch to turn controller
 support off. The page only answers a controller while it has the focus, so
 a browser beside the game is left alone while you play.
 
+## Report a problem
+
+If a path leads somewhere it should not, open the Route tab there and then
+and press "Report a problem" at its end. The page saves a text file with
+where you are, the next waypoint, the path and the log of this session,
+and says where the file is. User names in folders, addresses, device names
+and Steam ids are taken out; "What the file says" shows all of it. Nothing
+is sent by the mod: "Open the form on GitHub" opens the project's form with
+the version and the place filled in, and you attach the file there. The
+newest 20 reports are kept in `wayfarers_codex/reports`. Phones and tablets
+do not show the button, as the log is on the PC.
+
 ## In the game: the guide
 
 While you follow a route, the game shows the way to the next waypoint, on
-your screen only. It shows while the next waypoint is on the map you are
-on (not in caves and catacombs, and not for a waypoint on another map),
-and hides in menus and loading screens. The Guide tab switches it on or
+your screen only. It shows wherever a way is known, also in caves and
+catacombs, and leads to the lift or gate when the waypoint is on another
+map. It hides in loading screens and boss fights. The Guide tab switches it on or
 off and chooses its style; a change shows in the game at once.
 
-**Drawn guide:** a pillar of light at the waypoint (visible
-from afar), arrows on the ground a few metres ahead, and a trail of short
-dashes toward it, laid on the ground. The arrows and the trail follow the
+**Notices in the game** is on by default under **Guide**. During solo play,
+the game's announcement banner says once when you can fast travel to a
+Site of Grace on your way to the next stop, and nothing else. Notices are
+at least 10 seconds apart. The bar above the map keeps the full directions.
+
+**Drawn guide:** arrows on the ground a few metres ahead, and a trail of
+short dashes, laid on the ground. The arrows and the trail follow the
 walking path to the waypoint (see "Walking path" above). Where there is
-none, no way is drawn: no arrows, no trail, only the pillar, which marks
-the place (nothing at all with the pillar switched off). A path that ends
+none, the game shows nothing; the bar over the map and the Guide tab say
+what to do. A path that ends
 short of the waypoint is followed as far as it goes, no farther. It
 is drawn with the game's own debug renderer and looks like simple lines
 and shapes rather than game art. The Guide tab picks its parts and its
 colour.
 
-**Grace light (the default; experimental):** a golden line on the ground
-instead, in the game's own light. On a game version where the mod cannot
+The tall light pillars of earlier versions are gone, in every style. An old
+`pillar` line under `[guide]` in `config.toml` does nothing and can stay.
+
+**Path shown ahead** sets how much of the path you see in the game.
+Choose 5, 10, 20, 30, 40, 60, 80, 150, 300 or 500 m. **Style default** is
+300 m for Flow, 60 m for Line and drawn dashes, and 80 m for Rays; more than
+80 m is for Flow only, and its lights stand further apart in the distance.
+This sets where rays start. Their light can travel farther. The setting is saved under
+`[guide]` as `path_ahead_m` in `config.toml`. A missing value or 0
+keeps the style defaults. At short distances the lights can stand
+closer together so you still see the way.
+
+**Where the light goes.** It shows the way as far as **Path shown ahead**
+says, also beyond a drop, a jump, a ladder or a lift. As a flow it is one
+line without a break: it rises before a climb, bends over an edge and down
+to where you land, goes over a jump, and up or down a ladder or a lift
+shaft. Corners are round, and where a slope or a wall is inside the line
+swings out instead of cutting them. The other
+shapes end at the edge and go on where you land. No arrows or
+crosses stand in the way; the bar over the map says what to do
+there. It also stays on beside a fast travel suggestion and while a menu is
+open. It ends at a door or gate that is still shut (or at the lever that
+opens it) and where no way is known, and it is off during a boss fight.
+
+**Grace light (the default; experimental):** follow a golden line along
+the path, in the game's own light. On a game version where the mod cannot
 find the game's light, the drawn guide is shown instead. Along the
 walking path stands a point of gold every 3 m, the glow the game shows
 for an item to pick up; their light runs together into one golden band
 on the ground. The line follows the path through every bend and over
-slopes and stairs, from where you stand for the next 60 m, to the
+slopes and stairs, from where you stand as far as **Path shown ahead** says, to the
 waypoint and on from waypoint to waypoint of the route: past the
 waypoint it follows the walking path of the route's next leg (and the
-ones after it), as the page draws them, once you are within 250 m of the
+ones after it), as the page draws them, once you are within 500 m of the
 waypoint; at a leg without a walking path, or one whose waypoints lie
 more than 3 km apart, the line ends. Without a walking path to the next
-waypoint there is no grace light at all, only the pillar at the
-waypoint, and the bar over the map says "no walking path: find your own
+waypoint there is no grace light at all, and the bar over the map says "no walking path: find your own
 way". Close around you the lights dip under the ground, so you walk in a
 small gap of the line and not in its glare; behind you they stay for
 about 25 m. Lights ahead come up out of the ground over two seconds and
@@ -693,21 +779,19 @@ on); the map's walking path does the same. When the next waypoint
 changes in another way (skipped, or chosen with Go here), lights behind
 you stay for their 25 m as usual and those that are no longer on the way
 sink where they stand, over the same two seconds. It marks the way, not
-the waypoint: there is no pillar in this style, except where no walking
-path leads to the waypoint. Then the pillar stands there (the drawn
-guide's pillar switch turns it off). The lights are the game's effect,
+the waypoint. The lights are the game's effect,
 started by Wayfarer’s Codex in your game only (nothing is sent to other
-players), and all of them are removed in menus and loading screens, when
+players), and all of them are removed in loading screens and boss fights, when
 you warp or die, and when the route or the style changes (another route,
 not the next waypoint of the same one).
 
 What the grace light is drawn as, you choose on the Guide tab:
 
 - **Flow (the default):** golden light that runs along the way ahead of
-  you, from a few steps in front of you to 40 m on, and leaves the
+  you, from a few steps in front of you to 300 m on by default, and leaves the
   ribbons and sparkles of a Site of Grace's guidance behind it: one
-  glittering line that moves the way you should go. Clear: a light
-  starts every second; subtle: every two seconds.
+  glittering line that moves the way you should go. Far ahead the lights
+  run faster and further apart. Subtle has fewer of them on the same way.
 - **Line:** points of gold every few metres whose light runs together
   into one band on the ground (the default until 0.4.2).
 - **Rays:** the look until 0.3.2: the thin rays a Site of Grace sends
@@ -725,6 +809,12 @@ And how bright it is:
   between, plenty at night and gentle by day. (As rays: one thin ray at
   each place.)
 
+**Grace light height** sets how high the light starts above the ground.
+Choose **0.2, 0.5, 0.8 or 1.2 m** on the Guide tab. The default is **1.2 m**,
+including after an update. A lower setting can help if nearby lights
+block your view. The change takes effect while you play, for Flow, Line
+and Rays. The light follows steps more evenly and dips under low ceilings.
+
 **Both:** the drawn guide with the golden light along it.
 
 The grace light can be chosen only when the game's effect functions were
@@ -732,10 +822,19 @@ found in your game version; otherwise, and if it ever fails while you
 play, the Guide tab says why and the drawn guide is shown. How it works
 is in `docs/grace-mist-research.md`.
 
-**Fast travel, then this way:** when the next waypoint is far (600 m by
-default, set on the Guide tab) and a Site of Grace you have discovered is
-much closer to it, the bar over the map says "Fast travel to <grace>
-(120 m from it)" and the map marks that grace. Which graces you have
+**Fast travel, then this way:** whenever travelling to a Site of Grace you
+have discovered and walking on from it is shorter than walking from where
+you are, the bar over the map says "Fast travel to <grace> (120 m from
+it)", the map marks that grace and the game's banner says it once. The
+travel itself counts as 100 m of walking (about 8 seconds from opening the
+map to walking again), as it does for "Best order". The grace may be on
+another map: for a part of the underground it can be one on the surface,
+beside the lift that goes down there. A door still shut counts the same
+on your own way and on the one from the grace. The way on foot stays
+lit beside the suggestion. With a distance in "Suggest fast travel from" on the Guide tab, only walks longer
+than that get the suggestion; empty, the default, means any. (Until 0.5.7
+the default was 600 m; a 600 from then counts as not chosen, any other
+distance stays.) Which graces you have
 discovered is read from the game as you play; their names come from the
 game's text in your language (read after the item list; until then the
 bar shows the grace's number).
@@ -875,19 +974,17 @@ this PC only.
 ## The data folder
 
 Next to the DLL: `wayfarers_codex` in the folder you unpacked, made by the
-mod on its first start (after the installer,
-`%LOCALAPPDATA%\WayfarersCodex\wayfarers_codex\` on Windows and
-`~/.local/share/wayfarers-codex/wayfarers_codex/` on Linux):
+mod on its first start:
 
 | File | What |
 |---|---|
 | `map/`, `map-underground/`, `map-dlc/` | The maps' tiles built from your game files (about 43, 14 and 19 MB; `map-dlc` only with Shadow of the Erdtree). Rebuilt by themselves after a game update. Never share them: they are made of the game's art. |
-| `paths/` | The walking paths, built from your game's navigation meshes after the maps (about 8 MB for the overworld and 4 MB for the Realm of Shadow, in about 15 seconds; with them `links.json`, the connections between the maps, and `springs.json`, the spiritsprings). Rebuilt by themselves after a game update. |
+| `paths/` | The walking paths, built from your game's files after the maps and joined with the calculated ways that come with the mod (about 9 MB for the overworld and 4 MB for the Realm of Shadow, in a few minutes; with them `links.json`, the connections between the maps, and `springs.json`, the spiritsprings). Rebuilt by themselves after a game update. |
 | `icons/` | The icons of the listed items, cut from your game's menu pictures after the item list (two sheets, 64 and 32 pixels an icon, about 11 MB, in about 2 seconds). Rebuilt by themselves after a game update. `icons/one/` holds the icons of other items the page showed (your equipment, for one), cut one at a time when first shown (a few KB each). Never share them: they are the game's art. |
 | `routes/` | One file per route. |
 | `markers.json` | Your markers. |
 | `state.json` | The route you follow. |
-| `config.toml` | Settings (`[lan] enabled`, the item categories hidden on the map and `follow_mods = false` when mods are not followed under `[items]`, the guide's under `[guide]`, with `style = "drawn"`, `"grace"` or `"both"` and `brightness = "day"`, `"clear"` or `"subtle"`, `[explored] record = false` when the explored map is not recorded, and `[travel] button = false` when "Travel here" is hidden). |
+| `config.toml` | Settings (`[lan] enabled`, the item categories hidden on the map and `follow_mods = false` when mods are not followed under `[items]`, the guide's under `[guide]`, with `style = "drawn"`, `"grace"` or `"both"`, `brightness = "day"`, `"clear"` or `"subtle"`, and `height_m = 1.2`, `[explored] record = false` when the explored map is not recorded, and `[travel] button = false` when "Travel here" is hidden). |
 | `explored/` | The explored map, one file per character (`slot<n>-<number>.json`: the save slot and a number made from the name; the name is inside, to show it), a few KB each. |
 | `logbook/` | The logbook, one folder per character (named as the explored map's files): `events.jsonl` (what happened, a line each), `trail-<map>.bin` (where you went), `totals.json` (the statistics) and `settings.json`. A whole playthrough stays a few MB. |
 | `profile-mods/` | A copy of the mods you added to `wayfarers-codex.me3` and `wayfarers-codex-coop.me3` (their `[[packages]]` and `[[natives]]` entries), one text file for each profile, updated on every start. When a new release's zip has replaced a profile, the mod puts the entries back from here and the page asks for a restart. Edit the profile, not these files. Removed with the mod when you uninstall it. |

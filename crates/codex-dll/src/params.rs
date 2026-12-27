@@ -252,6 +252,45 @@ pub fn enemy_lots(
     (keep, npcs)
 }
 
+// Only model classifications leave the game thread, never row pointers.
+// Unknown collision kinds must still be corroborated by player input.
+static WALL_ASSETS: std::sync::OnceLock<BTreeMap<i32, codex_core::walls::Backing>> =
+    std::sync::OnceLock::new();
+
+pub fn wall_asset(model: &str) -> codex_core::walls::Backing {
+    codex_items::model_number(&model.to_ascii_uppercase())
+        .and_then(|id| WALL_ASSETS.get()?.get(&id).copied())
+        .unwrap_or(codex_core::walls::Backing::Uncertain)
+}
+
+fn wall_kind(r: &ASSET_GEOMETORY_PARAM_ST) -> codex_core::walls::Backing {
+    use codex_core::walls::Backing;
+    if r.hp() > 0
+        || r.is_move_obj()
+        || r.is_ladder()
+        || r.is_anim_break()
+        || r.is_break_by_player_collide()
+        || r.is_break_by_enemy_collide()
+        || r.is_break_by_chr_ride()
+        || r.is_break_by_hugeenemy_collide()
+        || r.is_break_on_pick_up()
+        || r.is_enabled_break_sync()
+        || r.is_burn()
+        || r.pick_up_item_lot_param_id() > 0
+        || r.is_create_multi_play_only()
+    {
+        Backing::Absent
+    } else if r.hp() < 0
+        && r.collision_type() == 0
+        && r.behavior_type() == 0
+        && r.anim_break_id_max() == 0
+    {
+        Backing::Fixed
+    } else {
+        Backing::Uncertain
+    }
+}
+
 /// The params from the game's memory, once it has loaded them all.
 pub fn snapshot() -> Option<GameParams> {
     let repo = unsafe { SoloParamRepository::instance() }.ok()?;
@@ -276,6 +315,15 @@ pub fn snapshot() -> Option<GameParams> {
         repo.rows::<ShopLineupParam>(),
         repo.rows::<EquipMtrlSetParam>(),
     );
+    if WALL_ASSETS.get().is_none() {
+        let assets: BTreeMap<_, _> = repo
+            .rows::<AssetEnvironmentGeometryParam>()
+            .map(|(id, r)| (id as i32, wall_kind(r)))
+            .collect();
+        if !assets.is_empty() {
+            let _ = WALL_ASSETS.set(assets);
+        }
+    }
     p.asset_pickups = asset_pickups(repo.rows::<AssetEnvironmentGeometryParam>());
     let enemy: BTreeMap<i32, LotRow> = repo
         .rows::<ItemLotParam_enemy>()

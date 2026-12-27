@@ -30,6 +30,7 @@ pub static PARAMS: OnceLock<GameParams> = OnceLock::new();
 /// Every item's flag, once the list is built.
 pub static FLAGS: OnceLock<Arc<Vec<u32>>> = OnceLock::new();
 
+#[cfg(feature = "game-tests")]
 /// The flag file that sets the language (test runs only).
 pub const LANG_FLAG: &str = "wayfarers_codex_lang.txt";
 /// How long the build waits for the game's params.
@@ -80,6 +81,9 @@ fn steam_language() -> Option<String> {
 
 /// The game's text folder to name items in.
 pub(crate) fn language(dll_dir: &Path) -> &'static str {
+    #[cfg(not(feature = "game-tests"))]
+    let _ = dll_dir;
+    #[cfg(feature = "game-tests")]
     if let Ok(forced) = std::fs::read_to_string(dll_dir.join(LANG_FLAG)) {
         let lang = codex_items::lang_folder(&forced);
         log(&format!("items: language {lang} (test flag)"));
@@ -94,6 +98,7 @@ pub(crate) fn language(dll_dir: &Path) -> &'static str {
     lang
 }
 
+#[cfg(feature = "game-tests")]
 /// The flag file that asks for the texts' check (test runs only): the
 /// names and texts from the game's memory against those of its files.
 pub const TEXT_DIFF_FLAG: &str = "wayfarers_codex_textdiff.enable";
@@ -112,12 +117,23 @@ pub(crate) fn names(
     oodle: &dyn codex_map::Decompress,
     lang: &str,
 ) -> Result<codex_items::Names, String> {
-    let mods = crate::mods::files();
-    Ok(codex_items::GameFiles::open(files, &mods, oodle)?
-        .names_from(lang, game_texts())?
-        .0)
+    names_and_archives(files, oodle, lang).map(|(names, _)| names)
 }
 
+pub(crate) type Archives = Vec<(&'static str, codex_map::archive::Archive)>;
+
+pub(crate) fn names_and_archives(
+    files: &Path,
+    oodle: &dyn codex_map::Decompress,
+    lang: &str,
+) -> Result<(codex_items::Names, Archives), String> {
+    let mods = crate::mods::files();
+    let game = codex_items::GameFiles::open(files, &mods, oodle)?;
+    let names = game.names_from(lang, game_texts())?.0;
+    Ok((names, game.into_archives()))
+}
+
+#[cfg(feature = "game-tests")]
 /// The texts' check of a test run: every name and text from the game's
 /// memory against the same from its text files, in the log.
 fn text_diff(files: &Path, oodle: &dyn codex_map::Decompress, lang: &str) {
@@ -271,6 +287,7 @@ pub fn build(
                     f.stats.texts_from_game_files
                 ));
             }
+            #[cfg(feature = "game-tests")]
             if dll_dir.join(TEXT_DIFF_FLAG).exists()
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     text_diff(files, oodle, lang)
@@ -423,6 +440,7 @@ pub struct FlagReader {
     /// The cost of the first polls (µs): the flags', the gathered
     /// pickups' (logged once, stage 45).
     costs: Vec<(u128, u128)>,
+    #[cfg(feature = "game-tests")]
     /// Where the questlines stood at the last read (test runs' log).
     quests: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -433,6 +451,11 @@ impl FlagReader {
         let man = unsafe { CSEventFlagMan::instance() }.ok()?;
         let vf = &man.virtual_memory_flag;
         Some(flags.iter().copied().filter(|&f| vf.get_flag(f)).collect())
+    }
+
+    /// A character is loaded: nothing kept from the last one's save.
+    pub fn new_load(&mut self) {
+        self.geom.forget();
     }
 
     /// Called every frame with a character in the world.
@@ -447,13 +470,14 @@ impl FlagReader {
         };
         // The places' flags (graces lit, bosses defeated) travel with the
         // items': the page looks both up in the same set.
-        if let Some(more) = crate::places::FLAGS.get().and_then(|f| Self::read(f)) {
-            picked.extend(more);
-        }
+        let places = crate::places::FLAGS.get().and_then(|f| Self::read(f));
+        let places_read = places.is_some();
+        picked.extend(places.unwrap_or_default());
         // The quests' flags too (stage 25): the Quests tab reads its
         // steps and the NPCs' places from the same set.
         if let Some(mut more) = crate::quests::FLAGS.get().and_then(|f| Self::read(f)) {
             more.sort_unstable();
+            #[cfg(feature = "game-tests")]
             crate::quests::log_state(&more, &mut self.quests);
             picked.extend(more);
         }
@@ -461,9 +485,9 @@ impl FlagReader {
         // The gathered pickups that do not grow back (stage 45): their
         // keys go with the flags once every tile's state can be read.
         let geom_started = Instant::now();
-        if let Some(keys) = self.geom.read() {
-            picked.extend(keys);
-        }
+        let gathered = self.geom.read();
+        let gathered_read = gathered.is_some() && self.geom.complete();
+        picked.extend(gathered.unwrap_or_default());
         if self.costs.len() < COST_POLLS {
             self.costs
                 .push((flag_micros, geom_started.elapsed().as_micros()));
@@ -493,9 +517,10 @@ impl FlagReader {
                 picked.len()
             ));
         }
-        hub.set_picked(picked);
+        hub.set_picked_of(picked, gathered_read, places_read);
     }
 
+    #[cfg(feature = "game-tests")]
     /// Whether one flag is set (test runs).
     pub fn is_set(flag: u32) -> Option<bool> {
         let man = unsafe { CSEventFlagMan::instance() }.ok()?;

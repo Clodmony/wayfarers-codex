@@ -12,7 +12,8 @@
 // cross in the middle shows what A would open; X (Space) is "Go here"
 // there, as a right-click. LB/RB switch the sidebar's tabs, LT/RT the maps,
 // Start opens the logbook, View/Create toggles the split view, Y goes
-// between the map and the panel.
+// between the map and the panel. L3 follows the player, R3 puts the route
+// in its best order.
 //
 // Nothing here shows or acts while the mouse or a finger is used.
 //
@@ -234,6 +235,14 @@
       if (to) return to;
     }
     let to = nearest(from, all.filter((e) => zoneOf(e) === zone), dir, true);
+    // The logbook's section links between its head and what follows: up and
+    // down stop at them. (Scrolled, they lie over the text: passed by.)
+    if (zone === "logbook" && (dir === "up" || dir === "down")) {
+      const link = nearest(from, all.filter((e) => zoneOf(e) === "sections"), dir, true);
+      const above = dir === "up" ? to : a;
+      if (link && above && onScreen(above) && rectOf(above).bottom <= rectOf(link).top
+        && (!to || dir === "up" || rectOf(link).top < rectOf(to).top)) to = link;
+    }
     if (!to && zone === "panel" && dir === "left" && vertical) to = selectedTab();
     // Off the panel (or the logbook beside the map) towards the map.
     if (!to && a !== mapBox && shown(mapBox) && dir === towardsMap(zone, vertical)) to = mapBox;
@@ -608,25 +617,50 @@
     } else if (i === 9) {
       $("logbook-open").click();
       soon();
-    } else if (i === 10) $("locate")?.click();
+    } else if (i === 10) {
+      $("locate")?.click();
+      toast("Following you.");
+    } else if (i === 11) {
+      // The route the guide follows, in its best order from here (its
+      // button is there only with two or more waypoints ahead).
+      if (!activeRoute()) toast("Follow a route first: its best order is found from where you are.");
+      else window.codexSelect.reorder();
+    }
   }
 
   // --- the Gamepad API ------------------------------------------------------------------
 
-  const REPEAT_FIRST = 380, REPEAT = 120, DEAD = 0.18, STICK_ON = 0.55, PAN_PX_S = 900;
+  const REPEAT_FIRST = 380, REPEAT = 120, DEAD = 0.18, STICK_ON = 0.55, STICK_OFF = 0.35, PAN_PX_S = 900;
   let downNow = new Set(), ignore = new Set(), heldDir = null, repeatAt = 0, tick = 0, yUsed = false, zoomAt = 0, restSticks = false;
 
   function readPads() {
     let pads = [];
     try { pads = [...(navigator.getGamepads?.() || [])].filter((p) => p && p.connected !== false); } catch { /* not allowed here */ }
+    const here = new Set(pads.map(padKey));
+    for (const k of rested.keys()) if (!here.has(k)) rested.delete(k);
     return pads;
+  }
+
+  // A device's sticks, each only from when it was first seen at rest: some
+  // mice count as a joystick and read as held in a corner until their stick
+  // is touched, which would hold down every other controller's stick too.
+  const rested = new Map(); // device -> [left stick, right stick]
+  const padKey = (p) => `${p.index}|${p.id}`;
+  function sticks(p) {
+    const ok = rested.get(padKey(p)) || [false, false];
+    rested.set(padKey(p), ok);
+    return [0, 1, 2, 3].map((i) => {
+      const s = i >> 1;
+      if (!ok[s]) ok[s] = Math.hypot(p.axes[2 * s] || 0, p.axes[2 * s + 1] || 0) <= STICK_OFF;
+      return ok[s] ? p.axes[i] || 0 : 0;
+    });
   }
 
   // Whether the page answers the controller now, and a button or a stick
   // of it is held.
   const listening = () => settings.on && document.visibilityState === "visible" && document.hasFocus();
   const busy = () => listening() && readPads().some((p) => p.buttons.some((b) => b.pressed || b.value > 0.5)
-    || p.axes.slice(0, 4).some((v) => Math.abs(v) > STICK_ON));
+    || sticks(p).some((v) => Math.abs(v) > STICK_ON));
 
   // Right stick: what is read scrolls, else the map moves.
   function rightStick(x, y, dt, now) {
@@ -663,7 +697,7 @@
     const axes = [0, 0, 0, 0];
     for (const p of pads) {
       p.buttons.forEach((b, i) => { if (b.pressed || b.value > 0.5) down.add(i); });
-      for (let i = 0; i < 4; i++) if (Math.abs(p.axes[i] || 0) > Math.abs(axes[i])) axes[i] = p.axes[i];
+      sticks(p).forEach((v, i) => { if (Math.abs(v) > Math.abs(axes[i])) axes[i] = v; });
       if (p.buttons.some((b) => b.pressed)) P.padId = p.id;
     }
     if (pads.length && !pads.some((p) => p.id === P.padId)) P.padId = pads[0].id;
@@ -704,7 +738,7 @@
     // map they pan.
     const dpad = down.has(12) && !ignore.has(12) ? "up" : down.has(13) && !ignore.has(13) ? "down"
       : down.has(14) && !ignore.has(14) ? "left" : down.has(15) && !ignore.has(15) ? "right" : null;
-    const stick = Math.hypot(lx, ly) > (heldDir ? 0.35 : STICK_ON)
+    const stick = Math.hypot(lx, ly) > (heldDir ? STICK_OFF : STICK_ON)
       ? Math.abs(lx) > Math.abs(ly) ? (lx > 0 ? "right" : "left") : (ly > 0 ? "down" : "up") : null;
     const dir = dpad || stick;
     if (dir && downNow.has(3)) {
@@ -855,11 +889,12 @@
     const pad = P.mode === "pad";
     const full = logbook.mode === "full" || logbook.mode === "window";
     const k = pad ? { move: ["D-pad"], a: [g.a], b: [g.b] } : { move: ["←↑↓→"], a: ["Enter"], b: ["Esc"] };
+    const best = activeRoute() ? [[["R3"], "Best order"]] : [];
     if (ctx.name === "map") {
       const open = plan.mode === "select" ? (corner ? "Take the box" : "First corner") : plan.mode ? "Add here" : "Open";
       const there = plan.mode === "select" ? "Everything in view" : "Go here";
       return pad ? [[k.a, open], [[g.x], there], [["Right stick"], "Pan"], [[`Hold ${g.y} + stick`], "Zoom"], [[g.y], "Panel"],
-        [[g.lt, g.rt], "Map"], [k.b, "Back"]]
+        [[g.lt, g.rt], "Map"], [["L3"], "Follow me"], ...best, [k.b, "Back"]]
         : [[k.move, "Pan"], [k.a, open], [["Space"], there], [["PgUp", "PgDn"], "Zoom"], [k.b, plan.mode ? "Done" : "Panel"]];
     }
     const list = [[k.move, "Move"], [k.a, "Select"]];
@@ -874,7 +909,7 @@
         list.push([[g.lb, g.rb], full ? "Sections" : "Tabs"]);
         if (full) list.push([["Right stick"], "Scroll"]);
         if (!LOGBOOK_WINDOW) {
-          if (!full) list.push([[g.lt, g.rt], "Map"], [[g.y], "Map view"]);
+          if (!full) list.push([[g.lt, g.rt], "Map"], [[g.y], "Map view"], [["L3"], "Follow me"], ...best);
           list.push([[g.start], "Logbook"]);
           if (shown($("lb-split-toggle"))) list.push([[g.select], "Split view"]);
         }

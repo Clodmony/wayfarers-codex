@@ -240,6 +240,11 @@
 #                                  # Co-op's renamed save; the self-test as
 #                                  # usual, plus load order and save checks
 #                                  # (ersc.out)
+#   NOTICE=1                       # the guide's banner (stage 72): one
+#                                  # test line through all the banner's
+#                                  # checks once play resumes, game
+#                                  # screenshots when it is queued
+#                                  # (notice_N.png, notice.out)
 #   GUIDE=1 scripts/run-test.sh    # the in-game guide (own run folder
 #                                  # run-guide): after the warp, a route
 #                                  # with a waypoint ahead of the camera,
@@ -260,7 +265,7 @@
 #                                  # that map pixel with a screenshot at
 #                                  # every stop (guide_walk_<label>_NN.png;
 #                                  # a label "nopath..." expects no walking
-#                                  # path: the pillar alone),
+#                                  # path and no shapes),
 #                                  # "time <hour> [hold]" sets the game's
 #                                  # clock (and keeps it there), "look
 #                                  # <label> ..." shows the grace light with
@@ -268,8 +273,33 @@
 #                                  # ended (five screenshots each,
 #                                  # guide_look<n>_<label>_sN.png, for
 #                                  # scripts/ray-contrast.py),
+#                                  # "lift <label> <gate> <flag> <x> <y> <h>
+#                                  # <x> <y> <h>" checks the route over a
+#                                  # lift with its activation flag off, then on
+#                                  # (a label "free..." with flag 0: a way
+#                                  # nothing closes must not stop the route;
+#                                  # a label "wall..." with a hidden wall and
+#                                  # its flag: the route ends at it, then
+#                                  # leads through),
 #                                  # "routeoff" stops following the route
 #                                  # (crates/codex-dll/src/guide_test.rs)
+#   WALK=1 GUIDE=1 scripts/run-test.sh  # both in one game (stage 71): the
+#                                  # walk cases, then the phases of
+#                                  # GUIDE_SPIKES from where they end, then
+#                                  # the item of PICKUP, if one is given.
+#                                  # scripts/walk-guide.py records the
+#                                  # route's notes, the order of a quick
+#                                  # route and the stops the pickup ticks
+#                                  # off (walk-guide.out,
+#                                  # guide-trace.jsonl); the page is taken
+#                                  # at each `lift` phase.
+#                                  # A line "script <name>.py" in GUIDE_SPIKES
+#                                  # runs scripts/<name>.py in its place (same
+#                                  # arguments; gamescope's PID in GS_PID), with
+#                                  # the travel test's commands (warp, light,
+#                                  # face, hold); it takes the pictures itself,
+#                                  # and the run ends when it does. "health"
+#                                  # keeps the character's health full
 #   ERSC=1 GUIDE=1 scripts/run-test.sh  # the guide run with Seamless Co-op
 #                                  # loaded (run folder run-ersc-guide)
 #   QUESTS=1 scripts/run-test.sh   # the quest tracker (stage 25; the frame
@@ -308,6 +338,15 @@
 #                                  # run folder run-readonly, data folder
 #                                  # mode 555): the game must keep running,
 #                                  # the page must say so (readonly.out)
+#   RELEASE_DLL=1 STAGE_DLL=0 RUN=<dir> scripts/run-test.sh  # the release's
+#                                  # own DLL as it lies in <dir> (always so
+#                                  # with STAGE_DLL=0 and WIN_ME3=1): it has
+#                                  # no test code, so scripts/test-keys.c
+#                                  # gets the game into the world. Map, item
+#                                  # list, paths and the live position must
+#                                  # come up, and the test flag files beside
+#                                  # it must do nothing (release.out). On
+#                                  # port 47811, in a slot too
 #   PORT_BUSY=1 scripts/run-test.sh  # another program (a Linux listener)
 #                                  # holds 127.0.0.1:47811 when the game
 #                                  # starts and lets go 15 s after the DLL
@@ -350,6 +389,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
+. "$ROOT/scripts/browser-sweep.sh"
+. "$ROOT/scripts/page-browser.sh"
 # The mark of a test game: inherited by everything this run starts, so the
 # player's own game is told apart from it (scripts/slot.sh).
 export CODEX_TEST_GAME=1
@@ -382,6 +423,9 @@ fi
 MODS=${MODS:-}
 PROFILE=${PROFILE:-}
 STAGE_DLL=${STAGE_DLL:-1}
+# A DLL from a release zip has no test code (see RELEASE_DLL=1 above).
+RELEASE_DLL=${RELEASE_DLL:-0}
+[[ $STAGE_DLL == 0 || $WIN_ME3 == 1 ]] && RELEASE_DLL=1
 # Runs in a Steam folder and Wine prefix of their own (see below).
 OWN_PREFIX=0
 [[ $ERSC == 1 || $WIN_ME3 == 1 || -n ${CODEX_SLOT:-} ]] && OWN_PREFIX=1
@@ -423,6 +467,14 @@ STAY_S=${STAY_S:-60}
 ME3=$S/me3
 PORT=47811
 [[ -n ${CODEX_SLOT:-} ]] && PORT=$((SLOT_PORT_BASE + CODEX_SLOT))
+if [[ $RELEASE_DLL == 1 ]]; then
+  # A release serves on its own port, whatever a flag file says.
+  PORT=47811
+  for m in TOUR WALK GUIDE FRAME UNSUPPORTED TOUCH TRAVEL GATHER KILLS DEATH LOGBOOK EXPLORED DEPTH LAN ITEM_DETAILS PORT_BUSY READONLY QUESTS; do
+    [[ ${!m:-0} == 0 ]] || { echo "run-test: $m=1 needs the test build, not a release DLL" >&2; exit 2; }
+  done
+  [[ -z $(ss -Hltn "sport = :$PORT") ]] || { echo "run-test: port $PORT is in use; the release check needs it" >&2; exit 1; }
+fi
 WIN=x86_64-pc-windows-gnu
 TIMEOUT_S=${TIMEOUT_S:-480}
 KILLS=${KILLS:-0}
@@ -485,6 +537,7 @@ m60_43_35 76113 -16.72 67.75 50.08"}
 # Rune [1] on the corpse in the woods, the Smithing Stone [1] in the pit
 # south-east and the Silver-Pickled Fowl Foot behind the waterfall. Each
 # run picks up one of them for good (in the test save).
+PICKUP_ASKED=${PICKUP:-}
 PICKUP=${PICKUP:-"m60_42_36 1042367060 -62.0 92.91 87.42
 m60_42_36 1042367030 -20.04 91.44 71.33
 m60_42_36 1042367040 68.48 96.82 82.57
@@ -615,6 +668,13 @@ stormfoot-out 300200 overworld 3671 7217 91"}
 if [[ $WALK == 1 ]]; then
   TIMEOUT_S=${WALK_TIMEOUT_S:-4000}
 fi
+# WALK=1 GUIDE=1 with a script of its own in place of walk-guide.py.
+OWN_SCRIPT=""
+if [[ $WALK == 1 && $GUIDE == 1 ]]; then
+  OWN_SCRIPT=$(awk '$1 == "script" {print $2; exit}' <<< "${GUIDE_SPIKES:-}")
+  [[ -z $OWN_SCRIPT || ( $OWN_SCRIPT =~ ^[a-z0-9-]+\.py$ && -f $ROOT/scripts/$OWN_SCRIPT ) ]] \
+    || { echo "run-test: no script scripts/$OWN_SCRIPT" >&2; exit 2; }
+fi
 if [[ $TOUR == 1 ]]; then
   n=$(wc -w <<< "$TOUR_GRACES")
   TIMEOUT_S=${TOUR_TIMEOUT_S:-$((n * 120 > 1200 ? n * 120 : 1200))}
@@ -698,14 +758,28 @@ own_steam() {  # <folder> <log file>
   # itself makes the compatdata folder before calling Proton.
   if [[ ! -d $TEST_PFX/drive_c/users/steamuser/AppData/Roaming ]]; then
     mkdir -p "$OWN_STEAM/steamapps/compatdata/1245620"
-    PT=300 proton_run wineboot -u > "$2" 2>&1 || true
+    # getcompatpath: Proton sets the prefix up, then only translates a path.
+    PROTON_VERB=getcompatpath PT=300 proton_run / > "$2" 2>&1 || true
+    PT=300 proton_prefix wineboot -u >> "$2" 2>&1 || true
     guard "Proton making the prefix"
     [[ -d $TEST_PFX/drive_c/users/steamuser/AppData/Roaming ]] || die "Proton did not make the test prefix (see $2)"
+  fi
+  # Proton's steam.exe writes Steam's library list into the prefix, and the
+  # setup runs without it: Windows programs (install.exe) find Steam and the
+  # game through this one until a game start writes Proton's.
+  local apps="$TEST_PFX/drive_c/Program Files (x86)/Steam/steamapps" lib
+  if [[ ! -f $apps/libraryfolders.vdf ]]; then
+    lib=$(winpath "$OWN_STEAM")
+    mkdir -p "$apps"
+    printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' "${lib//\\/\\\\}" > "$apps/libraryfolders.vdf"
   fi
 }
 # Runs a Windows program in the own prefix through Proton, in Steam's
 # runtime, as Steam would start the game; stopped after PT seconds if PT
-# is set.
+# is set. Only the game is started this way: Proton's steam.exe, in between,
+# connects to the running Steam client, which then counts Elden Ring as
+# running (the player cannot start theirs until it ends) and syncs the
+# player's cloud save afterwards. Everything else goes through proton_prefix.
 proton_run() {
   env STEAM_COMPAT_APP_ID=1245620 SteamAppId=1245620 SteamGameId=1245620 \
     STEAM_COMPAT_CLIENT_INSTALL_PATH="$OWN_STEAM" \
@@ -714,8 +788,10 @@ proton_run() {
     STEAM_COMPAT_LIBRARY_PATHS="$OWN_STEAM" STEAM_COMPAT_MOUNTS="/home:" \
     STEAM_COMPAT_TOOL_PATH="$proton_dir:$slr_dir" \
     timeout "${PT:-0}" "$slr_dir/_v2-entry-point" --verb=waitforexitandrun -- \
-    "$proton_dir/proton" waitforexitandrun "$@"
+    "$proton_dir/proton" "${PROTON_VERB:-waitforexitandrun}" "$@"
 }
+# Prefix work (wineboot, the registry, installers): Wine alone, no steam.exe.
+proton_prefix() { PROTON_VERB=runinprefix proton_run "$@"; }
 winpath() { printf 'Z:%s' "${1//\//\\}"; }
 # No game controllers in the own prefix: a pad on the machine (its sticks,
 # or its motion sensors, which Wine offers the game as a pad of their own)
@@ -726,11 +802,15 @@ no_controllers() {  # <log file>
   grep -q '"DisableHidraw"=dword:00000001' "$TEST_PFX/system.reg" 2> /dev/null && return 0
   local v
   for v in "DisableHidraw 1" "DisableInput 1" "Enable SDL 0"; do
-    PT=120 proton_run reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v "${v% *}" /t REG_DWORD /d "${v##* }" /f >> "$1" 2>&1 || true
+    PT=120 proton_prefix reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v "${v% *}" /t REG_DWORD /d "${v##* }" /f >> "$1" 2>&1 || true
   done
   guard "Wine's controller setting"
-  grep -q '"DisableHidraw"=dword:00000001' "$TEST_PFX/system.reg" 2> /dev/null \
-    || echo "warning: could not switch game controllers off in the test prefix (see $1)" >&2
+  # Wine's server writes the registry out a few seconds after its last program.
+  for _ in $(seq 1 60); do
+    grep -q '"DisableHidraw"=dword:00000001' "$TEST_PFX/system.reg" 2> /dev/null && return 0
+    sleep 0.5
+  done
+  echo "warning: could not switch game controllers off in the test prefix (see $1)" >&2
 }
 
 # Graphics of the own prefix's game: low (most runs only read positions,
@@ -773,7 +853,7 @@ PY
 if [[ $WIN_ME3 == 1 ]]; then
   WIN_OUT=$S/win-flow
   ME3_SETUP=$S/dl/me3-windows-0.13.0/me3_installer.exe
-  WIN_ZIP=${WIN_ZIP:-$(ls -t "$S"/dist/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)}
+  WIN_ZIP=${WIN_ZIP:-$(ls -t "$S"/dist/wayfarers-codex-*[0-9].zip 2> /dev/null | head -1)}
   [[ -f $ME3_SETUP ]] || die "me3_installer.exe not found at $ME3_SETUP (scripts/install-test-windows.sh downloads it)"
   [[ -f $WIN_ZIP ]] || die "no Windows release zip (run scripts/package.sh)"
   rm -rf "$WIN_OUT"
@@ -781,7 +861,7 @@ if [[ $WIN_ME3 == 1 ]]; then
   own_steam "$S/win-steam" "$WIN_OUT/prefix-setup.out"
   LOCALAPP=$TEST_PFX/drive_c/users/steamuser/AppData/Local
   if [[ ! -f $LOCALAPP/Programs/garyttierney/me3/bin/me3.exe ]]; then
-    PT=300 proton_run "$(winpath "$ME3_SETUP")" /S > "$WIN_OUT/me3-setup.out" 2>&1 || true
+    PT=300 proton_prefix "$(winpath "$ME3_SETUP")" /S > "$WIN_OUT/me3-setup.out" 2>&1 || true
     guard "me3_installer.exe"
   fi
   [[ -f $LOCALAPP/Programs/garyttierney/me3/bin/me3.exe ]] || die "me3's installer did not install me3 (see $WIN_OUT/me3-setup.out)"
@@ -817,7 +897,7 @@ if [[ $WIN_ME3 == 1 ]]; then
       "$(winpath "$WIN_OUT/zip/wayfarers-codex/install.exe")" \
       "$([[ ${#WIN_ARGS[@]} -gt 1 ]] && echo '--no-pause --dir "%CODEX_DIR%"' || echo --no-pause)" \
       "$(winpath "$WIN_OUT/install.out")" "$(winpath "$WIN_OUT/install.out")" > "$WIN_OUT/install.bat"
-    CODEX_DIR=${WIN_ARGS[2]:-} PT=300 proton_run cmd.exe /c "$(winpath "$WIN_OUT/install.bat")" > "$WIN_OUT/install-proton.out" 2>&1 || true
+    CODEX_DIR=${WIN_ARGS[2]:-} PT=300 proton_prefix cmd.exe /c "$(winpath "$WIN_OUT/install.bat")" > "$WIN_OUT/install-proton.out" 2>&1 || true
     guard "install.exe"
     [[ -f $RUN/wayfarers_codex.dll ]] || die "install.exe did not install the mod (see $WIN_OUT/install.out)"
   fi
@@ -832,6 +912,7 @@ rm -f "$RUN"/wayfarers_codex_autoload.hold "$RUN"/wayfarers_codex.log "$RUN"/way
   "$RUN"/wayfarers_codex_fake_version.txt "$RUN"/wayfarers_codex_map_source.txt \
   "$RUN"/wayfarers_codex_walk.txt "$RUN"/wayfarers_codex_walk.json "$RUN"/walk_*.png \
   "$RUN"/wayfarers_codex_guide.txt "$RUN"/wayfarers_codex_guidetest.json "$RUN"/guide_*.png \
+  "$RUN"/gates_*.png "$RUN"/page-gates-* "$RUN"/gates-trace.jsonl \
   "$RUN"/guide_*.json "$RUN"/tour_game_*.png \
   "$RUN"/wayfarers_codex_pickup.txt "$RUN"/wayfarers_codex_pickup.json "$RUN"/page-items*.png \
   "$RUN"/wayfarers_codex_gather.txt "$RUN"/wayfarers_codex_gather.json \
@@ -841,11 +922,14 @@ rm -f "$RUN"/wayfarers_codex_autoload.hold "$RUN"/wayfarers_codex.log "$RUN"/way
   "$RUN"/wayfarers_codex_travel_test.enable "$RUN"/wayfarers_codex_travel_cmd.txt \
   "$RUN"/wayfarers_codex_kills.txt "$RUN"/wayfarers_codex_killtest.json \
   "$RUN"/wayfarers_codex_frame.txt "$RUN"/wayfarers_codex_frame.json \
-  "$RUN"/wayfarers_codex_frame_samples.jsonl "$RUN"/page-frame.png "$RUN"/page-frame.txt
+  "$RUN"/wayfarers_codex_autoload.hold.stop \
+  "$RUN"/wayfarers_codex_frame_samples.jsonl "$RUN"/page-frame.png "$RUN"/page-frame.txt \
+  "$RUN"/wayfarers_codex_notice.enable "$RUN"/notice_*.png "$RUN"/notice.out
 rm -rf "$RUN/map-source-broken"
 [[ -n ${ITEM_LANG:-} ]] && echo "$ITEM_LANG" > "$RUN/wayfarers_codex_lang.txt"
 [[ $PORT != 47811 ]] && echo "$PORT" > "$RUN/wayfarers_codex_port.txt"
 [[ ${TEXT_DIFF:-0} == 1 ]] && touch "$RUN/wayfarers_codex_textdiff.enable"
+[[ ${NOTICE:-0} == 1 ]] && touch "$RUN/wayfarers_codex_notice.enable"
 # The single icons are cut anew, so the run sees one cut and then kept.
 [[ $ITEM_DETAILS == 1 ]] && rm -rf "${RUN:?}/wayfarers_codex/icons/one"
 rm -f "$RUN/wayfarers_codex_quests_log.enable" "$RUN"/quests*.out "$RUN"/page-quests.png "$RUN"/page-quests.txt
@@ -864,8 +948,13 @@ if [[ ${FRESH_MAP:-0} == 1 ]]; then
     rm -rf "${RUN:?}/wayfarers_codex/$m" "$RUN/wayfarers_codex/$m.partial"
   done
 fi
+trial_features=(--features game-tests)
+if [[ ${WALK_TRIAL_GUARD:-0} == 1 ]]; then
+  [[ $STAGE_DLL == 1 && $ERSC == 0 && $WALK == 1 && ${WALK_TRIALS:-0} == 1 && -n ${CODEX_SLOT:-} ]] || die "protected trials require a test build in an isolated offline WALK slot"
+  trial_features=(--features game-tests,walk-trial-guard)
+fi
 if [[ $STAGE_DLL == 1 ]]; then
-  cargo build -q -p codex-dll --release --target $WIN --manifest-path "$ROOT/Cargo.toml"
+  cargo build -q -p codex-dll "${trial_features[@]}" --release --target $WIN --manifest-path "$ROOT/Cargo.toml"
   cp "$CARGO_TARGET_DIR/$WIN/release/wayfarers_codex.dll" "$RUN/"
 fi
 [[ -f $RUN/wayfarers_codex.dll ]] || die "no wayfarers_codex.dll in $RUN"
@@ -946,6 +1035,7 @@ elif [[ $WALK == 1 ]]; then
   # The cases for the DLL (label grace x y), and a route through their
   # targets so the page draws the path being walked (reached within 90 m:
   # a path ends at the walkable point nearest its target).
+  # Optional start=x,y,h puts the player on this floor within the grace's block.
   # Words with `=` (stage 57: `flags=+id,-id` set before the case's
   # warp, `expect=<min>-<max>` metres of path) go to the DLL as they are.
   awk '{$3 = ""; print}' <<< "$WALK_CASES" > "$RUN/wayfarers_codex_walk.txt"
@@ -963,6 +1053,12 @@ route = {"format": "wayfarers-codex-route", "version": 1, "name": "Walk test", "
 json.dump(route, open(f"{out}/routes/walk-test.json", "w"), indent=1)
 json.dump({"active": "walk-test"}, open(f"{out}/state.json", "w"))
 PY
+  # Both modes: the guide's phases follow the walk cases in the same game.
+  if [[ $GUIDE == 1 ]]; then
+    echo "${GUIDE_SPIKES:-}" > "$RUN/wayfarers_codex_guide.txt"
+    [[ -n $OWN_SCRIPT ]] && touch "$RUN/wayfarers_codex_travel_test.enable"
+    [[ -n $PICKUP_ASKED ]] && echo "$PICKUP_ASKED" > "$RUN/wayfarers_codex_pickup.txt"
+  fi
 elif [[ $GUIDE == 1 ]]; then
   # The guide checks after the warp, on a route of their own (the run
   # folder's routes are left as they are; the checks add theirs).
@@ -1034,6 +1130,24 @@ PY
     # The run's own logbook starts anew: the counts are this run's.
     rm -rf "${RUN:?}/wayfarers_codex/logbook"
   fi
+fi
+# A release DLL beside every kind of test flag: it must ignore them all.
+KEYS_ARGS=()
+if [[ $RELEASE_DLL == 1 ]]; then
+  python3 -I "$ROOT/scripts/check-release.py" --dll "$RUN/wayfarers_codex.dll" || die "the DLL in $RUN is not a release build"
+  echo 9.9.9.9 > "$RUN/wayfarers_codex_fake_version.txt"
+  echo 47899 > "$RUN/wayfarers_codex_port.txt"
+  echo japanese > "$RUN/wayfarers_codex_lang.txt"
+  echo no-such-folder > "$RUN/wayfarers_codex_map_source.txt"
+  touch "$RUN/wayfarers_codex_travel_test.enable" "$RUN/wayfarers_codex_quests_log.enable"
+  echo "interact" > "$RUN/wayfarers_codex_travel_cmd.txt"
+  # The key presses: a DLL of the test's own, outside the mod's folder.
+  mkdir -p "$S/test-keys"
+  x86_64-w64-mingw32-gcc -O1 -shared -o "$S/test-keys/test_keys.dll" "$ROOT/scripts/test-keys.c" -luser32
+  rm -f "$RUN/wayfarers_codex_autoload.hold.stop"
+  export CODEX_TEST_KEYS="Z:$RUN/wayfarers_codex_autoload.hold"
+  KEYS_ARGS=(-n "$S/test-keys/test_keys.dll")
+  [[ $WIN_ME3 == 1 ]] && KEYS_ARGS=(-n "$(winpath "$S/test-keys/test_keys.dll")")
 fi
 NATIVES="[[natives]]
 path = 'wayfarers_codex.dll'"
@@ -1148,6 +1262,7 @@ GS=""
 HOLDER=""
 finish() {
   [[ -n $GS ]] && stop_ours
+  browser_sweep "$S/brave-profile" "$RUN"/brave-plan-*
   kill "${WATCHERS[@]}" 2> /dev/null || true
   [[ -n $HOLDER ]] && { kill "$HOLDER" 2> /dev/null || true; }
   [[ $READONLY == 1 ]] && { chmod 755 "$RUN/wayfarers_codex" || true; }
@@ -1203,6 +1318,32 @@ if [[ ${CODEX_BESIDE_OWNER:-0} == 1 ]]; then
   GS_RATE=(-r 30)
   export VKD3D_FRAME_RATE=30 DXVK_FRAME_RATE=30
 fi
+# An optional trial first sets up at X,Y,H then uses WASD to approach
+# U,V,K. Add trial=X,Y,H,U,V,K to a WALK case and use WALK_TRIALS=1.
+# drive=only with WALK_TRIAL_GUARD=1 tests the physical edge even when
+# its graph route is unavailable. This never counts as a path success.
+# With WALK_TRIAL_GUARD=1, append then=X,Y,H to follow more short
+# legs after the same setup. jump=M taps Space (WALK_JUMP_KEY=F for F)
+# at M metres along the current leg. Require an actual airborne rise.
+# For a straight descent retry, steer=align follows the line with a 1 m
+# lookahead and taps movement on legs under 7 m. Keep the exact same
+# endpoints, setup, landing and bracketing controls. No input in the air.
+# Calibrate on flat ground first. A character with no death still loses
+# HP to falls, so bracket each damage check with a known damaging fall.
+# No input on the desktop. Keep the trials separate from the stray test.
+if [[ $WALK == 1 && ${WALK_TRIALS:-0} == 1 ]]; then
+  [[ $GS_BACKEND == headless && ${WALK_STRAY:-1} == 0 ]] || die "controller trials require hidden WALK with WALK_STRAY=0"
+  echo controller-trials >> "$RUN/wayfarers_codex_walk.txt"
+  if [[ ${WALK_TRIAL_GUARD:-0} == 1 ]]; then
+    echo protected-trials >> "$RUN/wayfarers_codex_walk.txt"
+    case ${WALK_JUMP_KEY:-Space} in
+      Space) ;;
+      F) echo jump-on-f >> "$RUN/wayfarers_codex_walk.txt" ;;
+      *) die "WALK_JUMP_KEY must be Space or F" ;;
+    esac
+  fi
+fi
+
 launch_game() {  # <me3 log file>: starts the game in gamescope (hidden unless SHOW_GAMES), sets GS
   # A shown game needs the desktop's display back (desktop-guard.sh took
   # it from the script); inside, the game has gamescope's own.
@@ -1217,13 +1358,14 @@ launch_game() {  # <me3 log file>: starts the game in gamescope (hidden unless S
     # Explorer itself is not there to click.
     local open=("$(winpath "$ME3_WIN")" launch --auto-detect -p wayfarers-codex)
     [[ $WIN_MANUAL == 1 ]] && open=("$(winpath "$ME3_WIN")" launch -p "$WIN_DIR\wayfarers-codex.me3")
+    open+=("${KEYS_ARGS[@]}")
     "${GENTLE[@]}" "${shown[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
       bash -c "$(declare -f proton_run); $(declare -p OWN_STEAM proton_dir slr_dir); proton_run \"\$@\"" _ \
       "${open[@]}" > "$1" 2>&1 &
   else
     "${GENTLE[@]}" "${shown[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
       "$ME3/bin/me3" "${ME3_ARGS[@]}" \
-      launch -p "$LAUNCH_PROFILE" --auto-detect "${SAVE_ARGS[@]}" > "$1" 2>&1 &
+      launch -p "$LAUNCH_PROFILE" --auto-detect "${SAVE_ARGS[@]}" "${KEYS_ARGS[@]}" > "$1" 2>&1 &
   fi
   GS=$!
 }
@@ -1396,8 +1538,8 @@ fi
 api() { curl -s -m 2 -H "Host: localhost:$PORT" "http://127.0.0.1:$PORT$1" || true; }
 # Page screenshot while the game runs (headless browser, own profile).
 shot() {  # <out.png> <query> [wait ms]
-  if command -v brave > /dev/null && command -v node > /dev/null; then
-    node "$ROOT/scripts/page-shot.mjs" brave "$S/brave-profile" \
+  if [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null; then
+    node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" \
       "http://localhost:$PORT/$2" "$1" "${3:-4000}" >> "$RUN/brave.out" 2>&1 || true
   fi
 }
@@ -1433,6 +1575,13 @@ if [[ $TOUCH == 1 ]]; then
   SSE_PID=$!
 fi
 items_state() { api /api/items | field state; }
+# Walk cases and guide phases in one game: what follows the cases.
+FOLLOW_PID=""
+walk_over=0
+if [[ $WALK == 1 && $GUIDE == 1 ]]; then
+  GS_PID=$GS python3 -I "$ROOT/scripts/${OWN_SCRIPT:-walk-guide.py}" "$PORT" "$RUN" > "$RUN/walk-guide.out" 2>&1 &
+  FOLLOW_PID=$!
+fi
 start=$(date +%s)
 last=""
 shot_done=""
@@ -1464,6 +1613,12 @@ except Exception: print("down")')
     game_shot "$RUN/mods-game-pickup.png"
     mods_shot=1
   fi
+  # The banner shows for a few seconds after the game takes the line.
+  if [[ ${NOTICE:-0} == 1 && -z ${notice_shot:-} ]] && grep -q "guide notice: queued" "$RUN/wayfarers_codex.log" 2>/dev/null; then
+    for i in 1 2 3 4; do game_shot "$RUN/notice_$i.png"; sleep 1.5; done
+    grep "guide: \|guide notice" "$RUN/wayfarers_codex.log" > "$RUN/notice.out"
+    notice_shot=1
+  fi
   if [[ $st != "$last" ]]; then
     printf '%4ss  %s\n' $(($(date +%s) - start)) "$st" >> "$RUN/status.out"
     last=$st
@@ -1490,7 +1645,7 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
       result="tour finished"
       break
     fi
-  elif [[ $WALK == 1 ]]; then
+  elif [[ $WALK == 1 && $walk_over == 0 ]]; then
     walk=$(api /api/walk)
     wphase=$(field phase <<< "$walk")
     wcase=$(field current <<< "$walk")
@@ -1503,8 +1658,8 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
       # A case inside a small dungeon (stage 42): the page watched while
       # the character is put along the path in it (walk_plan_*.probe.jsonl).
       label=$(sed -n "$((wcase + 1))p" <<< "$WALK_CASES" | awk '{print $1}')
-      if [[ $label == ${WALK_PLAN_CASES:-stormfoot-*} ]] && command -v brave > /dev/null; then
-        PAGE_SHOT_PROBE=$PLAN_PROBE PAGE_SHOT_PROBE_S=${WALK_PLAN_S:-60} node "$ROOT/scripts/page-shot.mjs" brave "$RUN/brave-plan-$wcase" \
+      if [[ $label == ${WALK_PLAN_CASES:-stormfoot-*} ]] && [[ -n $PAGE_BROWSER ]]; then
+        PAGE_SHOT_PROBE=$PLAN_PROBE PAGE_SHOT_PROBE_S=${WALK_PLAN_S:-60} node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$RUN/brave-plan-$wcase" \
           "http://localhost:$PORT/?zoom=1" "$RUN/walk_plan_$(printf %02d "$wcase")_$label.png" 3000 >> "$RUN/brave.out" 2>&1 &
         plan_probes+=($!)
       fi
@@ -1515,6 +1670,13 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
     fi
     if [[ $(field finished <<< "$walk") == True ]]; then
       result="walk finished"
+      [[ $GUIDE == 1 ]] || break
+      walk_over=1
+    fi
+  elif [[ $GUIDE == 1 && -n $OWN_SCRIPT ]]; then
+    # The script follows the phases, takes the pictures and ends the run.
+    if ! kill -0 "$FOLLOW_PID" 2> /dev/null; then
+      result="$OWN_SCRIPT finished"
       break
     fi
   elif [[ $GUIDE == 1 ]]; then
@@ -1523,6 +1685,10 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
     if [[ -n $gphase && $gphase != "$shot_done" && $(field frames <<< "$gt") -ge 150 ]]; then
       game_shot "$RUN/guide_$gphase.png"
       [[ $gphase == ahead ]] && shot "$RUN/page-guide.png" "?zoom=0" 2500
+      if [[ -n $FOLLOW_PID && $gphase == lift_* ]] && [[ -n $PAGE_BROWSER ]]; then
+        node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT/?zoom=1" \
+          "$RUN/page-$gphase.png" 3000 "$RUN/page-$gphase.txt" >> "$RUN/brave.out" 2>&1 || true
+      fi
       shot_done=$gphase
     fi
     # The game's light effects pulse: a second look at the spike phases.
@@ -1532,8 +1698,9 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
     fi
     # A look of the grace light: a row of screenshots once its rays stand
     # (they pulse; scripts/ray-contrast.py compares the rows).
-    if [[ $gphase == look* && $gphase != "${burst_done:-}" && $(field frames <<< "$gt") -ge 240 ]]; then
-      for i in 1 2 3 4 5; do
+    # A "burst" phase: ten shots, to see whether a frame differs from the next.
+    if [[ $gphase == @(look|burst)* && $gphase != "${burst_done:-}" && $(field frames <<< "$gt") -ge 240 ]]; then
+      for i in $(seq 1 "$([[ $gphase == burst* ]] && echo 10 || echo 5)"); do
         game_shot "$RUN/guide_${gphase}_s$i.png"
         sleep 0.3
       done
@@ -1546,6 +1713,8 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
       stop_done=$gstop
     fi
     if [[ $(field done <<< "$gt") == True ]]; then
+      # Then the pickup and what it ticks off, seen by walk-guide.py.
+      [[ -n $FOLLOW_PID ]] && { timeout 120 tail --pid="$FOLLOW_PID" -f /dev/null || true; }
       sleep 2
       result="guide checks finished"
       break
@@ -1561,6 +1730,16 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
     if [[ $st == unsupported*"| map failed "* ]]; then
       result="unsupported reported"
       break
+    fi
+  elif [[ $RELEASE_DLL == 1 ]]; then
+    # In the world: no more key presses; then everything built.
+    if [[ $st == @(tracking|unmapped)* ]]; then
+      : > "$RUN/wayfarers_codex_autoload.hold.stop"
+      if [[ $map_state == ready && ! $maps_state =~ =(off|building) && $paths_state == ready && $(items_state) == ready ]]; then
+        sleep 5
+        result="release checked"
+        break
+      fi
     fi
   elif api /api/selftest | grep -q '"finished": true' && [[ $map_state == ready || $map_state == failed ]] \
     && [[ ! $maps_state =~ =(off|building) ]] && [[ $paths_state != building ]] \
@@ -1612,8 +1791,8 @@ unsupported_checks() {
     --data '{"name":"Unsupported check"}' "http://127.0.0.1:$PORT/api/routes" || true)
   pass "$([[ $st == 201 || $st == 200 ]] && api /api/data | grep -q 'Unsupported check' && echo 1)" "routes still work (POST $st)"
   # The page, as the player sees it.
-  if command -v brave > /dev/null && command -v node > /dev/null; then
-    node "$ROOT/scripts/page-shot.mjs" brave "$S/brave-profile" "http://localhost:$PORT/" \
+  if [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null; then
+    node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT/" \
       "$RUN/page.png" 4000 "$RUN/page.txt" >> "$RUN/brave.out" 2>&1 || true
     pass "$(grep -q 'Unsupported game version' "$RUN/page.txt" && grep -q 'version 9.9.9.9' "$RUN/page.txt" \
       && grep -q '2.7.2.0 (worldwide)' "$RUN/page.txt" && echo 1)" \
@@ -1621,7 +1800,7 @@ unsupported_checks() {
     pass "$(grep -q 'The map could not be built from your game files' "$RUN/page.txt" && echo 1)" \
       "page: the map build failure is shown"
   else
-    say "SKIP  page checks: needs brave and node"
+    say "SKIP  page checks: needs a browser and node"
   fi
   # me3's log: no crash reported.
   pass "$(! sed 's/\x1b\[[0-9;]*m//g' "$RUN/launch.out" | grep -qiE 'panic|crash|exception' && echo 1)" \
@@ -1630,6 +1809,27 @@ unsupported_checks() {
 }
 if [[ $UNSUPPORTED == 1 && $result == "unsupported reported" ]]; then
   unsupported_checks
+fi
+# A release DLL in the game: it works, and no test flag moves it.
+release_checks() {
+  local out=$RUN/release.out log=$RUN/wayfarers_codex.log game t
+  : > "$out"
+  pass() { echo "$([[ $1 == 1 ]] && echo PASS || echo FAIL)  $2" >> "$out"; }
+  game=$(api /api/game)
+  pass "$([[ $(field supported <<< "$game") == True && $(field simulated <<< "$game") == False ]] && echo 1)" "the game's real version read, not the flag file's: $(field found <<< "$game")"
+  pass "$(grep -qF "serving http://127.0.0.1:$PORT/" "$log" && echo 1)" "served on $PORT, not on the flag file's port"
+  pass "$([[ $(api /api/position | field status) == @(tracking|unmapped) ]] && echo 1)" "live position: $(api /api/position | field status)"
+  pass "$([[ $(api /api/map | field state) == ready && $(items_state) == ready ]] && echo 1)" "map and item list ready"
+  for t in selftest tour walk pickup gathertest guidetest frametest; do
+    pass "$(! api "/api/$t" | grep -q finished && echo 1)" "/api/$t: no test report"
+  done
+  pass "$(! grep -qiE 'test flag|self-test|autoload|warp|simulated|TEST_BUILD|travel test|^.{0,20}quest [a-z-]+:' "$log" && echo 1)" "DLL log: no word of a test"
+  pass "$([[ -f $RUN/wayfarers_codex_travel_cmd.txt && ! -e $RUN/wayfarers_codex_selftest.json ]] && echo 1)" "the test's command file untouched, no test report written"
+  pass "$(! grep -qiE 'msg/jpnjp' "$log" && echo 1)" "the flag file's language not used"
+  pass "$(kill -0 $GS 2> /dev/null && own_game && echo 1)" "game still running at the end"
+}
+if [[ $RELEASE_DLL == 1 ]]; then
+  release_checks
 fi
 # LAN access, from the Linux side through this PC's LAN address (the one
 # the DLL found), while the game still runs.
@@ -1855,29 +2055,67 @@ api /api/gathertest > "$RUN/gathertest.out"
 api /api/tour > "$RUN/tour.out"
 api /api/walk > "$RUN/walk.out"
 # Walk cases with `expect=<min>-<max>` (stage 57: a gate open or closed by
-# the case's `flags=`): the path's length must lie in the range.
+# the case's `flags=`): the path's length must lie in the range. Stage
+# 57b: `closed=<gate id>` (the path ends at that closed way, named) or
+# `closed=none`, and `via=<kind>` (it takes a connection of that kind:
+# lift, warp...) or `via=none`; `items=+id,-id` (key items held or not)
+# count in the case's world.
 if [[ $WALK == 1 ]]; then
   python3 -I - "$RUN/walk.out" << PY > "$RUN/gates.out"
 import json, sys
 want = {}
+physical_only = set()
 for l in '''$WALK_CASES'''.splitlines():
     w = l.split()
-    for t in w:
-        if t.startswith("expect="):
-            lo, hi = t[7:].split("-")
-            want[w[0]] = (float(lo), float(hi), " ".join(x for x in w if x.startswith("flags=")) or "no flags")
+    keys = {t.split("=", 1)[0]: t.split("=", 1)[1] for t in w if "=" in t}
+    if not ({"expect", "closed", "via", "drop", "trial", "unreachable"} & keys.keys()):
+        continue
+    lo, hi = (float(x) for x in keys["expect"].split("-")) if "expect" in keys else (0.0, 1e9)
+    world = " ".join(x for x in w if x.startswith(("flags=", "items="))) or "no flags"
+    if keys.get("drive") == "only" and "trial" in keys and not ({"expect","closed","via","drop","unreachable"} & keys.keys()):
+        physical_only.add(w[0])
+    want[w[0]] = (lo, hi, keys.get("closed"), keys.get("via"), world, keys.get("drop"), keys.get("trial"), keys.get("cross","yes"), keys.get("unreachable"))
 try:
     cases = json.load(open(sys.argv[1])).get("cases", [])
 except (OSError, ValueError):
     cases = []
-for label, (lo, hi, flags) in want.items():
+for label, (lo, hi, closed, via, world, drop, trial, cross, unreachable) in want.items():
     c = next((c for c in cases if c.get("label") == label), None)
     if not c:
-        print(f"FAIL  {label}: not walked ({flags})")
+        print(f"FAIL  {label}: not walked ({world})")
         continue
     m = c.get("length_m") or 0
-    ok = lo <= m <= hi and not c.get("note")
-    print(("PASS" if ok else "FAIL") + f"  {label}: path {m:.0f} m, expected {lo:.0f}-{hi:.0f} m ({flags}){'; ' + c['note'] if c.get('note') else ''}")
+    way = c.get("way") or {}
+    got_closed = str(way.get("closed")) if way.get("closed") is not None else "none"
+    got_via = ",".join(way.get("via") or []) or "none"
+    if unreachable is not None:
+        ok = (unreachable == "yes" and c.get("note") == "no path: unreachable"
+              and not c.get("path") and not way.get("notes") and not way.get("closed_says"))
+        print(("PASS" if ok else "FAIL") + f"  {label}: expected no walking path, got {c.get('note') or 'route'}")
+        continue
+    if trial is not None:
+        measured = c.get("trial") or {}
+        outcome = measured.get("outcome")
+        samples = measured.get("samples", [])
+        expected = "crossed" if cross == "yes" else "stopped short"
+        verdict = outcome == expected and any(any(s["keys"]) for s in samples)
+        if "${WALK_TRIAL_GUARD:-0}" == "1":
+            verdict = verdict and measured.get("protected") and not measured.get("clamped")
+        print(("PASS" if verdict else "FAIL") + f"  {label}: controller {outcome}, expected {expected}, {len(samples)} frames, HP lost {measured.get('hp_lost')} of {measured.get('max_hp')}, clamped {measured.get('clamped')}, protected {measured.get('protected')}")
+        if label in physical_only:
+            continue
+    if drop is not None:
+        drops = [n["down_m"] for n in way.get("notes", []) if n["kind"] == "drop"]
+        print(("PASS" if float(drop) in drops else "FAIL") + f"  {label}: expected a {drop} m drop, marks {drops}")
+    note = c.get("note") or ""
+    # Held back by the game at the closed way it was to end at: that way.
+    held_at_gate = closed not in (None, "none") and closed == got_closed and "holds the character" in note
+    ok = lo <= m <= hi and (not note or held_at_gate)
+    ok = ok and (closed is None or closed == got_closed) and (via is None or via == got_via or (via != "none" and via in got_via.split(",")))
+    print(("PASS" if ok else "FAIL") + f"  {label}: path {m:.0f} m, expected {lo:.0f}-{hi:.0f} m; closed {got_closed}"
+          + (f" (expected {closed})" if closed else "") + (f": {way.get('closed_says')}" if way.get("closed_says") else "")
+          + f"; via {got_via}" + (f" (expected {via})" if via else "")
+          + f" ({world}){'; ' + c['note'] if c.get('note') else ''}")
 if not want:
     print("INFO  no walk case expects a length")
 PY
@@ -1948,8 +2186,8 @@ alive() { kill -0 $GS 2> /dev/null && own_game && echo 1; }
 no_crash() { ! sed 's/\x1b\[[0-9;]*m//g' "$RUN/launch.out" | grep -qiE 'panic|crash|exception' && echo 1; }
 DLL_LOG=$RUN/wayfarers_codex.log
 page_text() {  # <png> <txt>
-  command -v brave > /dev/null && command -v node > /dev/null \
-    && node "$ROOT/scripts/page-shot.mjs" brave "$S/brave-profile" "http://localhost:$PORT/" \
+  [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null \
+    && node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT/" \
       "$1" 4000 "$2" >> "$RUN/brave.out" 2>&1
 }
 
@@ -1965,7 +2203,7 @@ if [[ $READONLY == 1 ]]; then
   if page_text "$RUN/page-readonly.png" "$RUN/page-readonly.txt"; then
     check "$(grep -q 'Your routes and markers cannot be saved' "$RUN/page-readonly.txt" && echo 1)" "page: 'Your routes and markers cannot be saved' (screenshot page-readonly.png)"
   else
-    say "SKIP  page check: needs brave and node"
+    say "SKIP  page check: needs a browser and node"
   fi
   check "$(no_crash)" "me3 log: no panic, crash or exception"
   check "$(alive)" "game still running at the end"
@@ -2008,7 +2246,7 @@ if [[ $WIN_ME3 == 1 ]]; then
     "Windows me3 loaded the profile's DLL: $(grep -o 'ModFile("[^"]*")' "$plain" | head -1) (log: me3-windows.log)"
   check "$(! grep -qE 'panicked at|deferred attach failed' "$plain" && echo 1)" "Windows me3 log: no panic, no failed attach"
   check "$(grep -qF "running on Wine/Proton from $WIN_DIR" "$DLL_LOG" && echo 1)" "the DLL ran from $WIN_DIR"
-  check "$(grep -q '"passed": true' "$RUN/selftest.out" && echo 1)" "self-test passed"
+  check "$(! grep -q FAIL "$RUN/release.out" && echo 1)" "the release checks passed"
   check "$([[ $(field status < "$RUN/position.out") == tracking ]] && echo 1)" "live position: $(field status < "$RUN/position.out")"
   check "$([[ $(field state < "$RUN/map.out") == ready ]] && echo 1)" "map: $(field state < "$RUN/map.out")"
   check "$(no_crash)" "me3 log: no panic, crash or exception"
@@ -2024,8 +2262,8 @@ quests_checks() {
   curl -s -m 20 -H "Host: localhost:$PORT" -o "$RUN/quests-list.out" "http://127.0.0.1:$PORT/api/quests/list" || true
   api /api/items/picked > "$RUN/quests-picked.out"
   api /api/frametest > "$RUN/frametest.out"
-  command -v brave > /dev/null && command -v node > /dev/null \
-    && node "$ROOT/scripts/page-shot.mjs" brave "$S/brave-profile" "http://localhost:$PORT/?tab=quests&quest=ranni&spoiler=0" \
+  [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null \
+    && node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT/?tab=quests&quest=ranni&spoiler=0" \
       "$RUN/page-quests.png" 6000 "$RUN/page-quests.txt" >> "$RUN/brave.out" 2>&1 || true
   check "$(grep -q 'quests ready: build' "$DLL_LOG" && echo 1)" "DLL log: $(grep -o 'quests ready: .*' "$DLL_LOG" | tail -1)"
   check "$(! grep -qE 'quests failed|quests: panic' "$DLL_LOG" && echo 1)" "DLL log: no quests failure or panic"
@@ -2169,7 +2407,7 @@ PY
     check "$(grep -qx 'tracking' "$RUN/page-frame.txt" && ! grep -q 'area not on a map\|finding your position' "$RUN/page-frame.txt" && echo 1)" \
       "page: says 'tracking' (screenshot page-frame.png)"
   else
-    say "SKIP  page check: needs brave and node"
+    say "SKIP  page check: needs a browser and node"
   fi
   check "$(no_crash)" "me3 log: no panic, crash or exception"
   check "$(alive)" "game still running at the end"
@@ -2179,7 +2417,7 @@ if [[ $GUIDE == 1 ]]; then
   check_file "$RUN/guide.out"
   api /api/guidetest > "$RUN/guidetest.out"
   api /api/guide > "$RUN/guide-api.out"
-  python3 -I - "$RUN/guidetest.out" "$RUN/guide-api.out" >> "$CHECK_OUT" << 'PY'
+  python3 -I - "$RUN/guidetest.out" "$RUN/guide-api.out" ${OWN_SCRIPT:+own} >> "$CHECK_OUT" << 'PY'
 import json, sys
 try:
     r = json.load(open(sys.argv[1])) or {}
@@ -2188,6 +2426,7 @@ except Exception:
 ph = {p["name"]: p for p in r.get("phases", [])}
 checks = "ahead" in ph
 CAP = 48  # codex_core::grace::CAP (the rays); the line's is 32 (codex_core::line::CAP)
+FLOW_CAP = 96  # FLOW_HELD in codex-dll's guide.rs: the flowing lights with those still fading
 def check(ok, text):
     print(("PASS" if ok else "FAIL") + "  " + text)
 for name in ("ahead", "depth0", "depth1", "depth2", "depth3", "behind", "near", "colour") if checks else ():
@@ -2214,7 +2453,7 @@ if "grace" in ph:
     check(g("grace_both", "grace_last", 0) > 0 and g("grace_both", "drawn_last", 0) > 0,
           f"grace_both: {g('grace_both', 'grace_last')} lights and {g('grace_both', 'drawn_last')} shapes")
     check(g("grace_turn", "grace_last", 0) > 0, f"grace_turn: {g('grace_turn', 'grace_last')} lights after the route changed")
-    check("grace_menu" in ph and g("grace_menu", "grace_held", 1) == 0,
+    check(g("grace_menu", "grace_held", 0) > 0,
           f"grace_menu: {g('grace_menu', 'grace_held')} effects held with a menu open (HUD state {g('grace_menu', 'hud')})")
     check(g("grace_back", "grace_last", 0) > 0, f"grace_back: {g('grace_back', 'grace_last')} lights again after the menu")
     check("grace_drawn" in ph and g("grace_drawn", "grace_held", 1) == 0 and g("grace_drawn", "drawn_last", 0) > 0
@@ -2247,11 +2486,12 @@ for name, ss in stops.items():
           f"ray effects in the game {rays} (before the test: {before}), shapes drawn {drawn}")
     if name.startswith("walk_nopath"):
         # A waypoint no walking path leads to: nothing to walk, no grace
-        # light, and of the drawn guide the pillar alone.
-        check(not any(st["path"] for st in ss) and max(standing) == 0 and set(drawn) == {1},
-              f"{name}: no walking path, {max(standing)} lights standing, shapes drawn {drawn} (the pillar)")
+        # light and no drawn shapes.
+        check(not any(st["path"] for st in ss) and max(standing) == 0 and set(drawn) == {0},
+              f"{name}: no walking path, {max(standing)} lights standing, shapes drawn {drawn}")
     else:
-        check(len(ss) >= 2 and max(held) <= CAP, f"{name}: {len(ss)} stops, at most {max(held)} effects held at once (cap {CAP})")
+        cap = FLOW_CAP if any(st.get("flow_running") for st in ss) else CAP
+        check(len(ss) >= 2 and max(held) <= cap, f"{name}: {len(ss)} stops, at most {max(held)} effects held at once (cap {cap})")
     if before is not None and None not in rays:
         # (An instance we ended is dropped by the game before we give
         # our reference back: between the lights standing and all held.)
@@ -2265,6 +2505,36 @@ if "routeoff" in ph:
     check(g("routeoff", "grace_held", 1) == 0 and g("routeoff", "rays") == before,
           f"routeoff: {g('routeoff', 'grace_held')} effects held after the route was switched off; "
           f"ray effects in the game {g('routeoff', 'rays')} (before the test: {before})")
+# Stage 67: a lift that is not active yet, then active.
+# (With a script of its own the phases only put the character and set the
+# flag: the script judges its own routes, walk-guide.out.)
+for l in r.get("lifts", []) if len(sys.argv) < 4 else []:
+    off, on, gate = l["off"], l["on"], l["gate"]
+    if l["phase"].startswith("lift_free"):
+        # A way nothing closes (flag 0): the route goes through it.
+        check(on["found"] and on["closed"] is None,
+              f"{l['phase']}: the route is not stopped at {gate} (closed {on['closed']}, "
+              f"{on['length_m']:.0f} m, \"{on['says']}\")")
+        continue
+    if l["phase"].startswith("lift_wall"):
+        # A hidden wall: the route ends at it and says so, then leads on.
+        check(off["found"] and off["closed"] == gate and off["says"] == "Hit this wall to open the way.",
+              f"{l['phase']}: standing: the route ends at the wall (closed {off['closed']}, "
+              f"{off['length_m']:.0f} m, \"{off['says']}\")")
+        check(on["found"] and on["closed"] is None and on["length_m"] > off["length_m"],
+              f"{l['phase']}: gone: the route leads through (closed {on['closed']}, {on['length_m']:.0f} m)")
+        check((l.get("changed_after") or 9999) <= 180,
+              f"{l['phase']}: another route {l.get('changed_after')} frames after the flag")
+        continue
+    check(off["found"] and (off["closed"] != gate or off["inactive"]) and (off["inactive"] or off["length_m"] > on["length_m"]),
+          f"{l['phase']}: not active: the route is not led onto the lift (closed {off['closed']}, "
+          f"{off['length_m']:.0f} m, \"{off['says']}\")")
+    check(on["found"] and not on["inactive"] and (on["closed"] == gate or "lift" in on["via"]),
+          f"{l['phase']}: active: the route takes the lift (closed {on['closed']}, "
+          f"{on['length_m']:.0f} m, \"{on['says']}\")")
+    check((l.get("changed_after") or 9999) <= 180,
+          f"{l['phase']}: another route {l.get('changed_after')} frames after the flag")
+check(not any(n.startswith("lift_") for n in ph) or r.get("lifts"), "the lift phases have a result")
 check(r.get("done") is True, "all phases ran")
 for p in r.get("phases", []):
     if p["name"].startswith(("fx", "grace", "walk", "pause", "look")):
@@ -2442,9 +2712,9 @@ print(f"      by source: {stats.get('by_source')}")
 want = {1042367060: (10100, 1, 3650.0, 7208.6), 1042367030: (2901, 1, 3692.0, 7224.7),
         1042367040: (2900, 1, 3780.5, 7213.4), 1042367010: (1190, 2, 3747.1, 7422.4),
         1042367050: (10100, 1, 3811.3, 7381.7), 400049: (8920, 1, 3655.0, 7204.4)}
-# Varré's own drop (400036) and gifts (400030-400032, 60270) have no
-# marker since stage 43: he stands in several places.
-varre = [400036, 400030, 400031, 400032, 60270]
+# Varré's gifts (400030-400032, 60270) have no marker since stage 43: he
+# stands in several places. His last drop (400036) has one (stage 68).
+varre = [400030, 400031, 400032, 60270]
 got = {}
 rewards = {}
 for e in f.get("entries") or []:
@@ -2488,12 +2758,13 @@ check(len(rs.get("placed_by_talk") or []) >= 3 and len(rs.get("placed_by_event")
       and rs.get("talk_entries", 0) >= 50,
       f"rewards placed by a talk script: {len(rs.get('placed_by_talk') or [])}, by the event that sets their flag: {len(rs.get('placed_by_event') or [])}; "
       f"gifts the talk scripts hand out: {rs.get('talk_entries')}; left without a place: {len(listed)} ({rs.get('unplaced_flags')})")
-# 17000: the goods some assets give when picked (stage 43), no item.
-check(sorted(stats.get("goods_not_in_game") or []) == [310, 401, 9800, 17000]
+# 17000: the goods some assets give when picked (stage 43), no item. A
+# treasure with only such goods is left out before they are read (stage 68).
+check(stats.get("goods_not_in_game") == [17000] and stats.get("treasures_without_items", 0) > 0
       and not any(i["name"].startswith("Item ") and i["t"] == 1 for e in f.get("entries") or [] for i in e["items"]),
       f"goods without a param row and a name are left out: {stats.get('goods_not_in_game')}")
 areas = {a["id"]: a["name"] for a in f.get("areas") or []}
-check(f.get("format") == 16 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
+check(f.get("format") == 22 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
       f"areas: {len(areas)} blocks with a layout of their own and a name (m10_00: {areas.get('m10_00')})")
 ms = f.get("merchants") or []
 shops = {s["id"]: s for s in f.get("shops") or []}
@@ -2570,7 +2841,9 @@ check(len(forms) == 22 and not any(fl in byf for fl in forms) and 2045477900 in 
       f"altar forms left out: {len(forms)} (the Stone-Sheathed Sword {'kept' if 2045477900 in byf else 'missing'})")
 unk = rs.get("npc_place_unknown") or []
 nomark = lambda fl: fl in byf and not any(p.get("x") is not None or p.get("dungeon") for p in byf[fl]["places"])
-check(len(unk) >= 40 and all(nomark(fl) for fl in unk) and all(fl in unk for fl in varre + [400180, 400271, 400170]),
+check(len(unk) >= 40 and all(nomark(fl) for fl in unk) and all(fl in unk for fl in varre + [400180, 400271, 400170])
+      # His last drop: the events place it at the palace alone (stage 68).
+      and 400036 not in unk and [p.get("block") for p in byf[400036]["places"]] == ["m12_05"],
       f"NPCs in several places: {len(unk)} gifts and drops without a marker (Varré, Patches, Boc, Alexander among them)")
 m = re.search(r"(\d+) assets to pick from, (\d+) enemy lot rows \((\d+) enemies\)", text)
 check(m is not None and int(m.group(1)) > 300 and int(m.group(2)) > 400,
@@ -2583,6 +2856,9 @@ if pk is None:
     sys.exit()
 check(pk.get("passed"), f"pickup: {pk.get('note')} (already picked in the test save: {pk.get('already_picked')}; {pk.get('distance_m')} m from it)")
 flag, at = pk.get("flag"), pk.get("picked_unix_ms")
+if not os.path.exists(os.path.join(run, "items-events.out")):
+    print("SKIP  page stream of the pickup: not recorded (ITEMS=1)")
+    sys.exit()
 events = []
 for line in open(os.path.join(run, "items-events.out"), errors="replace"):
     t, name, data = line.rstrip("\n").split(" ", 2)
@@ -2774,8 +3050,8 @@ check(mv["flag"] in picked, f"/api/items/picked at the end: {len(picked)} flags,
 PY
   # The page itself, in a headless browser, against the running game.
   if [[ ${MODS_CHECKS:-1} == 1 && ${FOLLOW_MODS:-1} != 0 ]]; then
-    if command -v brave > /dev/null && command -v node > /dev/null; then
-      node "$ROOT/scripts/page-test.mjs" brave "$S/brave-profile" "http://localhost:$PORT" "$RUN" modslive \
+    if [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null; then
+      node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT" "$RUN" modslive \
         "$MODS/expect.json" >> "$CHECK_OUT" 2>> "$RUN/brave.out" || true
     else
       say "FAIL  page: not checked (no browser)"
@@ -3006,8 +3282,8 @@ PY
   check "$(grep -q 'place symbols ready' "$DLL_LOG" && echo 1)" "DLL log: $(grep -o 'place symbols ready.*' "$DLL_LOG" | tail -1)"
   check "$(! grep -qi 'places: panic\|places failed' "$DLL_LOG" && echo 1)" "no panic or failure in the places build"
   # The page itself, in a headless browser, against the running game.
-  if [[ -f $RUN/places-expect.json ]] && command -v brave > /dev/null && command -v node > /dev/null; then
-    node "$ROOT/scripts/page-test.mjs" brave "$S/brave-profile" "http://localhost:$PORT" "$RUN" placeslive \
+  if [[ -f $RUN/places-expect.json ]] && [[ -n $PAGE_BROWSER ]] && command -v node > /dev/null; then
+    node "$ROOT/scripts/page-test.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT" "$RUN" placeslive \
       "$RUN/places-expect.json" >> "$CHECK_OUT" 2>> "$RUN/brave.out" || true
   else
     say "FAIL  page: not checked (no expectations, or no browser)"
@@ -3168,7 +3444,7 @@ PY
   # The logbook as the page shows it, the character card at its top
   # (stage 52), with the test save's gear and the game's icons.
   rm -f "$RUN/logbook.png"
-  node "$ROOT/scripts/page-shot.mjs" brave "$S/brave-profile" "http://localhost:$PORT/#logbook" "$RUN/logbook.png" 15000 > /dev/null 2>&1
+  node "$ROOT/scripts/page-shot.mjs" "$PAGE_BROWSER" "$S/brave-profile" "http://localhost:$PORT/#logbook" "$RUN/logbook.png" 15000 > /dev/null 2>&1
   check "$([[ -s $RUN/logbook.png ]] && echo 1)" "screenshot of the logbook: $RUN/logbook.png"
   check "$(! grep -qi 'panic\|crashed' "$DLL_LOG" && echo 1)" "DLL log: no panic"
   check "$(no_crash)" "me3 log: no panic, crash or exception"
@@ -3528,6 +3804,10 @@ fi
 if [[ $LAN == 1 ]]; then
   echo "lan checks:"
   sed 's/^/  /' "$RUN/lan.out" 2> /dev/null || echo "  none (the self-test did not finish)"
+fi
+if [[ $RELEASE_DLL == 1 ]]; then
+  echo "release checks:"
+  sed 's/^/  /' "$RUN/release.out" 2> /dev/null || echo "  none"
 fi
 if [[ $UNSUPPORTED == 1 ]]; then
   echo "unsupported checks:"

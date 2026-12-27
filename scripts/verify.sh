@@ -74,6 +74,15 @@ core_tests_wine() {
 step "format"                 cargo fmt --all --check
 step "clippy (linux)"         cargo clippy --workspace --all-targets -- -D warnings
 step "tests (core, map, items, installer)" cargo test -p codex-core -p codex-map -p codex-items -p codex-install
+# The tests "cargo test" leaves out without a word: they need the maps' stock
+# paths, which are not in the repository. All of them run, among them that no
+# gate is lost on the network; what is skipped or known to fail is named below.
+export PATHS_DIR=${CODEX_CARIA_PATHS:-$S/coarse-shift/data-new/paths}
+if [[ -f $PATHS_DIR/paths.json ]]; then
+  step "stock tests"          scripts/stock-tests.sh
+else
+  results+=("SKIP  stock tests, all of them: no stock paths in $PATHS_DIR")
+fi
 step "clippy (windows)"      cargo clippy -p codex-dll -p codex-map -p codex-items -p codex-core -p codex-install --all-targets --target "$WIN" -- -D warnings
 step "build (windows)"        cargo build -p codex-dll -p codex-install --release --target "$WIN"
 step "dll, exe imports"       dll_imports_ok
@@ -85,32 +94,35 @@ else
   results+=("SKIP  tests (core) under Wine: wine is not installed")
 fi
 step "harness: the player's game" scripts/harness-test.sh
+step "WALK contact evidence" python3 -I scripts/test_walk_evidence.py
+step "WALK trial evidence" python3 -I scripts/test_trial_evidence.py
+step "clippy (test build)" cargo clippy -p codex-dll --all-targets --target "$WIN" --features game-tests -- -D warnings
+step "clippy (guarded WALK)" cargo clippy -p codex-dll --target "$WIN" --features walk-trial-guard -- -D warnings
+step "no test code in a release" scripts/no-test-code.sh
 step "game versions agree"    bash -c 'cargo metadata --locked --format-version 1 --filter-platform '"$WIN"' | python3 -I scripts/check-versions.py .'
-step "release scripts syntax" bash -c 'bash -n dist/install.sh && bash -n scripts/package.sh && bash -n scripts/install-test.sh && bash -n scripts/install-test-windows.sh && bash -n scripts/owner-game.sh && bash -n scripts/harness-test.sh && for f in scripts/notices.py scripts/check-release.py scripts/check-versions.py scripts/save-gate.py; do python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f" || exit 1; done'
+step "release scripts syntax" bash -c 'bash -n dist/install.sh && for f in scripts/routes/*.sh; do bash -n "$f" || exit 1; done && bash -n scripts/package.sh && bash -n scripts/stock-tests.sh && bash -n scripts/install-test.sh && bash -n scripts/install-test-windows.sh && bash -n scripts/owner-game.sh && bash -n scripts/harness-test.sh && for f in scripts/notices.py scripts/check-release.py scripts/check-versions.py scripts/save-gate.py; do python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f" || exit 1; done'
 if command -v node > /dev/null; then
   step "page script syntax"   bash -c 'for f in web/*.js; do node --check "$f" || exit 1; done'
-  step "test scripts syntax"  bash -c 'bash -n scripts/run-test.sh && bash -n scripts/fresh-install-test.sh && bash -n scripts/windows-layout-test.sh && bash -n scripts/desktop-guard.sh && bash -n scripts/slot.sh && bash -n scripts/game-slot.sh && bash -n scripts/tour-each.sh && bash -n scripts/page-test.sh && node --check scripts/page-shot.mjs && node --check scripts/page-test.mjs && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/run-test-summary.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/watch-saves.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/sse-record.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/travel-test.py'
+  step "test scripts syntax"  bash -c 'bash -n scripts/run-test.sh && bash -n scripts/fresh-install-test.sh && bash -n scripts/windows-layout-test.sh && bash -n scripts/desktop-guard.sh && bash -n scripts/slot.sh && bash -n scripts/game-slot.sh && bash -n scripts/tour-each.sh && bash -n scripts/page-test.sh && bash -n scripts/browser-sweep.sh && node --check scripts/headless-browser.mjs && node --check scripts/firefox-bridge.mjs && node --check scripts/page-shot.mjs && node --check scripts/page-test.mjs && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/run-test-summary.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/watch-saves.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/sse-record.py && python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" scripts/travel-test.py'
 fi
-# The release zips (allow-list, no game files, no local paths), built twice
-# from HEAD in different folders: both builds must be identical. Then the
+# The release zip (allow-list, no game files, no local paths, no script), built
+# twice from HEAD in different folders: both builds must be identical. Then the
 # installers against made-up Steam folders (install.exe under Wine).
 release_reproducible() {
   DIST="$S/dist-repro" PKG_NAME=repro scripts/package.sh || return 1
-  local a b os ok=0 v
+  local a b ok=0 v
   # This version's zips only: dist keeps older releases too.
   v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-  for os in linux windows; do
-    a=$(cut -d' ' -f1 "$S/dist/wayfarers-codex-$v-$os.zip.sha256" 2> /dev/null)
-    b=$(cut -d' ' -f1 "$S/dist-repro/wayfarers-codex-$v-$os.zip.sha256" 2> /dev/null)
-    echo "first build $os $a, second build $b"
-    [ -n "$a" ] && [ "$a" = "$b" ] || ok=1
-  done
+  a=$(cut -d' ' -f1 "$S/dist/wayfarers-codex-$v.zip.sha256" 2> /dev/null)
+  b=$(cut -d' ' -f1 "$S/dist-repro/wayfarers-codex-$v.zip.sha256" 2> /dev/null)
+  echo "first build $a, second build $b"
+  [ -n "$a" ] && [ "$a" = "$b" ] || ok=1
   return $ok
 }
 if [[ ${QUICK:-} == 1 ]]; then
   results+=("SKIP  release zips, reproducible build, installer tests (QUICK=1)")
 else
-step "release zips"           scripts/package.sh
+step "release zip"            env INSTALLERS=1 scripts/package.sh
 step "release reproducible"   release_reproducible
 step "installer (fake Steam)" scripts/install-test.sh
 fi
@@ -122,14 +134,16 @@ else
   results+=("SKIP  install.exe (Wine, fake Steam): wine is not installed")
 fi
 # The page in a headless browser, against the preview (needs a built map).
-if command -v brave > /dev/null && [ -f "${MAP_DIR:-$S/run-test/wayfarers_codex/map}/map.json" ]; then
+. scripts/page-browser.sh
+if [[ -n $PAGE_BROWSER ]] && [ -f "${MAP_DIR:-$S/run-test/wayfarers_codex/map}/map.json" ]; then
   step "page test (browser)"  scripts/page-test.sh
 else
-  results+=("SKIP  page test (browser): needs brave and a built map")
+  results+=("SKIP  page test (browser): needs a browser and a built map")
 fi
 
 printf '%s\n' "${results[@]}"
 grep -E '^test result:' "$LOG" | head -3
+grep -aE '^stock ' "$LOG"
 grep -E '^page-test |^check-release: |^package: commit|^first build ' "$LOG"
 awk '/^=== /{on = ($0 == "=== installer (fake Steam)")} on && /^(PASS|FAIL)  /{n[$1]++} END{printf "installer checks: %d passed, %d failed\n", n["PASS"], n["FAIL"]}' "$LOG"
 awk '/^=== /{on = ($0 == "=== install.exe (Wine, fake Steam)")} on && /^(PASS|FAIL)  /{n[$1]++} END{printf "install.exe checks: %d passed, %d failed\n", n["PASS"], n["FAIL"]}' "$LOG"

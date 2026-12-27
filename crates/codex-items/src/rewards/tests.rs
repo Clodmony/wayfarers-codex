@@ -530,6 +530,34 @@ fn calls_pass_arguments_down() {
 }
 
 #[test]
+fn a_block_starts_its_own_event_as_a_shared_one() {
+    // 2000:6 with an event the shared file does not have: the block's own
+    // (the Night's Cavalry of the Forbidden Lands).
+    let shared = script("common_func", &[shared_event(row_of(90005860))]);
+    let block = script(
+        "m60_48_51_00",
+        &[
+            (
+                0,
+                vec![i(2000, 6, &[0, 1048512800, 1048510800, 1048510700], &[])],
+            ),
+            (
+                1048512800,
+                vec![
+                    i(4, 0, &[0, 0, 1], &[(4, 0, 4)]),
+                    i(2003, 12, &[0, 18], &[(0, 0, 4)]),
+                    i(2003, 36, &[0], &[(0, 4, 4)]),
+                ],
+            ),
+        ],
+    );
+    let s = scan(&[shared, block]);
+    let r = one(&s);
+    assert_eq!((r.lot, &r.at), (1048510700, &Where::Entity(1048510800)));
+    assert_eq!((r.source, r.how), (Source::Boss, How::BlockBoss));
+}
+
+#[test]
 fn awards_in_shared_events_outside_the_table_are_counted() {
     let shared = script(
         "common_func",

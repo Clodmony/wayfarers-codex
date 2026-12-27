@@ -17,8 +17,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 F=$S/windows-layout
-ZIP=${1:-$(ls -t "$S"/dist/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)}
-[[ -f $ZIP ]] || { echo "windows-layout-test: no Windows release zip (run scripts/package.sh)"; exit 1; }
+ZIP=${1:-$(ls -t "$S"/dist-installers/wayfarers-codex-*-windows.zip 2> /dev/null | head -1)}
+[[ -f $ZIP ]] || { echo "windows-layout-test: no Windows release zip (run INSTALLERS=1 scripts/package.sh)"; exit 1; }
 [[ -z $(blocking_games) ]] || { echo "windows-layout-test: an Elden Ring is running; not starting"; exit 1; }
 WUSER=${WUSER:-"Zoë Ångström"}
 . "$ROOT/scripts/desktop-guard.sh"
@@ -48,7 +48,7 @@ dll_sum=$(sha256sum < "$DIR/wayfarers_codex.dll")
 # 2. The game through that folder's profile, Linux me3.
 PROFILE="$DIR/wayfarers-codex.me3" RUN="$DIR" STAGE_DLL=0 "$ROOT/scripts/run-test.sh" > "$F/run.out" 2>&1
 guard "the game run"
-pass "$(grep -q '^result: self-test finished' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out")"
+pass "$(grep -q '^result: release checked' "$F/run.out" && echo 1)" "game run: $(grep '^result:' "$F/run.out")"
 pass "$(grep -q 'first save the game opened was CodexTest.sl2 (me3 redirect)' "$DIR/save.out" && echo 1)" "game run: the test save, checked before any input"
 pass "$(grep -q '^map overworld: ready' "$F/run.out" && grep -q 'building the overworld map from the game files' "$DIR/wayfarers_codex.log" \
   && [[ -f $DIR/wayfarers_codex/map/map.json && -f $DIR/wayfarers_codex/map-underground/map.json ]] && echo 1)" \
@@ -57,7 +57,7 @@ pass "$(grep -q 'PASS  /api/items: ready' "$F/run.out" && [[ -f $DIR/wayfarers_c
   "item list built: $(grep -o '/api/items: [^,]*, [0-9]* entries' "$F/run.out" | head -1)"
 pass "$(grep -q 'PASS  Church of Elleh block' "$F/run.out" && echo 1)" "item list: the Church of Elleh block matches"
 pass "$(grep -q '^position: tracking overworld' "$F/run.out" && echo 1)" "position shows: $(grep '^position:' "$F/run.out" | cut -c1-60)"
-pass "$(grep -q '^self-test: passed=True' "$F/run.out" && echo 1)" "self-test: $(grep -c '^  hop.* PASS ' "$F/run.out") of 8 hops"
+pass "$(grep -q '^  PASS  the game.s real version' "$F/run.out" && ! grep -q '^  FAIL' "$F/run.out" && echo 1)" "the release checks, the test flags beside the DLL ignored"
 pass "$(grep -q "running on Wine/Proton from .*\\\\users\\\\$WUSER\\\\AppData\\\\Local\\\\WayfarersCodex" "$DIR/wayfarers_codex.log" && echo 1)" \
   "the DLL read its folder name right ($WUSER)"
 pass "$(grep -q 'PASS  no save file other than' "$F/run.out" && echo 1)" "only the test save written"

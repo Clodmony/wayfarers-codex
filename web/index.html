@@ -80,7 +80,10 @@
         <path d="M2 35 21 2l12 21-8-4-4-7-9 16 11-6-2-4 13 6 8 11-17-8-15 8Z"/>
         <path d="m15 36 10-6 10 6-10-2Z"/>
       </svg>
-      <h1>Wayfarer’s <span>Codex</span></h1>
+      <div>
+        <h1>Wayfarer’s <span>Codex</span></h1>
+        <span id="version" class="brand-sub"></span>
+      </div>
     </div>
     <nav id="maptabs" class="maptabs" role="tablist" aria-label="Maps">
       <button role="tab" id="maptab-overworld" aria-selected="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 19 10 5l5 9 3-5 5 10H2ZM7 11l3 2 2-2"/></svg>Overworld<span class="badge"></span></button>
@@ -90,7 +93,13 @@
     <span id="status" class="pill pill-wait" role="status">Connecting…</span>
     <button id="logbook-open" class="logbook-open" aria-expanded="false" aria-controls="logbook" aria-label="Logbook"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M4 4.5C6.5 3.5 9.5 3.5 12 5.5v15c-2.5-2-5.5-2-8-1Z M20 4.5c-2.5-1-5.5-1-8 1v15c2.5-2 5.5-2 8-1Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span class="logbook-open-text">Logbook</span></button>
     <button id="lb-split-toggle" class="lb-split-toggle" aria-pressed="false" aria-controls="logbook" aria-label="Logbook beside the map" title="Logbook beside the map (split view)"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M3 5h18v14H3Zm11 0v14M17 9h1m-1 3h1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></button>
+    <button id="clock" class="clock" type="button"></button>
   </header>
+  <!-- app.js: the mod is newer than the one this page came from. -->
+  <div id="updated" role="alert" hidden>
+    <span>Wayfarer’s Codex was updated: reload the page</span>
+    <button id="updated-reload" class="small" type="button">Reload</button>
+  </div>
   <main>
     <div id="mapwrap">
       <div id="map" aria-label="World map with the player's position"></div>
@@ -115,7 +124,14 @@
         <span id="hud-arrow" class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 2 L20 21 L12 16 L4 21 Z" fill="currentColor"/></svg><span class="check">✓</span><span class="away">⇵</span></span>
         <div class="guidance"><span class="eyebrow" id="hud-kicker">Next waypoint</span><span id="hud-text"></span><span id="hud-gate" hidden></span></div>
         <div id="hud-range" hidden></div>
+        <div id="hud-walls" hidden>
+          <button type="button" id="wall-here" title="Close this stretch of the path and look for a way round">Wall here</button>
+          <button type="button" class="link" id="wall-show" aria-haspopup="dialog">Closed walls</button>
+        </div>
+        <div id="wall-answer" hidden><span role="status" id="wall-result"></span>
+          <button type="button" class="link" id="wall-undo" hidden>Undo</button></div>
         <span id="hud-ft" class="ft" hidden></span>
+        <div id="hud-offer"></div>
         <button id="hud-close" type="button" aria-label="Dismiss" hidden>✕</button>
       </div>
       <figure id="inside-map" hidden>
@@ -138,6 +154,11 @@
         <button id="where-show" class="small">Show</button>
       </div>
       <div id="modehint" hidden><span id="modehint-text"></span> <button id="modehint-view" class="small" hidden>Everything in view</button> <button id="modehint-done" class="small">Done</button></div>
+      <!-- select.js: the area the player is in, where no plan is shown. -->
+      <div id="area-bar" hidden role="group" aria-label="The area you are in">
+        <span id="area-name" class="dungeon-name"></span>
+        <button id="area-add-all" class="small add-all" type="button">Add all</button>
+      </div>
       <!-- Stage 53 (select.js): what "Add all" would add, before it is added. -->
       <div id="select-box" role="dialog" aria-labelledby="select-title" hidden></div>
       <div id="toast" role="status" aria-live="polite" hidden></div>
@@ -203,6 +224,7 @@
               <button id="fit-route"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M9 20H4v-5m11 5h5v-5"/></svg>Fit route</button>
             </span>
           </div>
+          <p id="route-shorter" class="muted small" role="status" hidden></p>
           <ol id="waypoints"></ol>
           <p id="wp-empty" class="muted">Add your first waypoint to start planning.</p>
         </div>
@@ -217,8 +239,11 @@
           <details id="route-settings"><summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3M8 4v6m8 4v6"/></svg>Route settings</summary>
             <label class="field">Name <input id="route-name" maxlength="80" autocomplete="off"></label>
             <label class="field">Reached within <input id="route-radius" type="number" min="5" max="500" step="5"> m</label>
+            <label class="switch"><input type="checkbox" id="route-travel"> Use travel between Sites of Grace</label>
           </details>
         </div>
+        <!-- web/report.js: hidden on phones and tablets (the log is the PC's). -->
+        <p class="report-row"><button id="report-open" class="link small" type="button" hidden>Report a problem</button></p>
       </section>
 
       <section id="pane-markers" role="tabpanel" aria-labelledby="tab-markers" hidden>
@@ -323,16 +348,26 @@
         <div class="pane-heading"><h2>In-game guide</h2><p>Choose how the next waypoint calls you onward.</p></div>
         <label class="switch"><input type="checkbox" id="guide-on"> Show the way to the next waypoint in the game</label>
         <p class="muted small">Seen only by you. It shows while the next waypoint is on the map you are on, and
-          hides in menus and loading screens.</p>
+          hides in loading screens and boss fights.</p>
+        <label class="switch"><input type="checkbox" id="guide-notices"> Notices in the game</label>
+        <p class="muted small">Say once in the game’s banner when you can fast travel to a Site of Grace on your route. Solo play only.</p>
+        <label class="field">Path shown ahead
+          <select id="guide-ahead">
+            <option value="0">Style default</option>
+            <option value="5">5 m</option><option value="10">10 m</option><option value="20">20 m</option>
+            <option value="30">30 m</option><option value="40">40 m</option>
+            <option value="60">60 m</option><option value="80">80 m</option>
+            <option value="150">150 m</option><option value="300">300 m</option><option value="500">500 m</option>
+          </select>
+        </label>
+        <p class="muted small">Flow defaults to 300 m, Line and drawn dashes to 60 m and Rays to 80 m. More than 80 m is for Flow only.</p>
         <fieldset class="guide-parts" id="guide-style">
           <legend>Style</legend>
           <label class="switch"><input type="radio" name="guide-style" id="guide-style-drawn" value="drawn">
-            <span><b>Drawn guide</b><br><span class="muted small">A pillar at the waypoint, arrows and a trail on
-              the ground, in the colour you pick: plain shapes that are easy to see.</span></span></label>
+            <span><b>Drawn guide</b><br><span class="muted small">Arrows and a trail on the ground in the colour you pick.</span></span></label>
           <label class="switch"><input type="radio" name="guide-style" id="guide-style-grace" value="grace">
-            <span><b>Grace light</b> (experimental)<br><span class="muted small">A golden line on the ground
-              along the way, in the game's own light. Quieter than the drawn guide: its shape and how
-              bright it is, you choose below.</span></span></label>
+            <span><b>Grace light</b> (experimental)<br><span class="muted small">Follow the game's own golden
+              light along the way. Choose its shape, brightness and height below.</span></span></label>
           <label class="switch"><input type="radio" name="guide-style" id="guide-style-both" value="both">
             <span><b>Both</b><br><span class="muted small">The drawn guide with the golden light along
               it.</span></span></label>
@@ -364,18 +399,45 @@
             <span><b>Subtle</b><br><span class="muted small">A light every 6 m, pools of gold (as rays: one thin
               ray every few metres), day and night: plenty at night, gentle in bright daylight.</span></span></label>
         </fieldset>
+        <fieldset class="guide-parts">
+          <legend>Grace light height</legend>
+          <label class="field">Above the ground
+            <select id="guide-height" aria-describedby="guide-height-help">
+              <option value="0.2">0.2 m</option>
+              <option value="0.5">0.5 m</option>
+              <option value="0.8">0.8 m</option>
+              <option value="1.2" selected>1.2 m (default)</option>
+            </select>
+          </label>
+          <p id="guide-height-help" class="muted small">Lower the light if it blocks your view. Flow, Line
+            and Rays change as you play. The light dips under low ceilings.</p>
+        </fieldset>
+        <fieldset class="guide-parts" id="guide-ribbon" hidden>
+          <legend>Ground ribbon (preview)</legend>
+          <label class="switch"><input type="checkbox" id="guide-ribbon-on" aria-describedby="guide-ribbon-help">
+            Show a ribbon on the ground</label>
+          <p id="guide-ribbon-help" class="muted small">Use Grace light alone with Flow. The ribbon follows
+            the path where the ground is known, up to 20 m or less if you shorten Path shown ahead.</p>
+          <label class="field">Ribbon opacity
+            <select id="guide-ribbon-opacity" aria-describedby="guide-ribbon-opacity-help">
+              <option value="25">25%</option><option value="50">50%</option>
+              <option value="75">75%</option><option value="100">100%</option>
+            </select>
+          </label>
+          <p id="guide-ribbon-opacity-help" class="muted small">100% keeps the usual shade. Lower values
+            let more of the ground show through.</p>
+        </fieldset>
         <fieldset class="guide-parts" id="guide-drawn-parts">
           <legend>The drawn guide shows</legend>
-          <label class="switch"><input type="checkbox" id="guide-pillar"> Pillar of light at the waypoint</label>
-          <p class="muted small">With the grace light alone it stands only where no walking path leads.</p>
           <label class="switch"><input type="checkbox" id="guide-arrow"> Arrows on the ground ahead</label>
           <label class="switch"><input type="checkbox" id="guide-trail"> Trail toward the waypoint</label>
           <label class="field">Colour <input type="color" id="guide-color"></label>
         </fieldset>
         <label class="field">Suggest fast travel from
-          <input id="guide-far" type="number" min="100" max="5000" step="50"> m</label>
-        <p class="muted small">When the next waypoint is farther than this and a Site of Grace you discovered is
-          much closer to it, the bar over the map says where to fast travel.</p>
+          <input id="guide-far" type="number" min="100" max="5000" step="50" placeholder="any"> m</label>
+        <p class="muted small">Empty: the bar over the map and the game say so whenever fast travel to a Site of
+          Grace you discovered is shorter than walking (a travel counts as 100 m). A distance: only for walks
+          longer than this. The way on foot stays lit unless the travel saves much.</p>
         <fieldset class="guide-parts" id="guide-routes">
           <legend>Routes</legend>
           <label class="switch"><input type="checkbox" id="guide-death"> Lead back to where I died</label>
@@ -385,6 +447,8 @@
           <label class="switch"><input type="checkbox" id="guide-insert"> Put a new waypoint where it adds the least walking</label>
           <p class="muted small">Among the waypoints still ahead, on foot. Off: always at the end of the route.</p>
         </fieldset>
+        <button type="button" id="guide-walls" aria-haspopup="dialog">Closed walls</button>
+        <p class="muted small">Choose “Wall here” on the map to close the stretch ahead. It stays closed until you reopen it.</p>
         <p id="guide-where" class="muted"></p>
         <p id="guide-graces" class="muted small"></p>
         <p id="guide-problems" class="bad" hidden></p>
@@ -423,10 +487,6 @@
           <dt>Page focused</dt><dd id="pad-focus">–</dd>
         </dl>
         <p id="pad-state" class="small" role="status"></p>
-        <details>
-          <summary>Debug</summary>
-          <pre id="debug"></pre>
-        </details>
       </section>
       <section id="pane-devices" role="tabpanel" aria-labelledby="tab-devices" hidden>
         <div class="pane-heading"><h2>Phones & tablets</h2><p>Your journey, on another screen.</p></div>
@@ -462,6 +522,7 @@
         <div id="lan-problems" class="problems" hidden></div>
         <p class="muted small">Plain HTTP, no encryption: someone who can listen on the home network could
           copy a paired device's access. Remove devices you no longer use.</p>
+        <p id="devices-version" class="muted small"></p>
       </section>
       <div id="problems" class="problems" hidden></div>
       </div>
@@ -500,6 +561,22 @@
     <!-- The split view's divider (stage 52), between the map and the logbook's panel. -->
     <div id="lb-divider" class="lb-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Width of the logbook panel" title="Drag, or use the arrow keys, to resize the logbook panel" hidden></div>
   </main>
+  <dialog id="report" class="report" aria-labelledby="report-title">
+    <form method="dialog">
+      <h2 id="report-title">Report a problem</h2>
+      <p>Saves a file with where you are, the next waypoint, the path and the log of this session.
+        User names, addresses and device names are taken out. <b>Nothing is sent</b>: you attach the file yourself.</p>
+      <label class="report-note">What went wrong (optional)
+        <textarea id="report-note" rows="3" maxlength="4000" placeholder="The path leads up a wall"></textarea></label>
+      <details><summary>What the file says</summary><pre id="report-text" tabindex="0"></pre></details>
+      <p id="report-state" role="status" hidden></p>
+      <div class="report-actions">
+        <button value="close" id="report-close">Close</button>
+        <a id="report-form" class="button-like" target="_blank" rel="noopener noreferrer" hidden>Open the form on GitHub</a>
+        <button type="button" id="report-save" class="primary">Save the report</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/vendor/leaflet.js"></script>
   <script src="/app.js"></script>
   <script src="/plan.js"></script>
@@ -512,7 +589,15 @@
   <script src="/places.js"></script>
   <script src="/springs.js"></script>
   <script src="/quests.js"></script>
+  <script src="/gates.js"></script>
   <script src="/select.js"></script>
+  <dialog id="wall-dialog" aria-labelledby="wall-title">
+    <div class="wall-heading"><h2 id="wall-title">Closed walls</h2>
+      <button type="button" id="wall-done" aria-label="Close">✕</button></div>
+    <p class="muted small">The guide checks walls it found again when you come near. Walls you marked stay closed.</p>
+    <p role="status" id="wall-note"></p>
+    <ul id="wall-list"></ul>
+  </dialog>
   <script src="/guide.js"></script>
   <script src="/devices.js"></script>
   <script src="/ui.js"></script>
@@ -521,6 +606,7 @@
   <script src="/logbook-view.js"></script>
   <script src="/layers.js"></script>
   <script src="/tips.js"></script>
+  <script src="/report.js"></script>
   <script src="/awake.js"></script>
   <script src="/pad.js"></script>
 </body>

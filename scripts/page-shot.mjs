@@ -11,8 +11,8 @@
 // screenshot is taken after.
 //
 // Starts its own headless browser with its own profile and stops it again.
-import { spawn } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { launchBrowser } from "./headless-browser.mjs";
 
 const [browser, profile, url, out, waitArg, textOut] = process.argv.slice(2);
 const wait = Number(waitArg ?? 4000);
@@ -23,14 +23,14 @@ if (!out) {
   process.exit(2);
 }
 
-const proc = spawn(browser, [
+const { proc, kill } = launchBrowser(browser, profile, [
   "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
   `--user-data-dir=${profile}`, "--window-size=1280,800",
   "--remote-debugging-port=0", "about:blank",
-], { stdio: ["ignore", "ignore", "pipe"] });
+]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const fail = (msg) => { console.error(`page-shot: ${msg}`); proc.kill(); process.exit(1); };
+const fail = (msg) => { console.error(`page-shot: ${msg}`); kill(); process.exit(1); };
 setTimeout(() => fail("timed out"), 30000 + wait + probeS * 1500).unref();
 
 // The browser prints "DevTools listening on ws://127.0.0.1:<port>/..." on stderr.
@@ -81,6 +81,6 @@ if (textOut) {
   writeFileSync(textOut, String(text.result?.result?.value ?? ""));
 }
 ws.close();
-proc.kill();
+kill();
 console.log(`page-shot: ${out}`);
 process.exit(0);

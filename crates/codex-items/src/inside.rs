@@ -123,9 +123,11 @@ impl Lifts {
                     from: top.1,
                     to: bottom.1,
                     two_way: true,
+                    gate: None,
                     needs: None,
                     entity: top.0 as u32,
                     name: None,
+                    doubtful: false,
                 });
             }
         }

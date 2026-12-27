@@ -52,6 +52,10 @@ pub struct End {
     pub text: &'static str,
     pub kind: EndKind,
     pub when: When,
+    /// The line's NPC dies at this end (stage 72): what lies on its body
+    /// exists only from then on ([`super::rewards`]). Set by hand, only
+    /// where that is known.
+    pub dies: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,7 +117,20 @@ impl Step {
 }
 
 pub(crate) const fn end(kind: EndKind, text: &'static str, when: When) -> End {
-    End { text, kind, when }
+    End {
+        text,
+        kind,
+        when,
+        dies: false,
+    }
+}
+
+impl End {
+    /// The line's NPC dies at this end.
+    pub(crate) const fn dies(mut self) -> End {
+        self.dies = true;
+        self
+    }
 }
 
 use At::{Entity as E, Grace as G, Npc as N, Point as P};
@@ -835,13 +852,15 @@ pub const LINES: &[Line] = &[
                 &[&[540206]],
             ),
         ],
+        // He dies at either end: his bell bearing lies on his body.
         ends: &[
-            end(Done, "Thops reached the academy and died at his studies.", &[&[400362]]),
+            end(Done, "Thops reached the academy and died at his studies.", &[&[400362]]).dies(),
             end(
                 Failed,
                 "Thops was killed in the Church of Irith: he never reaches the academy.",
                 &[&[3803, 3805]],
-            ),
+            )
+            .dies(),
         ],
         sure: "Read from his talk script and stage event: the gift of runes, the second key (the first is refused) and the move at the next reload. Not sure: what a Thops killed in the church leaves behind.",
     },

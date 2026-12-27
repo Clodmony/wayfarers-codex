@@ -1,15 +1,14 @@
 // Records the page's answers from a running page-preview (the demo site's
 // data): every GET the page makes on a tour of its tabs, and the event
 // stream for a while. Usage: node record.mjs <base url> <profile dir> <out.json>
-import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { launchBrowser } from "../headless-browser.mjs";
 
 const [base, profile, outFile] = process.argv.slice(2);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const proc = spawn("brave", ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-  `--user-data-dir=${profile}`, "--window-size=1440,900", "--remote-debugging-port=0", "about:blank"],
-{ stdio: ["ignore", "ignore", "pipe"] });
-const stop = (code) => { proc.kill(); process.exit(code); };
+const { proc, kill } = launchBrowser(process.env.PAGE_BROWSER || "brave", profile, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+  `--user-data-dir=${profile}`, "--window-size=1440,900", "--remote-debugging-port=0", "about:blank"]);
+const stop = (code) => { kill(); process.exit(code); };
 setTimeout(() => { console.log("timed out"); stop(1); }, 300000).unref();
 const port = await new Promise((resolve) => {
   let buf = "";

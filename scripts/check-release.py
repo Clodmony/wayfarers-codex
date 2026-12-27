@@ -1,23 +1,31 @@
 """Checks a release zip: exactly the expected files, nothing from the game.
 
-    python3 -I scripts/check-release.py <wayfarers-codex-<version>-linux.zip>
-    python3 -I scripts/check-release.py <wayfarers-codex-<version>-windows.zip>
+    python3 -I scripts/check-release.py <wayfarers-codex-<version>.zip>
+    python3 -I scripts/check-release.py <wayfarers-codex-<version>-linux.zip>    # the installer
+    python3 -I scripts/check-release.py <wayfarers-codex-<version>-windows.zip>  # tests' zips
+    python3 -I scripts/check-release.py --dll <wayfarers_codex.dll>   # its test code only
 
 - The zip holds exactly the files on the allow-list below (anything else,
   such as game art, an extracted map, Seamless Co-op files or files from the
   game folder, fails the check).
+- The release zip has one program, the DLL: no script and no .exe, whatever
+  its name says (only the installer tests' zips have one).
 - No file starts like a FromSoftware or image file (DCX, BND4/BHF4/BDF4,
   TPF, BHD5, DDS, JPEG, PNG, a save file).
 - No local paths: nothing names a home folder.
 - Unpacked, the mod starts without the installer: both profiles load our DLL
   and everything else by paths relative to themselves, files the zip holds
   (Seamless Co-op's ersc.dll is the player's own).
+- No test code: no name of a test flag file, no mark of a test build, and no
+  function that presses keys or moves the mouse (the `game-tests` feature of
+  codex-dll, which only scripts/run-test.sh turns on).
 - The DLL is a 64-bit Windows DLL, install.exe a 64-bit Windows console
   program, and the scripts and profiles are text.
 Prints the file list with sizes; exit 1 on any problem.
 """
 
 import os
+import re
 import sys
 import tomllib
 import zipfile
@@ -46,13 +54,37 @@ FORBIDDEN_MAGIC = {
     b"\xff\xd8\xff": "JPEG image",
     b"\x89PNG": "PNG image",
 }
-MAX_SIZE = {"wayfarers-codex/wayfarers_codex.dll": 16 << 20, "wayfarers-codex/install.exe": 4 << 20}
+# The DLL carries the calculated route network of the whole world: about 22 MB with the south, about 15 MB more with the rest.
+MAX_SIZE = {"wayfarers-codex/wayfarers_codex.dll": 48 << 20, "wayfarers-codex/install.exe": 4 << 20}
 DEFAULT_MAX = 1 << 20
 
+# What only the scripted tests' code holds: its flag and report files all
+# start with the mod's name and an underscore, as does crate::TEST_BUILD.
+# (The release's own names: wayfarers_codex.dll, .log and the data folder.)
+TEST_NAME = re.compile(rb"wayfarers_codex_[A-Za-z][A-Za-z_.]*")
+INPUT_CALLS = [b"SendInput", b"keybd_event", b"mouse_event", b"SetWindowsHookEx"]
+
+
+def test_code(data):
+    """Why a program of ours is not fit for players: what it holds of the tests."""
+    found = sorted({m.group().decode()[:48] for m in TEST_NAME.finditer(data)})
+    found += [c.decode() for c in INPUT_CALLS if c in data]
+    return found
+
+
+if sys.argv[1] == "--dll":
+    with open(sys.argv[2], "rb") as f:
+        found = test_code(f.read())
+    if found:
+        print(f"check-release: FAIL test code in {os.path.basename(sys.argv[2])}: {', '.join(found)}")
+        sys.exit(1)
+    print(f"check-release: PASS no test code in {os.path.basename(sys.argv[2])}")
+    sys.exit(0)
+
 zpath = sys.argv[1]
-kind = "windows" if zpath.endswith("-windows.zip") else "linux"
+kind = next((k for k in INSTALLER if zpath.endswith(f"-{k}.zip")), "release")
 # Linux also has the Steam launch script (install.sh --steam).
-ALLOWED = COMMON | {INSTALLER[kind]} | ({"wayfarers-codex/steam-launch.sh"} if kind == "linux" else set())
+ALLOWED = COMMON | ({INSTALLER[kind]} if kind in INSTALLER else set()) | ({"wayfarers-codex/steam-launch.sh"} if kind == "linux" else set())
 problems = []
 with zipfile.ZipFile(zpath) as z:
     names = z.namelist()
@@ -71,6 +103,8 @@ with zipfile.ZipFile(zpath) as z:
         if name.endswith("/"):
             continue
         data = z.read(name)
+        if kind == "release" and name != "wayfarers-codex/wayfarers_codex.dll" and data[:2] in (b"MZ", b"#!"):
+            problems.append(f"{name} is a program or a script")
         for magic, what in FORBIDDEN_MAGIC.items():
             if data.startswith(magic):
                 problems.append(f"{name} is a {what}")
@@ -82,6 +116,8 @@ with zipfile.ZipFile(zpath) as z:
                 problems.append(f"{name} contains a local path ({needle.decode(errors='replace')[:6]}...)")
                 break
         if name.endswith((".dll", ".exe")):
+            if found := test_code(data):
+                problems.append(f"{name} has test code: {', '.join(found)}")
             pe = int.from_bytes(data[0x3C:0x40], "little") if data[:2] == b"MZ" else 0
             if data[pe:pe + 6] != b"PE\0\0\x64\x86":
                 problems.append(f"{name} is not a 64-bit Windows program")
@@ -118,4 +154,4 @@ if problems:
     for p in problems:
         print(f"check-release: FAIL {p}")
     sys.exit(1)
-print(f"check-release: PASS {kind}: {len(names)} entries, all on the allow-list, no game or image files, no local paths")
+print(f"check-release: PASS {kind}: {len(names)} entries, all on the allow-list, no game or image files, no local paths, no test code")

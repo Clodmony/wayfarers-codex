@@ -458,13 +458,20 @@ impl Walker<'_> {
         self.visit(file, ev, &args, origin);
         for k in 0..ev.instructions.len() {
             let ins = &ev.instructions[k];
-            let to = match (ins.bank, ins.id) {
-                (2000, 6) => self.common_func,
-                (2000, 0) => Some(file),
-                _ => continue,
-            };
+            if !matches!((ins.bank, ins.id), (2000, 0 | 6)) {
+                continue;
+            }
             let a = ev.args_of(k, &args);
             let callee = arg_i32(&a, 4) as u32 as u64;
+            let to = match ins.id {
+                // A few blocks start an event of their own this way (the
+                // Night's Cavalry of the Forbidden Lands).
+                6 => self
+                    .common_func
+                    .filter(|&c| self.files[c].emevd.get(callee).is_some())
+                    .or(Some(file)),
+                _ => Some(file),
+            };
             if let Some(to) = to {
                 self.run(
                     to,

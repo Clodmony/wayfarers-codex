@@ -23,6 +23,11 @@ character standing in the world. Asks the server as the page does
   this run's copy of the test save (the DLL's test step sets the flag),
   then travelled to.
 
+TRAVEL_DUNGEON=1 (stage 62): after the first travel only, the grace inside
+a small dungeon whose boss is alive (TRAVEL_DUNGEON_GRACE, default
+Stormfoot Catacombs 73002) is lit and travelled to from the overworld; the
+line "GAME RESULT" says whether the game allowed it. Then the run ends.
+
 Changes only the run's copy of the test save: where the character stands,
 and the two graces lit.
 """
@@ -251,6 +256,56 @@ first = far_first(over, here)[0]
 d0 = math.hypot(first["x"] - here[1], first["y"] - here[2]) if here and here[0] == "overworld" else None
 info(f"the character stands at {here}; the first travel goes {d0:.0f} m" if d0 is not None else f"the character stands at {here}")
 done = travel(first, "overworld", also_second=True)
+
+
+def dungeon_check():
+    """TRAVEL_DUNGEON=1 (stage 62): from the overworld, travel to the grace
+    inside a small dungeon whose boss is alive (lit in this run's copy of
+    the test save). Records whether the game allows it, then ends the run.
+    """
+    picked_now = set((call("GET", "/api/items/picked")[1] or {}).get("flags") or [])
+    bosses = {p.get("dungeon"): p for p in plist if p.get("kind") == "boss" and p.get("dungeon") and p.get("flags")}
+    small = ("m30_", "m31_", "m32_", "m39_")
+    cands = [p for p in graces if (p.get("dungeon") or "").startswith(small) and p.get("inner")
+             and p["dungeon"] in bosses and bosses[p["dungeon"]]["flags"][0] not in picked_now]
+    want = int(os.environ.get("TRAVEL_DUNGEON_GRACE") or 73002)
+    g = next((p for p in cands if p["flags"][0] == want), cands[0] if cands else None)
+    if g is None:
+        check(False, "dungeon: no small-dungeon grace with a living boss in the places")
+        return
+    boss = bosses[g["dungeon"]]
+    info(f"dungeon: {g.get('name')} ({g['dungeon']}, flag {g['flags'][0]}), boss {boss.get('name')} (flag {boss['flags'][0]}) alive")
+    if g["flags"][0] not in picked_now:
+        command(f"light {g['flags'][0]}")
+        lit_now = wait_for(lambda: g["flags"][0] in set((call("GET", "/api/items/picked")[1] or {}).get("flags") or []), 20, 0.5)
+        if not check(lit_now, f"dungeon: {g.get('name')} (flag {g['flags'][0]}) lit in the test save's copy"):
+            return
+    v = call("GET", "/api/travel")[1] or {}
+    info(f"dungeon: before, on the {(standing() or ['?'])[0]} map: /api/travel can {v.get('can')} ({v.get('code')})")
+    ok = travel(g, "dungeon (boss alive)")
+    time.sleep(4)
+    v = call("GET", "/api/travel")[1] or {}
+    p = position()
+    info(f"dungeon: GAME RESULT travel to a small-dungeon grace with its boss alive: {'ALLOWED' if ok else 'REFUSED or failed'}; "
+         f"now inside {p.get('inside')}; /api/travel can {v.get('can')} ({v.get('code')}: {v.get('reason')})")
+    still = boss["flags"][0] not in set((call("GET", "/api/items/picked")[1] or {}).get("flags") or [])
+    check(still, f"dungeon: the boss flag {boss['flags'][0]} is still unset (boss alive)")
+
+
+if os.environ.get("TRAVEL_DUNGEON") and done:
+    CMD = os.path.join(run, "wayfarers_codex_travel_cmd.txt")
+
+    def command(text):
+        wait_for(lambda: not os.path.exists(CMD), 5, 0.1)
+        with open(CMD + ".new", "w") as f:
+            f.write(text + "\n")
+        os.replace(CMD + ".new", CMD)
+        wait_for(lambda: not os.path.exists(CMD), 5, 0.1)
+
+    dungeon_check()
+    log = log_text()
+    check("crashed (caught)" not in log and "panic" not in log.lower(), "DLL log: no panic")
+    sys.exit()
 if done and other:
     travel(other[0], other[0]["map"])
 elif done:

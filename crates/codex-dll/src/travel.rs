@@ -35,7 +35,7 @@ use codex_core::travel::{
     Facts, GameBlock, GraceFacts, Now, Refusal, Started, Traveller, decide, grace_entity,
 };
 use eldenring::cs::{
-    BonfireWarpParam, CSEventFlagMan, CSFeManImp, CSLuaEventManImp, CSMenuManImp, CSSessionManager,
+    BonfireWarpParam, CSEventFlagMan, CSFeManImp, CSLuaEventManImp, CSSessionManager,
     EventWorldType, GameMan, LobbyState, PlayerIns, SoloParamRepository, SpEffectParam,
 };
 use fromsoftware_shared::FromStatic;
@@ -223,11 +223,13 @@ struct Report {
     state: &'static str,
     frames: u32,
     /// Test runs only: what the game shows right now.
+    #[cfg(feature = "game-tests")]
     #[serde(skip_serializing_if = "Option::is_none")]
     seen: Option<Seen>,
 }
 
 /// Test runs only (`TEST_FLAG`): the states the travel checks read.
+#[cfg(feature = "game-tests")]
 #[derive(Clone, Debug, Default, Serialize)]
 struct Seen {
     frame: u64,
@@ -238,12 +240,14 @@ struct Seen {
     popup: bool,
 }
 
+#[cfg(feature = "game-tests")]
 /// Test runs only: with this file next to the DLL the frame task takes
 /// commands from `TEST_COMMANDS` (one a line: `interact`, `escape`,
 /// `light <flag>`: lights a grace in the run's copy of the test save,
 /// `warp <grace row>`: the debug warp there, which rests nowhere) and
 /// reports what it sees.
 pub const TEST_FLAG: &str = "wayfarers_codex_travel_test.enable";
+#[cfg(feature = "game-tests")]
 const TEST_COMMANDS: &str = "wayfarers_codex_travel_cmd.txt";
 
 /// Frames a travel may take to leave the world, and to arrive.
@@ -258,8 +262,12 @@ pub struct Travel {
     under: Option<Under>,
     report: Report,
     told: bool,
+    #[cfg(feature = "game-tests")]
     /// Test runs only: the folder of the command file.
     test: Option<std::path::PathBuf>,
+    #[cfg(feature = "game-tests")]
+    /// Test runs only: a `face` command not yet carried out.
+    face: Option<f32>,
     /// The last general answer given to the hub (logged when it changes).
     last_now: Option<Option<&'static str>>,
 }
@@ -283,11 +291,21 @@ impl Travel {
             under: None,
             report: Report::default(),
             told: false,
+            #[cfg(feature = "game-tests")]
             test: crate::game::dll_dir()
                 .filter(|d| d.join(TEST_FLAG).exists())
                 .cloned(),
+            #[cfg(feature = "game-tests")]
+            face: None,
             last_now: None,
         }
+    }
+
+    #[cfg(feature = "game-tests")]
+    /// Test runs only: the way a `face` command asks the character (and
+    /// the camera behind it) to look, in radians clockwise from north.
+    pub fn take_face(&mut self) -> Option<f32> {
+        self.face.take()
     }
 
     fn take_job(&self) -> Option<Job> {
@@ -322,6 +340,7 @@ impl Travel {
             read_texts();
             log_tables();
         }
+        #[cfg(feature = "game-tests")]
         if self.test.is_some() && frame.is_multiple_of(15) {
             self.test_step(hub, frame);
         }
@@ -424,6 +443,7 @@ impl Travel {
         }
     }
 
+    #[cfg(feature = "game-tests")]
     /// Test runs only: the commands, and what the game shows.
     fn test_step(&mut self, hub: &Hub, frame: u64) {
         let Some(dir) = self.test.clone() else { return };
@@ -435,6 +455,25 @@ impl Travel {
                 match (w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) {
                     (Some("interact"), _) => {
                         std::thread::spawn(crate::autoload::press_interact);
+                    }
+                    // A key held for a while (`hold <vk> <ms>`): turns
+                    // the character round to a grace behind it (stage 60).
+                    (Some("hold"), Some(vk)) => {
+                        let ms = w.next().and_then(|n| n.parse().ok()).unwrap_or(250);
+                        std::thread::spawn(move || crate::autoload::hold(vk as u16, ms));
+                    }
+                    // The camera for a screenshot, or a grace to sit
+                    // at (`face <degrees>`, clockwise from north).
+                    (Some("face"), Some(deg)) => {
+                        self.face = Some((deg as f32).to_radians());
+                    }
+                    // Day or night for a screenshot (`time <hour>`; in
+                    // memory: the run's save is a copy).
+                    (Some("time"), Some(h)) if h < 24 => {
+                        if let Ok(t) = unsafe { eldenring::cs::WorldAreaTime::instance_mut() } {
+                            t.clock.date.set_hours(h as u8);
+                            t.clock.date.set_minutes(0);
+                        }
                     }
                     (Some("escape"), _) => {
                         std::thread::spawn(|| crate::autoload::press(crate::autoload::VK_ESCAPE));
@@ -462,12 +501,18 @@ impl Travel {
             lua_flags: unsafe { CSLuaEventManImp::instance() }.map_or(0, |m| unsafe {
                 (&m.lua_event_proxy.control_flags as *const _ as *const u32).read()
             }),
-            popup: unsafe { CSMenuManImp::instance() }.is_ok_and(|m| m.popup_menu.is_some()),
+            popup: unsafe { eldenring::cs::CSMenuManImp::instance() }
+                .is_ok_and(|m| m.popup_menu.is_some()),
         };
         self.report.seen = Some(seen);
         self.publish(hub);
     }
 
+    /// The report of a test run; a release makes none.
+    #[cfg(not(feature = "game-tests"))]
+    fn publish(&self, _hub: &Hub) {}
+
+    #[cfg(feature = "game-tests")]
     fn publish(&self, hub: &Hub) {
         hub.set_report(
             "traveltest",
@@ -504,10 +549,17 @@ fn lit(flag: u32) -> bool {
     unsafe { CSEventFlagMan::instance() }.is_ok_and(|m| m.virtual_memory_flag.get_flag(flag))
 }
 
+/// Whether Seamless Co-op is loaded: its players ride in company too.
+pub(crate) fn seamless() -> bool {
+    let name: Vec<u16> = "ersc.dll\0".encode_utf16().collect();
+    // SAFETY: a name that ends in zero; the module is only looked up.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) }.is_null()
+}
+
 /// Others in the world or the session: a co-op partner, an invader, an
 /// NPC summon, another player's world, a session being made or joined
 /// (Seamless Co-op's too). When it cannot be told: yes.
-fn multiplayer() -> bool {
+pub(crate) fn multiplayer() -> bool {
     let Ok(game) = (unsafe { GameMan::instance() }) else {
         return true;
     };

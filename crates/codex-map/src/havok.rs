@@ -68,8 +68,8 @@ fn child(list: &[Section], tag: &[u8; 4]) -> Result<Section> {
         .ok_or_else(|| format!("tagfile has no {} section", String::from_utf8_lossy(tag)))
 }
 
-/// Reads the tagfile's variable-length numbers: the count of leading one
-/// bits in the first byte says how many bytes follow (big-endian).
+/// Reads tagfile variable-length numbers. The prefix selects a width,
+/// with a further split at 0xe8 for wide template parameters.
 struct VarReader<'a> {
     b: &'a [u8],
     at: usize,
@@ -95,7 +95,8 @@ impl VarReader<'_> {
             0x00..=0x7F => return Ok(first),
             0x80..=0xBF => (1, 0x3F),
             0xC0..=0xDF => (2, 0x1F),
-            0xE0..=0xEF => (3, 0x0F),
+            0xE0..=0xE7 => (3, 0x07),
+            0xE8..=0xEF => (4, 0x07), // e8 7fffffff in collision template parameters
             0xF0..=0xF7 => (4, 0x07),
             _ => return Err(format!("tagfile number {first:#x} not understood")),
         };
@@ -161,12 +162,59 @@ fn lookup(table: &[String], i: usize, what: &str) -> Result<String> {
 
 impl<'a> Tagfile<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::with_compendium(bytes, None)
+    }
+
+    /// As parse, resolving external TYPE metadata only against a matching
+    /// compendium ID. Items and DATA always belong to the member itself.
+    pub(crate) fn with_compendium(bytes: &'a [u8], compendium: Option<&[u8]>) -> Result<Self> {
         let top = sections(bytes, 0, bytes.len())?;
         let tag0 = child(&top, b"TAG0")?;
         let inner = sections(bytes, tag0.start, tag0.end)?;
         let data = child(&inner, b"DATA")?;
-        let type_sec = child(&inner, b"TYPE")?;
+        let types = if let Ok(ty) = child(&inner, b"TYPE") {
+            Self::read_types(bytes, ty)?
+        } else {
+            let reference = child(&inner, b"TCRF")?;
+            let id = u64_le(&bytes[..reference.end], reference.start)?;
+            let c = compendium.ok_or("missing collision compendium")?;
+            let root = child(&sections(c, 0, c.len())?, b"TCM0")?;
+            let parts = sections(c, root.start, root.end)?;
+            let ids = child(&parts, b"TCID")?;
+            if !c[ids.start..ids.end]
+                .as_chunks::<8>()
+                .0
+                .contains(&id.to_le_bytes())
+            {
+                return Err("collision compendium ID mismatch".into());
+            }
+            Self::read_types(c, child(&parts, b"TYPE")?)?
+        };
         let index = child(&inner, b"INDX")?;
+        // Items: 12 bytes each (type and flags, offset in DATA, count).
+        let is = sections(bytes, index.start, index.end)?;
+        let item = child(&is, b"ITEM")?;
+        let mut items = Vec::with_capacity((item.end - item.start) / 12);
+        let mut at = item.start;
+        while at + 12 <= item.end {
+            let type_index = (u32_le(bytes, at)? & 0x00FF_FFFF) as usize;
+            let offset = data.start + u32_le(bytes, at + 4)? as usize;
+            let count = u32_le(bytes, at + 8)? as usize;
+            items.push(Item {
+                type_index,
+                offset,
+                count,
+            });
+            at += 12;
+        }
+        Ok(Tagfile {
+            bytes,
+            types,
+            items,
+        })
+    }
+
+    fn read_types(bytes: &[u8], type_sec: Section) -> Result<Vec<Type>> {
         let ts = sections(bytes, type_sec.start, type_sec.end)?;
         let tstr = string_table(bytes, child(&ts, b"TSTR")?);
         let fstr = string_table(bytes, child(&ts, b"FSTR")?);
@@ -258,27 +306,7 @@ impl<'a> Tagfile<'a> {
             *slot = t;
         }
 
-        // Items: 12 bytes each (type and flags, offset in DATA, count).
-        let is = sections(bytes, index.start, index.end)?;
-        let item = child(&is, b"ITEM")?;
-        let mut items = Vec::with_capacity((item.end - item.start) / 12);
-        let mut at = item.start;
-        while at + 12 <= item.end {
-            let type_index = (u32_le(bytes, at)? & 0x00FF_FFFF) as usize;
-            let offset = data.start + u32_le(bytes, at + 4)? as usize;
-            let count = u32_le(bytes, at + 8)? as usize;
-            items.push(Item {
-                type_index,
-                offset,
-                count,
-            });
-            at += 12;
-        }
-        Ok(Tagfile {
-            bytes,
-            types,
-            items,
-        })
+        Ok(types)
     }
 
     /// The index of the type named `name`.
@@ -355,6 +383,10 @@ pub(crate) mod tests {
             0x80..=0x3FFF => out.extend_from_slice(&[0x80 | (v >> 8) as u8, v as u8]),
             0x4000..=0x1F_FFFF => {
                 out.extend_from_slice(&[0xC0 | (v >> 16) as u8, (v >> 8) as u8, v as u8])
+            }
+            0x0800_0000.. => {
+                out.push(0xe8);
+                out.extend_from_slice(&(v as u32).to_be_bytes());
             }
             _ => out.extend_from_slice(&[
                 0xE0 | (v >> 24) as u8,
@@ -464,6 +496,7 @@ pub(crate) mod tests {
             0x1F_FFFF,
             0x20_0000,
             0x0FFF_FFFF,
+            0x7FFF_FFFF,
         ] {
             let mut b = Vec::new();
             var(v, &mut b);

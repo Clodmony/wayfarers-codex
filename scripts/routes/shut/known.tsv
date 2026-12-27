@@ -1,0 +1,122 @@
+# known differences between the net and the mod at shut gates (t3/known.py): map, gate, from, shut, places over sure steps, over doubtful ones, reason
+overworld	16001850	front	new-game	23	1	over the bridge the lever 16001501 raises: the mod leads to the lever first
+overworld	16001546	behind	new-game	23	1	over the bridge the lever 16001501 raises: the mod leads to the lever first
+overworld	16001564	behind	alone	0	16233	AEG277_012_0500, which the net calls breakable, is this key door itself
+overworld	30091800	front	alone	0	16228	only over lava (judge U)
+overworld	30091800	dead-end	alone	0	16228	only over lava (judge U)
+overworld	30091540	front	new-game	0	7681	only over lava (judge U)
+overworld	16001564	behind	new-game	0	92	AEG277_012_0500, which the net calls breakable, is this key door itself
+overworld	16001560	behind	new-game	0	75	AEG277_011_0500 and AEG277_012_0500, which the net calls breakable, are key doors
+overworld	16001562	behind	new-game	0	75	AEG277_011_0500 and AEG277_012_0500, which the net calls breakable, are key doors
+overworld	31181200	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32001680	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30121150	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31021200	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30151150	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30071150	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001500	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001560	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001564	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001566	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001566	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001575	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001575	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001800	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001562	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	10001850	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001850	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001550	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001550	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001552	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	14001552	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	16001540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	18001542	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	18001542	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	18001570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30081565	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30081542	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30081575	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	18001851	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30101540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	30101570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31041800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31091800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31031800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31021800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32021800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32051800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	31151800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32001800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32051540	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32071560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32071560	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32071800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32071540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	39201800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	39201801	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	32081800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1033433600	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034451570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034481800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034501701	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034501739	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034511739	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1034511739	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035471210	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035503560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035503560	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035501800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035501801	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035541560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1035541560	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1036511570	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1036511580	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1037541570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1038511800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1038521570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1038521570	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1038523600	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1038531570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1039411540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1039481610	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1039481610	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1039481540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1039541800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1040531800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1041373540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1042331570	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1042331570	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1043333600	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1043383540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1043393540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1044361800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1045331620	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1045521800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1045331620	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1045523600	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1045343540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1047381540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1047381570	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1047381540	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1047401540	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1048363600	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1048401800	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1049381560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1049391650	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1049391650	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1049391651	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1050391650	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1050391650	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1050391651	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1050391652	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1050391652	behind	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	1051431560	front	new-game	0	67	only down a fall into lava below Volcano Manor (judge U), after the abduction from the Academy
+overworld	16001552	behind	new-game	0	19	the way on leads through the key door 16001564 (AEG277_012_0500), which the net calls breakable
+overworld	16001542	front	new-game	0	19	AEG277_011_0500 and AEG277_012_0500, which the net calls breakable, are key doors
+dlc	41011560	behind	new-game	0	7	one step on the way refused by the judge (narrow, steep or a high step)
+overworld	31111700	front	new-game	0	6	through a breakable thing and a wall nobody knows how to open
+overworld	16001564	graces	alone	0	1	AEG277_012_0500, which the net calls breakable, is this key door itself
+overworld	16001564	front	alone	0	1	AEG277_012_0500, which the net calls breakable, is this key door itself

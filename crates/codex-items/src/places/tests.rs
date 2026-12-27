@@ -135,6 +135,7 @@ fn reward(flag: u32, source: EntrySource, who: Option<&str>, place: Place) -> It
         respawns: false,
         asset: None,
         instance: None,
+        gates: Vec::new(),
         fight: Vec::new(),
         lot: 1,
         items: vec![Item {
@@ -159,6 +160,7 @@ fn on_map(x: f32, y: f32) -> Place {
         h: Some(120.5),
         dungeon: None,
         inner: None,
+        was: None,
     }
 }
 
@@ -172,6 +174,7 @@ fn in_dungeon(id: &str) -> Place {
         dungeon: Some(id.into()),
         // Where it lies in there (a pixel of the dungeon's map, height).
         inner: Some([3470.5, 7011.0, 110.2]),
+        was: None,
     }
 }
 
@@ -209,6 +212,7 @@ fn items() -> ItemsFile {
         // The catacombs' grace stands down its stairs.
         graces_inside: [(300200, [3460.0, 7030.5, 139.8])].into(),
         areas: vec![],
+        gates: Vec::new(),
         merchants: vec![],
         shops: vec![],
         entries: vec![
@@ -599,6 +603,7 @@ fn a_boss_reached_from_another_block_has_that_block_s_region() {
         h: Some(-1300.0),
         dungeon: None,
         inner: None,
+        was: None,
     };
     list.entries = vec![
         reward(

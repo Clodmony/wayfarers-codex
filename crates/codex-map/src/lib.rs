@@ -14,18 +14,22 @@
 
 pub mod archive;
 pub mod binder;
+pub mod collision;
 pub mod floorplan;
 pub mod game;
 pub mod havok;
 pub mod icons;
 pub mod inside;
 pub mod masks;
+pub mod mist;
 pub mod mods;
+pub mod nav_corridor;
 pub mod navmesh;
 #[cfg(windows)]
 pub mod oodle;
 pub mod pathgraph;
 pub mod pyramid;
+pub mod regions;
 pub mod texture;
 
 use std::path::{Path, PathBuf};
@@ -342,7 +346,7 @@ mod tests {
     }
 
     /// Stands in for Oodle; the broken archives below fail before it.
-    struct NoOodle;
+    pub(crate) struct NoOodle;
     impl Decompress for NoOodle {
         fn kraken(&self, _: &[u8], _: usize) -> Result<Vec<u8>> {
             Err("no Oodle in tests".into())
@@ -350,7 +354,7 @@ mod tests {
     }
 
     /// A fresh folder under the test binary's target folder.
-    fn test_dir(name: &str) -> PathBuf {
+    pub(crate) fn test_dir(name: &str) -> PathBuf {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap().join("codex-map-tests").join(name);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,373 @@
+# kind, ride, number, map x y height of the start, the same of the end, flags that open it (+: all of them), unread, words for the player, words while it is shut, source. Written by a script from the nets and the events, never by hand.
+descent	fall-gaol-cave-floor	31211500	overworld	4957.25	6618.75	64.24	overworld	4956.25	6620.25	56.19	free		Walk on. The floor breaks and drops you 8 m into a cell.		m31_21 event 31212500
+descent	fall-sewer-floor	35001506	overworld	4618.75	3394.75	703.97	overworld	4618.75	3394.75	680.34	free		Walk on. The floor breaks and drops you 24 m. You land unhurt at the bottom.		m35_00 event 35002506, region without fall damage 35002507
+descent	fall-caelid-tower-1	34131590	overworld	5604.25	6051.25	228.85	overworld	5598.75	6052.75	191.30	free		Walk along the beam. It breaks and drops you 37 m. You land unhurt on the beam below.		m34_13 event 34132590, region without fall damage 34132592
+descent	fall-caelid-tower-2	34131591	overworld	5580.75	6028.75	198.25	overworld	5580.75	6033.25	129.30	free		Walk along the beam. It breaks and drops you 69 m to the lift below. You land unhurt.		m34_13 event 34132590, region without fall damage 34132593
+descent	fall-dragon-pit	43012500	dlc	5277.50	5960.40	294.50	dlc	5277.00	5964.50	96.40	free		Jump into the big pit. You land unhurt at the bottom.		region without fall damage, recorded jumps
+descent	fall-fissure-floor	22002600	dlc	5148.10	7494.20	-158.52	dlc	5147.20	7494.60	-199.93	free		Walk onto the stone floor. It breaks and drops you into the cave below.		event 90005690
+descent	fall-gaol-stairs	41002600	dlc	4236.20	5297.70	132.94	dlc	4238.17	5297.34	110.60	free		Go down the stairs. They break and drop you to the floor below.		event 90005690
+descent	fall-putrescent	22002601	dlc	5447.80	7302.80	-212.76	dlc	5443.90	7310.00	-730.18	free		Jump off the last ledge into the pit. You land unhurt at the bottom.		event 90005690
+portal	gate40001840	40001840	dlc	4548.19	4776.13	114.53	dlc	4899.99	4801.17	259.02	40000800			This sending gate is not active yet.	event 90005646
+portal	gate40011840	40011840	dlc	4426.68	4884.66	150.54	dlc	4160.28	4676.54	295.02	40010800			This sending gate is not active yet.	event 90005646
+portal	gate41001840	41001840	dlc	4304.26	5445.54	78.50	dlc	4374.58	5354.79	258.44	41000800			This sending gate is not active yet.	event 90005646
+portal	gate41011840	41011840	dlc	5557.75	5408.35	190.82	dlc	5714.14	5529.70	304.55	41010800			This sending gate is not active yet.	event 90005646
+portal	gate41021890	41021890	dlc	4893.66	6292.04	20.10	dlc	4821.79	6267.19	76.51	41020800			This sending gate is not active yet.	event 90005646
+portal	gate42001840	42001840	dlc	5180.20	5745.64	276.56	dlc	5130.83	5687.91	269.79	42007000			This sending gate is not active yet.	event 90005646
+portal	gate42021840	42021840	dlc	5382.82	5321.57	339.56	dlc	5305.25	5346.52	361.40	42027000			This sending gate is not active yet.	event 90005646
+portal	gate42031840	42031840	dlc	5268.76	4329.20	346.06	dlc	5207.30	4318.40	353.92	42037000			This sending gate is not active yet.	event 90005646
+portal	gate43001840	43001840	dlc	4884.34	5119.52	117.43	dlc	4650.71	5114.91	166.11	43000800			This sending gate is not active yet.	event 90005646
+portal	gate43011840	43011840	dlc	5290.18	6015.19	94.03	dlc	5152.22	5997.42	359.46	43010800			This sending gate is not active yet.	event 90005646
+warp	metyr-in	2051451600	dlc	5912.65	4842.89	423.20	dlc	5984.93	4785.63	467.82	9440+2051450180		ring the hanging bell	Go on with Count Ymir's quest. The bell cannot be rung yet.	m61_51_45 event 2051452600
+portal	gate30001840	30001840	overworld	3971.95	7989.87	46.74	overworld	3872.30	7960.78	66.21	30000800			This sending gate is not active yet.	event 90005646
+portal	gate30011840	30011840	overworld	4455.07	7967.51	23.92	overworld	4450.20	7860.26	50.42	30010800			This sending gate is not active yet.	event 90005646
+portal	gate30021840	30021840	overworld	3559.47	6958.72	95.52	overworld	3497.06	7048.22	115.02	30020800			This sending gate is not active yet.	event 90005646
+portal	gate30031840	30031840	overworld	1482.20	5469.23	194.31	overworld	1399.17	5528.10	223.79	30030800			This sending gate is not active yet.	event 90005646
+portal	gate30041840	30041840	overworld	3934.29	6679.15	46.92	overworld	4053.57	6721.75	66.42	30040800			This sending gate is not active yet.	event 90005646
+portal	gate30051840	30051840	overworld	2743.57	4109.52	407.01	overworld	2870.73	4111.95	426.49	30050800			This sending gate is not active yet.	event 90005646
+portal	gate30051890	30051890	overworld	2699.38	4207.57	411.56	overworld	2870.73	4111.95	426.49	30050850			This sending gate is not active yet.	event 90005646
+portal	gate30061840	30061840	overworld	2972.32	6045.86	195.11	overworld	3018.83	5946.28	239.60	30060800			This sending gate is not active yet.	event 90005646
+portal	gate30071840	30071840	overworld	2554.45	2962.08	821.29	overworld	2560.96	3077.69	835.81	30070800			This sending gate is not active yet.	event 90005646
+portal	gate30081840	30081840	overworld	3561.85	3182.66	743.03	overworld	3244.26	3191.59	884.01	30080800			This sending gate is not active yet.	event 90005646
+portal	gate30091840	30091840	overworld	2275.54	2832.42	647.07	overworld	2539.39	2928.02	902.55	30090800			This sending gate is not active yet.	event 90005646
+portal	gate30101840	30101840	overworld	4366.95	3076.19	762.27	overworld	4542.65	3320.75	952.86	30100800			This sending gate is not active yet.	event 90005646
+portal	gate30111840	30111840	overworld	3750.79	6514.64	178.28	overworld	3878.86	6498.08	192.80	30110800			This sending gate is not active yet.	event 90005646
+portal	gate30121840	30121840	overworld	2181.43	3201.34	619.13	overworld	2136.92	3351.28	653.62	30120800			This sending gate is not active yet.	event 90005646
+portal	gate30131840	30131840	overworld	4472.96	3122.15	955.23	overworld	4581.72	3173.71	969.72	30130800			This sending gate is not active yet.	event 90005646
+portal	gate30141840	30141840	overworld	4871.66	6314.80	73.93	overworld	4937.36	6187.33	128.41	30140800			This sending gate is not active yet.	event 90005646
+portal	gate30151840	30151840	overworld	5373.69	7028.21	25.03	overworld	5337.12	7225.95	54.52	30150800			This sending gate is not active yet.	event 90005646
+portal	gate30161840	30161840	overworld	6128.05	6112.20	-24.43	overworld	6309.69	6154.46	5.06	30160800			This sending gate is not active yet.	event 90005646
+portal	gate30171840	30171840	overworld	5758.71	2973.89	1452.53	overworld	5681.52	2823.91	1654.02	30170800			This sending gate is not active yet.	event 90005646
+portal	gate30181840	30181840	overworld	5598.90	2792.38	1478.24	overworld	5786.06	2836.20	1577.71	30180800			This sending gate is not active yet.	event 90005646
+portal	gate30191840	30191840	overworld	5850.38	2591.78	1375.53	overworld	5692.39	2518.94	1360.02	30190800			This sending gate is not active yet.	event 90005646
+portal	gate30201840	30201840	overworld	5420.89	2963.13	1279.15	overworld	5398.90	2810.30	1338.62	30200800			This sending gate is not active yet.	event 90005646
+portal	gate31011840	31011840	overworld	4088.68	7948.63	-40.31	overworld	4119.40	7849.11	-1.20	31010800			This sending gate is not active yet.	event 90005646
+portal	gate31021840	31021840	overworld	3398.62	8094.10	-29.06	overworld	3595.61	8032.68	6.18	31020800			This sending gate is not active yet.	event 90005646
+portal	gate31031840	31031840	overworld	3587.02	6956.07	88.11	overworld	3650.06	7047.42	110.96	31030800			This sending gate is not active yet.	event 90005646
+portal	gate31041840	31041840	overworld	3054.52	6458.20	199.88	overworld	2958.84	6310.17	237.37	31040800			This sending gate is not active yet.	event 90005646
+portal	gate31061840	31061840	overworld	1855.72	4893.96	216.59	overworld	1738.26	4871.65	236.17	31060800			This sending gate is not active yet.	event 90005646
+portal	gate31071840	31071840	overworld	2309.95	2665.52	719.30	overworld	2422.77	2800.59	799.42	31070800			This sending gate is not active yet.	event 90005646
+portal	gate31091840	31091840	overworld	2378.63	2506.45	1013.46	overworld	2362.75	2492.49	1032.94	31090800			This sending gate is not active yet.	event 90005646
+portal	gate31101840	31101840	overworld	6041.87	6264.91	105.40	overworld	6018.87	6188.93	159.59	31100800			This sending gate is not active yet.	event 90005646
+portal	gate31111840	31111840	overworld	5613.61	6404.95	127.60	overworld	5887.15	6463.91	207.60	31110800			This sending gate is not active yet.	event 90005646
+portal	gate31121840	31121840	overworld	5749.61	2048.55	1194.03	overworld	5705.50	2131.33	1254.91	31120800			This sending gate is not active yet.	event 90005646
+portal	gate31151840	31151840	overworld	3452.46	7438.00	-28.35	overworld	3504.69	7336.06	-0.54	31150800			This sending gate is not active yet.	event 90005646
+portal	gate31171840	31171840	overworld	4052.21	6381.51	-9.57	overworld	4035.97	6433.58	99.73	31170800			This sending gate is not active yet.	event 90005646
+portal	gate31181840	31181840	overworld	3360.03	3259.26	790.65	overworld	3505.22	3429.50	838.16	31180800			This sending gate is not active yet.	event 90005646
+portal	gate31191840	31191840	overworld	2566.51	3204.91	623.96	overworld	2535.04	3255.20	654.78	31190800			This sending gate is not active yet.	event 90005646
+portal	gate31191890	31191890	overworld	2529.47	3238.27	626.88	overworld	2535.04	3255.20	654.78	31190850			This sending gate is not active yet.	event 90005646
+portal	gate31201840	31201840	overworld	5407.40	6364.85	86.65	overworld	5387.32	6485.86	127.46	31200800			This sending gate is not active yet.	event 90005646
+portal	gate31221840	31221840	overworld	6501.52	2305.91	1577.90	overworld	6490.01	2067.08	1625.04	31220800			This sending gate is not active yet.	event 90005646
+portal	gate32001840	32001840	overworld	4052.82	8083.58	-24.50	overworld	4004.09	8133.58	27.89	32000800			This sending gate is not active yet.	event 90005646
+portal	gate32011840	32011840	overworld	3743.31	7042.32	-30.48	overworld	3831.39	7037.39	69.02	32010800			This sending gate is not active yet.	event 90005646
+portal	gate32021840	32021840	overworld	2441.78	4450.97	110.48	overworld	2330.94	4453.99	243.09	32020800			This sending gate is not active yet.	event 90005646
+portal	gate32041840	32041840	overworld	2646.58	3091.15	677.51	overworld	2763.41	3044.76	732.43	32040800			This sending gate is not active yet.	event 90005646
+portal	gate32051840	32051840	overworld	3517.29	3240.63	777.54	overworld	3403.58	3168.47	814.05	32050800			This sending gate is not active yet.	event 90005646
+portal	gate32071840	32071840	overworld	4708.80	6359.64	90.20	overworld	4798.29	6479.36	150.78	32070800			This sending gate is not active yet.	event 90005646
+portal	gate32081840	32081840	overworld	5437.31	6292.11	123.93	overworld	5520.03	6391.20	86.43	32080800			This sending gate is not active yet.	event 90005646
+portal	gate32111840	32111840	overworld	5031.80	2348.36	1207.52	overworld	5037.94	2479.10	1258.85	32110800			This sending gate is not active yet.	event 90005646
+portal	gate35001840	35001840	overworld	4292.31	3637.28	934.50	overworld	4361.06	3566.28	943.99	35000850			This sending gate is not active yet.	event 90005646
+portal	gate12021670	12021670	underground	4861.87	6772.52	-244.98	underground	4856.57	6725.38	-188.38	free			This sending gate is not active yet.	m12_02 event 12022670
+ends	lift068	20001511	dlc	4248.90	5378.95	501.63	dlc	4248.04	5391.51	476.63					net of X2
+ends	lift070	20001521	dlc	4212.74	5321.75	596.12	dlc	4230.24	5336.19	565.43					net of X2
+ends	lift071	20001526	dlc	4189.00	5417.13	538.48	dlc	4180.94	5425.25	465.81					net of X2
+ends	lift072	20011511	dlc	4271.87	5186.46	661.54	dlc	4286.56	5187.40	627.03					net of X2
+ends	lift073	20011516	dlc	4057.90	5150.96	779.03	dlc	4056.23	5141.23	735.03					net of X2
+ends	lift074	20011521	dlc	4189.70	5335.89	905.25	dlc	4179.37	5348.36	830.31					net of X2
+ends	lift077	20011536	dlc	4220.25	5259.82	687.70	dlc	4220.62	5269.81	603.70					net of X2
+ends	lift078	21001511	dlc	5363.20	4540.35	588.01	dlc	5355.21	4551.23	438.02					net of X2
+ends	lift079	21001516	dlc	5481.88	4397.08	694.00	dlc	5475.59	4410.31	614.01					net of X2
+ends	lift080	21001521	dlc	5568.81	4424.18	473.01	dlc	5575.44	4426.64	461.51					net of X2
+ends	lift081	21001531	dlc	5679.53	4452.13	479.02	dlc	5673.32	4460.31	463.02					net of X2
+ends	lift082	21001536	dlc	5549.00	4367.30	709.00	dlc	5549.63	4378.01	473.02					net of X2
+ends	lift085	21011520	dlc	5530.28	4311.03	808.90	dlc	5534.04	4313.74	779.10					net of X2
+ends	lift086	21011525	dlc	5522.30	4375.10	799.01	dlc	5522.15	4380.60	769.25					net of X2
+ends	lift088	21021511	dlc	4903.09	4425.34	635.02	dlc	4898.50	4414.47	575.02					net of X2
+ends	lift089	2044451511	dlc	4260.43	4906.47	602.05	dlc	4268.69	4919.49	582.01					net of X2
+ends	lift090	2044451516	dlc	4286.65	4968.62	640.01	dlc	4271.35	4971.17	565.01					net of X2
+ends	lift091	2044461511	dlc	4217.14	4694.37	604.05	dlc	4230.06	4687.67	584.02					net of X2
+ends	lift092	2044471511	dlc	4231.33	4593.58	573.05	dlc	4249.13	4591.81	533.06					net of X2
+ends	lift093	2047471511	dlc	4955.14	4558.96	622.01	dlc	4940.93	4566.39	582.01					net of X2
+gone	lift146	15001696	overworld	5778.57	1010.75	1036.78	overworld	5778.40	1010.80	987.35					is the ladder 15001696, event 15002680
+# R2
+warp	blade3005	30051500	overworld	2786.40	4152.00	406.50	overworld	2786.40	4158.80	411.50	free		Step onto the lowered blade and ride it up.		event 90005675
+warp	blade3005	30051500	overworld	2786.40	4158.80	411.50	overworld	2786.40	4152.00	406.50	free		Step onto the blade and ride it down.		event 90005675
+warp	blade3008	30081500	overworld	3379.00	3216.00	762.10	overworld	3371.50	3219.50	767.00	free		Step onto the lowered blade and ride it up.		event 90005675
+warp	blade3008	30081500	overworld	3371.50	3219.50	767.00	overworld	3379.00	3216.00	762.10	free		Step onto the blade and ride it down.		event 90005675
+warp	floor30011500	30011500	overworld	4466.25	7904.25	26.50	overworld	4479.75	7906.75	31.54	free		Step onto the rising floor and ride it up.		regions 30012500 to 30012502
+warp	floor30011500	30011500	overworld	4479.75	7906.75	31.54	overworld	4466.25	7904.25	26.50	free		Step onto the floor and ride it down.		regions 30012500 to 30012502
+warp	floor30071510	30071510	overworld	2585.00	3122.40	775.97	overworld	2585.00	3122.40	780.92	free		Step onto the rising floor and ride it up.		event 30072510
+warp	floor30071510	30071510	overworld	2585.00	3122.40	780.92	overworld	2585.00	3122.40	775.97	free		Step onto the floor and ride it down.		event 30072510
+warp	floor30071510-far	30071510	overworld	2585.00	3122.40	775.97	overworld	2585.50	3143.00	781.00	free		Step onto the rising floor and run to the far side.		event 30072510
+warp	floor30071510-far	30071510	overworld	2585.50	3143.00	781.00	overworld	2585.00	3122.40	775.97	free		Step onto the floor and ride it down.		event 30072510
+warp	pillar30001500	30001500	overworld	3946.30	8099.90	46.10	overworld	3946.30	8099.90	51.03	free		Strike the fire statue to lower it, then ride it up.		event 90005680
+warp	pillar30001500	30001500	overworld	3946.30	8099.90	51.03	overworld	3946.30	8099.90	46.10	free		Step onto the fire statue and ride it down.		event 90005680
+warp	pillar30101500	30101500	overworld	4397.39	3302.60	756.61	overworld	4395.30	3304.55	791.70	free		Strike the fire statue to lower it, then ride it up.		event 90005681
+warp	pillar30101500	30101500	overworld	4395.30	3304.55	791.70	overworld	4397.39	3302.60	756.61	free		Step onto the fire statue and ride it down.		event 90005681
+warp	pillar35001670	35001670	overworld	4353.27	3691.85	946.81	overworld	4348.92	3695.08	951.79	free		Strike the fire statue to lower it, then ride it up.		event 90005681
+warp	pillar35001670	35001670	overworld	4348.92	3695.08	951.79	overworld	4353.27	3691.85	946.81	free		Step onto the fire statue and ride it down.		event 90005681
+warp	pillar35001675	35001675	overworld	4353.27	3691.85	961.81	overworld	4348.92	3695.08	966.79	free		Strike the fire statue to lower it, then ride it up.		event 90005681
+warp	pillar35001675	35001675	overworld	4348.92	3695.08	966.79	overworld	4353.27	3691.85	961.81	free		Step onto the fire statue and ride it down.		event 90005681
+warp	statue	30191500	overworld	5759.25	2633.00	1385.00	overworld	5755.50	2638.25	1395.00	free		Strike the frost statue to lower it, then ride it up.		event 90005680
+warp	statue	30191500	overworld	5755.50	2638.25	1395.00	overworld	5759.25	2633.00	1385.00	free		Step onto the frost statue and ride it down.		event 90005680
+warp	statue	30191505	overworld	5748.75	2580.00	1380.00	overworld	5747.75	2588.25	1385.00	free		Strike the frost statue to lower it, then ride it up.		event 90005680
+warp	statue	30191505	overworld	5747.75	2588.25	1385.00	overworld	5748.75	2580.00	1380.00	free		Step onto the frost statue and ride it down.		event 90005680
+warp	chest3013_0	30131200	overworld	4559.80	3094.50	949.70	overworld	4580.80	3136.00	949.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_0	30131201	overworld	4580.80	3136.00	949.60	overworld	4559.80	3094.50	949.70	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_1	30131202	overworld	4465.80	3121.10	936.60	overworld	4498.80	3165.20	934.90	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_1	30131203	overworld	4498.80	3165.20	934.90	overworld	4465.80	3121.10	936.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_2	30131204	overworld	4467.70	3161.10	930.60	overworld	4479.70	3150.60	925.80	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_2	30131205	overworld	4479.70	3150.60	925.80	overworld	4467.70	3161.10	930.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_3	30131206	overworld	4477.40	3168.50	921.60	overworld	4522.20	3137.30	919.90	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_3	30131207	overworld	4522.20	3137.30	919.90	overworld	4477.40	3168.50	921.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_4	30131208	overworld	4520.60	3167.20	915.50	overworld	4483.70	3121.40	940.80	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_4	30131209	overworld	4483.70	3121.40	940.80	overworld	4520.60	3167.20	915.50	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_5	30131220	overworld	4520.40	3114.20	959.60	overworld	4451.10	3073.60	934.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	chest3013_5	30131221	overworld	4451.10	3073.60	934.60	overworld	4520.40	3114.20	959.60	free		Open the trap chest. It sends you on.		event 30132200
+warp	arena08in	12021609	underground	5108.59	7050.94	-390.74	underground	5244.54	7135.30	-1316.89	12020609		Touch the remains.	The remains answer once all the fire pillars here are lit.	event 12022609
+warp	arena08out	12081848	underground	5244.54	7135.30	-1316.89	underground	5100.24	7044.60	-390.74	12080800		Touch the way back.	The way back opens once the Ancestor Spirit is beaten.	event 12082848
+warp	arena09in	12021629	underground	5027.92	6564.92	-193.06	underground	5060.82	6409.56	-1119.50	12020629		Touch the remains.	The remains answer once all the fire pillars here are lit.	event 12022629
+warp	arena09out	12091848	underground	5060.82	6409.56	-1119.50	underground	5024.22	6574.86	-193.29	12090800		Touch the way back.	The way back opens once the Ancestor Spirit is beaten.	event 12092848
+lift	script30171515	30171516	overworld	5562.87	2971.19	1476.94	overworld	5561.56	2965.98	1502.00	free				event 90005500	two_way=1;platform=30171515;position=30170515;moving=30170517;upper=5560.79,2964.51,1502.00;lower=5561.00,2972.50,1477.00
+lift	lift041-lower	30181512	overworld	5718.74	2782.64	1402.72	overworld	5710.51	2790.70	1482.72	free				event 90005500, second call: levers 30181512 and 30181518	two_way=1;platform=30181510;position=30180510;moving=30180512;upper=5709.81,2790.70,1482.70;lower=5718.74,2782.64,1402.72
+lift	spiral_34111520	34111520	overworld	2915.45	5209.90	83.50	overworld	2915.45	5209.90	178.00	370			The Study Hall is not turned yet.	events 34112510 and 34112910	two_way=1;platform=34111520;position=34110520;moving=34110521;both=1
+lift	rold-secret-up	1049531504	overworld	5483.95	2982.86	1070.52	overworld	5484.04	2982.74	1309.42	free			The Grand Lift of Rold: its hidden stop needs both halves of the Haligtree Secret Medallion	assets 1049531504 and 1049532504	items=8175+8176;needs=the Haligtree Secret Medallion (both halves)
+ledge	lift028	34141510	overworld	4946.42	3519.28	1004.01	overworld	4932.75	3523.75	1018.50	free				shaft and platform, calculated, floor 4 m wide taken	deck=4937.68,4941.68,3518.56,3522.56
+ledge	lift028	34141510	overworld	4933.21	3518.87	1116.02	overworld	4932.75	3523.75	1018.50	free				shaft and platform, calculated, floor 4 m wide taken	deck=4937.68,4941.68,3518.56,3522.56
+ledge	lift038	30101515	overworld	4402.13	3339.92	741.66	overworld	4403.75	3337.25	786.24	free				shaft and platform, calculated	deck=4396.88,4400.88,3335.12,3339.12
+ledge	lift038	30101515	overworld	4395.10	3333.25	791.75	overworld	4403.75	3337.25	786.24	free				shaft and platform, calculated	deck=4396.88,4400.88,3335.12,3339.12
+ledge	lift041	30181510	overworld	5710.51	2790.70	1482.71	overworld	5716.75	2790.75	1487.70	free				shaft and platform, calculated	deck=5711.62,5715.62,2784.38,2788.38
+ledge	lift041	30181510	overworld	5718.99	2782.21	1562.71	overworld	5716.75	2790.75	1487.70	free				shaft and platform, calculated	deck=5711.62,5715.62,2784.38,2788.38
+ledge	lift057	35001515	overworld	4365.75	3583.91	948.99	overworld	4362.25	3587.75	953.97	free				shaft and platform, calculated	deck=4363.87,4369.37,3585.38,3590.62
+ledge	lift057	35001515	overworld	4365.68	3594.54	973.99	overworld	4362.25	3587.75	953.97	free				shaft and platform, calculated	deck=4363.87,4369.37,3585.38,3590.62
+ledge	lift057	35001515	overworld	4365.75	3583.91	948.99	overworld	4368.25	3592.75	954.03	free				shaft and platform, calculated	deck=4363.87,4369.37,3585.38,3590.62
+ledge	lift057	35001515	overworld	4365.68	3594.54	973.99	overworld	4368.25	3592.75	954.03	free				shaft and platform, calculated	deck=4363.87,4369.37,3585.38,3590.62
+ledge	lift105	13001520	overworld	5431.02	2368.43	1093.09	overworld	5428.75	2377.75	1120.06	free				shaft and platform, calculated	deck=5425.12,5432.88,2369.38,2377.12
+ledge	lift105	13001520	overworld	5426.91	2377.45	1145.08	overworld	5428.75	2377.75	1120.06	free				shaft and platform, calculated	deck=5425.12,5432.88,2369.38,2377.12
+ledge	lift131	39201525	overworld	2649.79	3638.78	282.03	overworld	2645.25	3640.25	289.54	free				shaft and platform, calculated	deck=2648.13,2653.63,3640.37,3645.87
+ledge	lift131	39201525	overworld	2653.63	3647.98	398.11	overworld	2645.25	3640.25	289.54	free				shaft and platform, calculated	deck=2648.13,2653.63,3640.37,3645.87
+ledge	lift131	39201525	overworld	2649.79	3638.78	282.03	overworld	2646.25	3647.75	309.32	free				shaft and platform, calculated	deck=2648.13,2653.63,3640.37,3645.87
+ledge	lift131	39201525	overworld	2653.63	3647.98	398.11	overworld	2646.25	3647.75	309.32	free				shaft and platform, calculated	deck=2648.13,2653.63,3640.37,3645.87
+ledge	lift047	32011515	overworld	3807.94	6938.71	-6.80	overworld	3817.75	6940.25	0.76	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift047	32011515	overworld	3817.45	6942.88	29.21	overworld	3817.75	6940.25	0.76	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift047	32011515	overworld	3807.94	6938.71	-6.80	overworld	3810.75	6945.75	3.64	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift047	32011515	overworld	3817.45	6942.88	29.21	overworld	3810.75	6945.75	3.64	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift047	32011515	overworld	3807.94	6938.71	-6.80	overworld	3815.75	6943.75	12.70	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift047	32011515	overworld	3817.45	6942.88	29.21	overworld	3815.75	6943.75	12.70	free				shaft and platform, calculated	deck=3808.63,3816.13,6936.87,6944.37
+ledge	lift048	32011520	overworld	3784.72	7009.81	-29.81	overworld	3784.75	7009.75	-6.37	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift048	32011520	overworld	3788.92	7000.30	6.21	overworld	3784.75	7009.75	-6.37	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift048	32011520	overworld	3784.72	7009.81	-29.81	overworld	3784.75	7012.25	-5.81	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift048	32011520	overworld	3788.92	7000.30	6.21	overworld	3784.75	7012.25	-5.81	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift048	32011520	overworld	3784.72	7009.81	-29.81	overworld	3791.75	7007.25	-1.76	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift048	32011520	overworld	3788.92	7000.30	6.21	overworld	3791.75	7007.25	-1.76	free				shaft and platform, calculated	deck=3782.87,3790.37,7001.63,7009.13
+ledge	lift051	32021520	overworld	2484.46	4479.66	153.19	overworld	2491.75	4487.75	160.87	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2489.69	4488.61	189.14	overworld	2491.75	4487.75	160.87	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2484.46	4479.66	153.19	overworld	2491.75	4480.25	168.73	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2489.69	4488.61	189.14	overworld	2491.75	4480.25	168.73	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2484.46	4479.66	153.19	overworld	2485.75	4479.25	176.72	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2489.69	4488.61	189.14	overworld	2485.75	4479.25	176.72	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2484.46	4479.66	153.19	overworld	2481.75	4479.25	177.25	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2489.69	4488.61	189.14	overworld	2481.75	4479.25	177.25	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2484.46	4479.66	153.19	overworld	2482.25	4485.25	180.86	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift051	32021520	overworld	2489.69	4488.61	189.14	overworld	2482.25	4485.25	180.86	free				shaft and platform, calculated	deck=2484.12,2489.88,4481.13,4486.63
+ledge	lift052	32021525	overworld	2452.45	4510.66	112.19	overworld	2459.75	4510.75	128.07	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift052	32021525	overworld	2457.69	4519.61	148.21	overworld	2459.75	4510.75	128.07	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift052	32021525	overworld	2452.45	4510.66	112.19	overworld	2452.25	4510.75	135.59	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift052	32021525	overworld	2457.69	4519.61	148.21	overworld	2452.25	4510.75	135.59	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift052	32021525	overworld	2452.45	4510.66	112.19	overworld	2450.25	4516.75	139.96	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift052	32021525	overworld	2457.69	4519.61	148.21	overworld	2450.25	4516.75	139.96	free				shaft and platform, calculated	deck=2452.12,2457.88,4512.13,4517.63
+ledge	lift099	10001520	overworld	3057.57	6723.73	256.62	overworld	3069.75	6726.75	266.91	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+ledge	lift099	10001520	overworld	3065.98	6719.31	372.12	overworld	3069.75	6726.75	266.91	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+ledge	lift099	10001520	overworld	3057.57	6723.73	256.62	overworld	3069.75	6725.75	267.02	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+ledge	lift099	10001520	overworld	3065.98	6719.31	372.12	overworld	3069.75	6725.75	267.02	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+ledge	lift099	10001520	overworld	3057.57	6723.73	256.62	overworld	3066.75	6720.75	363.55	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+ledge	lift099	10001520	overworld	3065.98	6719.31	372.12	overworld	3066.75	6720.75	363.55	free				shaft and platform, calculated, floor 4 m wide taken	deck=3060.91,3064.91,6722.67,6726.67
+# R3
+warp	crusher40001610-west	40001610	dlc	4792.75	4675.25	210.08	dlc	4768.75	4672.75	224.00	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_00 event 40002600
+warp	crusher40001610-west	40001610	dlc	4768.75	4672.75	224.00	dlc	4792.75	4675.25	210.08	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_00 event 40002600
+warp	crusher40001610-north	40001610	dlc	4792.75	4675.25	210.08	dlc	4779.25	4687.25	224.03	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_00 event 40002600
+warp	crusher40001610-north	40001610	dlc	4779.25	4687.25	224.03	dlc	4792.75	4675.25	210.08	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_00 event 40002600
+warp	crusher40001600	40001600	dlc	4860.25	4724.75	229.00	dlc	4879.25	4735.25	243.83	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_00 event 40002600
+warp	crusher40001600	40001600	dlc	4879.25	4735.25	243.83	dlc	4860.25	4724.75	229.00	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_00 event 40002600
+warp	crusher40011500-south	40011500	dlc	4273.75	4697.75	235.00	dlc	4270.75	4696.75	249.98	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_01 event 40012600
+warp	crusher40011500-south	40011500	dlc	4270.75	4696.75	249.98	dlc	4273.75	4697.75	235.00	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_01 event 40012600
+warp	crusher40011500-west	40011500	dlc	4273.75	4697.75	235.00	dlc	4254.75	4699.25	244.77	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_01 event 40012600
+warp	crusher40011500-west	40011500	dlc	4254.75	4699.25	244.77	dlc	4273.75	4697.75	235.00	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_01 event 40012600
+warp	crusher40011501-south	40011501	dlc	4300.25	4688.75	235.00	dlc	4306.75	4684.25	250.12	free		Wait until the spiked ceiling is down, step onto it and ride it up.		m40_01 event 40012600
+warp	crusher40011501-south	40011501	dlc	4306.75	4684.25	250.12	dlc	4300.25	4688.75	235.00	free		Step onto the spiked ceiling and ride it down to the ledge.		m40_01 event 40012600
+warp	crusher40011501-east	40011501	dlc	4300.25	4688.75	235.00	dlc	4320.75	4685.25	235.00	free		Step onto the spiked ceiling when it is level with the ledge and cross to the other side.		m40_01 event 40012600
+warp	crusher40011501-east	40011501	dlc	4320.75	4685.25	235.00	dlc	4300.25	4688.75	235.00	free		Step onto the spiked ceiling when it is level with the ledge and cross to the other side.		m40_01 event 40012600
+warp	crusher40001622-40001620	40001622	dlc	4682.75	4783.25	174.00	dlc	4699.25	4746.25	174.00	free		Cross on top of the spiked ceilings while they are up.		m40_00 event 40002610
+warp	crusher40001622-40001620	40001622	dlc	4699.25	4746.25	174.00	dlc	4682.75	4783.25	174.00	free		Cross on top of the spiked ceilings while they are up.		m40_00 event 40002610
+warp	crusher40001622-40001621	40001622	dlc	4682.75	4783.25	174.00	dlc	4699.25	4737.25	174.00	free		Cross on top of the spiked ceilings while they are up.		m40_00 event 40002610
+warp	crusher40001622-40001621	40001622	dlc	4699.25	4737.25	174.00	dlc	4682.75	4783.25	174.00	free		Cross on top of the spiked ceilings while they are up.		m40_00 event 40002610
+warp	crusher40001622-niche	40001622	dlc	4688.00	4783.50	154.00	dlc	4688.00	4783.25	174.00	free		Step into the niche in the side of the spiked ceiling and ride it up.		m40_00 event 40002610
+warp	crusher40001622-niche	40001622	dlc	4688.00	4783.25	174.00	dlc	4688.00	4783.50	154.00	free		Step into the niche in the side of the spiked ceiling and ride it down.		m40_00 event 40002610
+warp	pot41011602	41011602	dlc	5654.25	5500.75	210.92	dlc	5654.25	5503.75	232.88	free		Step on the plate. When the big pot is here, get in and ride it up.		m41_01 event 41012612
+warp	pot41011602	41011602	dlc	5654.25	5503.75	232.88	dlc	5654.25	5500.75	210.92	free		Step into the big pot and ride it down.		m41_01 event 41012612
+warp	pot41011602-top	41011602	dlc	5654.25	5500.75	210.92	dlc	5652.75	5507.25	251.13	free		Step on the plate and get into the big pot. It rides to the very top first: jump off onto the ledge there.		m41_01 event 41012612, clip 2000012: 3 seconds at the top, then down to the middle stop	both=1
+warp	block42021603	42021603	dlc	5408.25	5304.75	334.10	dlc	5402.50	5310.50	339.10	free		Pull the lever by the iron block. When the block is down, stand on it and ride it up.		m42_02 event 42022600, flag 42020601, levers 42021604 and 42021602	both=1
+ride	torrent-twinblade	0	overworld	3931.25	7384.75	64.74	overworld	3938.75	7384.75	65.51	free		On Torrent, jump twice in one flight over the ruin wall.	You need the Spectral Steed Whistle.	L3 and B8: every simulated jump lands	both=1;items=130
+ride	torrent-twinblade-out	0	overworld	3938.75	7384.75	65.51	overworld	3931.25	7384.75	64.74	free		On Torrent, jump twice in one flight over the ruin wall.	You need the Spectral Steed Whistle.	L3 and B8: every simulated jump lands	both=1;items=130
+ride	torrent-frenzy	0	overworld	5038.75	2426.75	1275.92	overworld	5044.75	2421.25	1275.46	free		On Torrent, jump twice in one flight over the ruin wall.	You need the Spectral Steed Whistle.	L2: 12 of 55 simulated jumps land	both=1;items=130
+ride	torrent-rock	0	overworld	5799.75	2159.25	1261.13	overworld	5772.25	2145.75	1265.39	free		On Torrent, double-jump from rock to rock. Four rocks lead to the one with the item.	You need the Spectral Steed Whistle.	L4: 42 to 60 of 60 simulated jumps land on each rock	both=1;items=130
+ride	torrent-rock-out	0	overworld	5772.25	2145.75	1265.39	overworld	5799.75	2159.25	1261.13	free		On Torrent, double-jump back over the four rocks.	You need the Spectral Steed Whistle.	L4: 10 to 60 of 60 simulated jumps land on each rock	both=1;items=130
+warp	pot41011600	41011600	dlc	5681.75	5462.25	261.57	dlc	5681.75	5462.25	281.43	free		Step on the plate. When the big pot is here, get in and ride it up.		m41_01 event 41012610
+warp	pot41011600	41011600	dlc	5681.75	5462.25	281.43	dlc	5681.75	5462.25	261.57	free		Step into the big pot and ride it down.		m41_01 event 41012610
+warp	pot41001610	41001610	dlc	4245.75	5379.75	102.12	dlc	4240.75	5374.75	132.24	free		Step into the big pot and ride it up.		m41_00 event 41002610
+warp	pot41001610	41001610	dlc	4240.75	5374.75	132.24	dlc	4245.75	5379.75	102.12	free		Step on the plate. When the big pot is here, get in and ride it down.		m41_00 event 41002610
+warp	pot41001610-low	41001610	dlc	4242.75	5379.25	92.75	dlc	4245.75	5379.75	102.12	free		Step into the big pot. Get off at the ledge on the way up.		m41_00 event 41002610
+warp	pot41001610-low	41001610	dlc	4245.75	5379.75	102.12	dlc	4242.75	5379.25	92.75	free		Step into the big pot and ride it down.		m41_00 event 41002610
+descent	fall-rivermouth	43001500	dlc	4761.75	5071.25	145.90	dlc	4768.25	5068.25	131.20	free		Step onto the weak floor. It breaks and drops you 15 m into the cave below.		m43_00 event 43002500
+spring	spring054-2	0	dlc	6639.21	6463.58	754.12	dlc	6651.75	6455.25	798.15	free				second ledge within the 45 m this spring lifts
+say	leap-jagged-peak	0	dlc	6616.25	6440.25	754.03	dlc	6619.75	6447.75	753.29	free		On Torrent, ride straight on and leap across to the ledge.		X5: 8.3 m across, 0.7 m down; on foot 1 m short
+gone	bare0	0	underground	4852.60	6738.10	-188.70	underground	4853.30	6738.70	-244.60					a way down without its steps; roofs to Night's Sacred Ground
+gone	bare1	0	underground	1925.00	5056.00	-72.50	underground	1922.00	5054.00	-105.20					a way down without its steps; Grand Cloister
+gone	bare2	0	underground	5026.00	6441.00	-193.00	underground	5032.00	6448.00	-212.50					a way down without its steps; Aqueduct-Facing Cliffs
+gone	bare3	0	underground	5975.00	6913.00	-205.00	underground	5974.00	6912.00	-211.80					a way down without its steps; ledge above Mohgwyn
+gone	bare4	0	overworld	5224.60	2697.90	1251.90	overworld	5255.80	2651.60	1172.00					a way down without its steps; the net has it, 351 m
+gone	bare5	0	overworld	5318.70	2509.50	1215.40	overworld	5380.80	2385.90	1132.10					a way down without its steps; the net has it, 709 m
+gone	bare6	0	overworld	5651.60	1303.10	1243.50	overworld	5696.90	1154.30	1130.40					a way down without its steps; the net has it both ways
+gone	bare7	0	overworld	5767.40	809.00	773.00	overworld	5767.60	809.00	750.80					a way down without its steps; the net has it, 42 m
+leaves	descent0	0	overworld	4462.00	7140.00	23.50	overworld	4442.03	7213.60	-67.40	free				O8: the way down the open crater is walked, crater.tsv
+lands	descent0	0	overworld	4462.00	7140.00	23.50	underground	4442.03	7213.60	-67.40	free				D12 and O6: the crater comes out at the doorway sheet AEG092_351_0500
+lands	descent0	0	overworld	4442.03	7213.60	-67.40	underground	4442.03	7213.60	-67.40	free				D12 and O6: the crater comes out at the doorway sheet AEG092_351_0500
+ends	lift108	14001511	overworld	1801.98	4801.07	360.59	overworld	1814.22	4793.09	321.59					floors beside the platform
+ends	lift110	14001521	overworld	1877.33	4885.67	582.14	overworld	1864.98	4891.42	218.15					floors beside the platform
+ends	lift103	13001511	overworld	5141.79	2781.60	1256.12	overworld	5137.47	2793.48	1174.04					floors beside the platform
+# A2
+lift	ash11051530	11051531	overworld	4631.75	3518.75	1103.18	overworld	4605.25	3522.25	1065.61	300			This lift is there once the capital is burnt.	m11_05 event 11052510, common 90005505	two_way=1;platform=11051530;position=11050530;moving=11050531;upper=4632.23,3517.83,1105.02;lower=4606.18,3523.42,1065.61;both=1
+ends	ash11051525	11051526	overworld	4291.75	3685.75	1108.07	overworld	4297.75	3678.25	1085.58					net of the burnt capital
+ends	ash11051610	11051611	overworld	4453.25	3295.75	1088.52	overworld	4442.75	3293.25	1031.80					net of the burnt capital
+ride	torrent-i138	0	dlc	4961.25	5045.75	385.54	dlc	4957.11	5042.82	371.80	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-i168	0	underground	4887.75	6866.25	-230.68	underground	4881.75	6875.25	-232.01	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i24	0	underground	5260.75	6971.25	-339.73	underground	5297.70	6982.00	-339.60	free		On Torrent, jump across, then jump up.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (2 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-i317	0	overworld	2626.75	3114.75	818.59	overworld	2623.75	3116.25	815.45	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i319	0	overworld	2854.75	5933.25	255.36	overworld	2855.75	5936.25	253.47	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i33	0	underground	4600.25	3526.25	501.94	underground	4612.50	3538.80	507.80	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i35	0	underground	4688.46	6965.05	-448.42	underground	4696.50	6968.66	-467.12	free		On Torrent, drop down, then jump down.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (2 jumps or falls)	both=1;items=130
+ride	torrent-i356	0	overworld	6050.25	2727.75	1724.91	overworld	6045.25	2725.25	1723.05	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-i386	0	dlc	5719.25	4564.25	264.83	dlc	5715.75	4565.75	266.89	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-i55	0	overworld	2880.75	2990.25	771.81	overworld	2856.06	2984.69	769.62	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i79	0	overworld	6259.25	2714.75	1818.76	overworld	6243.70	2681.19	1839.84	free		On Torrent, jump from ledge to ledge.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (5 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-i95	0	overworld	5514.25	2029.25	1329.38	overworld	5511.16	2034.61	1336.52	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o439	0	underground	4612.50	3538.80	507.80	underground	4607.09	3543.27	490.73	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o440	0	underground	4643.44	7055.81	-463.51	underground	4632.95	7046.92	-491.53	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (2 jumps or falls)	both=1;items=130
+ride	torrent-o441	0	underground	4696.10	6968.20	-467.40	underground	4692.75	6972.30	-475.97	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o460	0	overworld	2867.84	2918.56	775.36	overworld	2870.49	2909.16	753.95	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (2 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o461	0	overworld	2855.20	2984.50	769.50	overworld	2871.93	2980.67	757.79	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o462	0	overworld	2870.54	2941.09	773.18	overworld	2877.01	2939.64	759.21	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o463	0	overworld	2973.10	2710.20	722.50	overworld	2972.75	2714.75	717.10	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o475	0	overworld	5336.50	1961.03	1295.46	overworld	5343.25	1966.37	1291.88	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o482	0	overworld	6276.70	2631.10	1756.20	overworld	6271.84	2629.36	1747.12	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o487	0	dlc	4345.50	4826.98	595.06	dlc	4348.48	4832.91	580.49	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o491	0	dlc	5023.70	5686.60	158.00	dlc	5025.42	5697.03	139.03	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (2 jumps or falls)	both=1;items=130
+ride	torrent-o501	0	overworld	5511.90	2035.70	1336.50	overworld	5511.55	2029.00	1328.69	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o506	0	dlc	5227.60	4317.10	366.50	dlc	5230.75	4315.25	359.29	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o523	0	underground	5213.75	6940.75	-384.47	underground	5209.48	6936.66	-395.98	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o534	0	underground	4766.75	6555.25	-182.62	underground	4767.25	6557.11	-180.47	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o626	0	overworld	3818.25	8014.75	56.94	overworld	3817.09	8015.30	31.80	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (2 jumps or falls)	both=1;items=130
+ride	torrent-o629	0	overworld	3709.00	3201.60	942.00	overworld	3713.06	3203.76	931.52	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o659	0	overworld	6320.75	6030.75	264.24	overworld	6318.25	6029.25	255.35	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (5 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o662	0	dlc	4612.75	4786.75	330.28	dlc	4607.25	4791.25	335.13	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o690	0	dlc	5817.25	5257.75	164.70	dlc	5815.25	5260.75	159.22	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o704	0	underground	5117.75	6640.75	-303.04	underground	5120.02	6636.17	-311.69	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o707	0	underground	4685.75	3507.75	594.26	underground	4685.25	3510.75	592.85	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o863	0	overworld	1657.25	3667.75	444.38	overworld	1660.82	3665.21	444.18	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-s1605-3688	0	overworld	1605.25	3688.75	511.72	overworld	1611.30	3686.40	511.70	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2128-3316	0	overworld	2128.25	3316.75	675.96	overworld	2131.25	3305.25	676.11	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2216-5794	0	overworld	2216.75	5794.75	237.54	overworld	2212.25	5800.25	238.04	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2245-5958	0	overworld	2245.25	5958.75	245.97	overworld	2251.75	5968.25	247.25	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2453-4021	0	overworld	2453.75	4021.75	487.09	overworld	2444.75	4028.25	469.36	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2476-4040	0	overworld	2476.25	4040.75	480.81	overworld	2474.75	4043.25	468.34	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2741-6263	0	overworld	2741.25	6263.25	258.98	overworld	2740.75	6273.75	260.10	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2776-5107	0	overworld	2776.75	5107.25	318.47	overworld	2773.25	5100.25	318.86	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2870-2644	0	overworld	2870.75	2644.75	732.25	overworld	2862.25	2652.25	714.45	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2871-2654	0	overworld	2871.25	2654.25	732.25	overworld	2870.75	2644.75	732.25	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2874-2598	0	overworld	2874.75	2598.75	742.75	overworld	2881.25	2589.25	725.07	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2875-2597	0	overworld	2875.25	2597.75	742.75	overworld	2866.75	2604.75	725.34	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2879-2653	0	overworld	2879.25	2653.75	730.68	overworld	2871.25	2654.25	732.25	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2881-2589	0	overworld	2881.25	2589.25	725.07	overworld	2880.75	2578.75	723.12	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2928-3665	0	overworld	2928.75	3665.25	755.15	overworld	2939.75	3669.75	755.34	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2941-2750	0	overworld	2941.25	2750.75	714.62	overworld	2935.25	2746.75	714.47	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2948-2585	0	overworld	2948.75	2585.75	742.75	overworld	2957.25	2580.75	729.82	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2949-2759	0	overworld	2949.25	2759.25	725.15	overworld	2941.25	2750.75	714.62	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2958-2760	0	overworld	2958.25	2760.25	722.25	overworld	2949.75	2759.75	725.38	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2974-2654	0	overworld	2974.75	2654.75	735.75	overworld	2972.50	2652.00	735.80	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2982-2666	0	overworld	2982.25	2666.75	717.71	overworld	2981.75	2663.75	719.03	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s2986-2696	0	overworld	2986.75	2696.75	722.25	overworld	2983.75	2686.25	722.80	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3255-2733	0	overworld	3255.25	2733.25	821.33	overworld	3254.75	2743.25	812.43	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3442-3237	0	overworld	3442.25	3237.75	907.16	overworld	3443.75	3239.25	909.68	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3498-2553	0	overworld	3498.75	2553.25	875.15	overworld	3502.75	2542.75	876.49	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3731-2711	0	overworld	3731.25	2711.25	946.86	overworld	3722.75	2716.75	947.87	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3833-3071	0	overworld	3833.25	3071.75	931.03	overworld	3827.75	3079.75	932.87	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3974-6530	0	overworld	3974.25	6530.75	160.86	overworld	3980.75	6532.75	162.87	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s3980-6532	0	overworld	3980.75	6532.75	162.87	overworld	3989.75	6533.75	165.66	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4010-7889	0	overworld	4010.75	7889.25	8.82	overworld	4000.75	7882.75	8.48	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4042-6601	0	overworld	4042.75	6601.25	104.94	overworld	4039.75	6609.75	108.29	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4070-3333	0	underground	4070.75	3333.25	488.93	underground	4060.75	3330.75	489.56	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4210-4875	0	dlc	4210.25	4875.25	624.75	dlc	4215.25	4872.75	606.96	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4212-6802	0	overworld	4212.75	6802.75	93.69	overworld	4213.75	6801.25	94.16	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4273-6637	0	overworld	4273.25	6637.25	115.05	overworld	4267.70	6636.80	115.90	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4292-4892	0	dlc	4292.75	4892.75	602.74	dlc	4288.75	4882.75	604.02	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4684-4520	0	dlc	4684.75	4520.25	560.26	dlc	4694.75	4519.25	560.75	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4691-7304	0	overworld	4691.25	7304.75	49.94	overworld	4698.25	7297.75	51.29	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4749-6585	0	dlc	4749.25	6585.25	22.66	dlc	4753.75	6590.75	22.26	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4755-6586	0	dlc	4755.25	6586.75	21.64	dlc	4749.25	6585.25	22.66	free		Jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4868-6705	0	overworld	4868.75	6705.25	43.73	overworld	4862.25	6710.75	43.80	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4913-6957	0	underground	4913.25	6957.25	-408.51	underground	4909.75	6958.25	-405.17	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4955-6276	0	overworld	4955.75	6276.75	173.31	overworld	4962.75	6267.25	173.79	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4957-5042	0	dlc	4957.25	5042.25	371.83	dlc	4954.75	5052.75	355.35	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4965-5050	0	dlc	4965.25	5050.25	385.17	dlc	4957.25	5042.25	371.83	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s4977-5216	0	dlc	4977.75	5216.75	315.19	dlc	4975.75	5208.25	316.20	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5012-5792	0	dlc	5012.25	5792.25	125.29	dlc	5014.75	5803.25	113.37	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5014-5786	0	dlc	5014.75	5786.75	142.15	dlc	5012.25	5792.25	125.29	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5028-5643	0	dlc	5028.25	5643.75	155.55	dlc	5022.75	5643.75	148.43	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5028-5826	0	dlc	5028.75	5826.25	131.14	dlc	5031.25	5837.25	113.47	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5055-5849	0	dlc	5055.25	5849.25	296.13	dlc	5066.25	5852.25	295.16	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5068-5216	0	dlc	5068.75	5216.75	376.00	dlc	5061.25	5223.25	367.59	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5086-6076	0	overworld	5086.75	6076.75	119.45	overworld	5087.75	6065.25	119.50	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5092-5320	0	dlc	5092.25	5320.75	380.01	dlc	5092.75	5325.25	381.67	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5166-5936	0	dlc	5166.25	5936.25	388.84	dlc	5160.75	5929.25	392.05	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5238-6075	0	dlc	5238.75	6075.25	229.55	dlc	5249.25	6072.25	230.02	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5254-7018	0	dlc	5254.75	7018.75	52.33	dlc	5256.25	7007.25	52.57	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5256-7007	0	dlc	5256.25	7007.25	52.57	dlc	5258.75	7000.25	55.63	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5260-6997	0	dlc	5260.75	6997.25	56.51	dlc	5271.25	6992.75	58.21	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5324-7161	0	overworld	5324.75	7161.25	128.28	overworld	5327.25	7168.75	127.72	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5532-6094	0	overworld	5532.30	6094.29	215.41	overworld	5532.75	6105.25	213.37	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5540-2041	0	overworld	5540.75	2041.25	1351.75	overworld	5539.75	2044.75	1355.34	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5552-2056	0	overworld	5552.75	2056.75	1342.98	overworld	5545.75	2053.75	1346.37	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5600-5606	0	dlc	5600.25	5606.75	396.00	dlc	5606.75	5597.25	379.12	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5610-6740	0	dlc	5610.75	6740.75	81.44	dlc	5617.75	6742.75	83.83	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5654-2879	0	overworld	5654.75	2879.25	1576.75	overworld	5659.25	2888.25	1578.47	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5675-6539	0	overworld	5675.75	6539.25	111.20	overworld	5675.25	6550.75	95.02	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5678-6532	0	overworld	5678.75	6532.75	117.04	overworld	5675.75	6539.25	111.20	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5694-4616	0	dlc	5694.25	4616.75	260.00	dlc	5704.75	4616.75	262.66	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5698-4881	0	dlc	5698.25	4881.75	260.50	dlc	5702.25	4875.75	262.51	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5711-6793	0	underground	5711.25	6793.75	-231.68	underground	5717.75	6793.75	-249.49	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5718-4562	0	dlc	5718.25	4562.75	265.67	dlc	5710.75	4569.75	267.30	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5747-6849	0	underground	5747.25	6849.25	-250.64	underground	5756.75	6849.25	-248.95	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5794-6918	0	underground	5794.75	6918.75	-251.80	underground	5799.25	6929.25	-251.10	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5847-6348	0	overworld	5847.75	6348.75	238.78	overworld	5841.25	6338.75	231.70	free		Double jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5864-6365	0	overworld	5864.75	6365.25	241.39	overworld	5857.25	6356.75	237.90	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5922-6294	0	overworld	5922.25	6294.75	257.65	overworld	5918.25	6298.25	261.04	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5923-6301	0	overworld	5923.25	6301.25	252.69	overworld	5922.25	6298.25	256.10	free		Jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5928-6313	0	overworld	5928.75	6313.25	242.71	overworld	5928.25	6308.25	246.25	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5982-7344	0	overworld	5982.75	7344.75	81.44	overworld	5980.25	7354.75	64.44	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s5984-6396	0	overworld	5984.75	6396.75	285.61	overworld	5976.75	6393.75	277.07	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s6040-1810	0	overworld	6040.75	1810.75	1608.25	overworld	6035.25	1808.25	1608.25	free		Double jump across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s6054-2726	0	overworld	6054.25	2726.75	1721.41	overworld	6045.25	2726.25	1724.74	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s6248-1892	0	overworld	6248.25	1892.75	1671.03	overworld	6257.25	1893.25	1673.77	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-s6780-6411	0	dlc	6780.25	6411.00	574.00	dlc	6770.75	6407.25	559.54	free		Jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body, shortcut: every try lands	both=1;items=130
+ride	torrent-i80-1	0	overworld	6209.75	2681.25	1811.78	overworld	6215.17	2681.49	1821.80	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i80-2	0	overworld	6215.82	2684.58	1822.87	overworld	6213.45	2690.42	1828.86	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i80-3	0	overworld	6215.09	2693.14	1829.61	overworld	6216.58	2685.98	1833.57	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i80-4	0	overworld	6222.47	2683.96	1836.30	overworld	6224.30	2681.37	1838.25	free		Ride up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (0 jumps or falls)	both=1;items=130
+ride	torrent-i80-5	0	overworld	6226.45	2678.99	1838.94	overworld	6232.97	2677.24	1841.70	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-i81-1	0	dlc	4307.05	4826.06	605.57	dlc	4321.10	4826.46	594.84	free		Double jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (1 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o484-1	0	overworld	6245.57	2670.30	1839.34	overworld	6258.21	2666.74	1834.63	free		Double jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o484-2	0	overworld	6271.92	2654.15	1829.62	overworld	6274.64	2652.49	1811.44	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: lands from most take-offs (2 jumps or falls)	both=1;items=130;doubtful=1
+ride	torrent-o485-1	0	overworld	6246.12	2673.28	1840.03	overworld	6259.49	2669.77	1831.80	free		Double jump down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130
+ride	torrent-o485-2	0	overworld	6268.44	2670.05	1832.37	overworld	6279.10	2678.06	1810.86	free		Drop down on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (4 jumps or falls)	both=1;items=130
+ride	torrent-o117n-1	0	overworld	2451.25	2544.25	950.39	overworld	2455.75	2543.75	951.32	free		Ride across on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (0 jumps or falls)	both=1;items=130
+ride	torrent-o118n-1	0	overworld	2514.25	2592.25	908.32	overworld	2513.78	2595.18	910.40	free		Ride up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (0 jumps or falls)	both=1;items=130
+ride	torrent-o126n-1	0	overworld	5046.88	2425.50	1272.81	overworld	5038.63	2424.95	1275.50	free		Double jump up on Torrent.	You need the Spectral Steed Whistle.	simulated riding body: every try lands (1 jumps or falls)	both=1;items=130

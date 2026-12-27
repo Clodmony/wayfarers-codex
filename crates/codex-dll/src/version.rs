@@ -15,6 +15,7 @@ use codex_core::game_version::{self, ExeInfo, VersionCheck};
 use pelite::pe64::{Pe, PeView};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
+#[cfg(feature = "game-tests")]
 /// The flag file that replaces the version read (test runs only).
 pub const FAKE_VERSION_FLAG: &str = "wayfarers_codex_fake_version.txt";
 
@@ -53,8 +54,27 @@ fn read_exe() -> Result<ExeInfo, String> {
 
 /// Checks the game's version; `dll_dir` is where the test flag would be.
 pub fn check(dll_dir: Option<&Path>) -> VersionCheck {
+    #[cfg(not(feature = "game-tests"))]
+    let fake = {
+        let _ = dll_dir;
+        None::<String>
+    };
+    #[cfg(feature = "game-tests")]
     let fake = dll_dir.and_then(|d| std::fs::read_to_string(d.join(FAKE_VERSION_FLAG)).ok());
     let read = std::panic::catch_unwind(read_exe)
         .unwrap_or_else(|_| Err("reading the version resource failed".into()));
     game_version::check(read, fake.as_deref())
+}
+
+/// True if the program that loaded the DLL is Elden Ring: by its version
+/// resource, or by its file name where the resource cannot be read.
+pub fn host_is_game() -> bool {
+    let product = std::panic::catch_unwind(read_exe)
+        .ok()
+        .and_then(Result::ok)
+        .map(|exe| exe.product);
+    let file = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()));
+    game_version::is_game(product.as_deref(), file.as_deref())
 }

@@ -106,6 +106,7 @@ fn entry(flag: u32, source: Src, who: Option<&str>, items: Vec<Item>) -> ItemEnt
         respawns: false,
         asset: None,
         instance: None,
+        gates: Vec::new(),
         fight: Vec::new(),
         lot: 0,
         items,
@@ -510,9 +511,11 @@ fn the_table_is_well_formed() {
         for f in *fixes {
             let (flag, tie) = match *f {
                 Fix::At(g, t) | Fix::Sold(g, t) => (g, Some(t)),
-                Fix::Not(g) => (g, None),
+                Fix::Not(g) | Fix::From(g, _) => (g, None),
             };
-            assert!(flags.insert(flag), "{id}: {flag} twice");
+            // A tie and a condition go together.
+            let from = matches!(*f, Fix::From(..));
+            assert!(flags.insert((flag, from)), "{id}: {flag} twice");
             match tie {
                 Some(Tie::Step(n)) => {
                     assert!((1..=line.steps.len()).contains(&n), "{id}: step {n}")
@@ -557,5 +560,131 @@ fn the_rewards_reach_the_file_and_its_flags() {
     let json = serde_json::to_string(&file).unwrap();
     assert!(json.contains("\"how\":\"gift\""));
     let back: QuestsFile = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, file);
+}
+
+/// Stage 72: what Thops drops is tied to his death at the academy (his
+/// line's first end where he dies), not to the step whose text names it;
+/// his death in the church does not lock it out. His gifts stay put.
+#[test]
+fn thops_s_bell_bearing_waits_for_his_death() {
+    let items = list(vec![
+        entry(
+            400360,
+            Src::Enemy,
+            Some("Sorcerer Thops"),
+            vec![item("Thops's Bell Bearing", G, 8919)],
+        ),
+        entry(
+            400362,
+            Src::Npc,
+            Some("Sorcerer Thops"),
+            vec![item("Thops's Barrier", 5, 4630)],
+        ),
+    ]);
+    let rewards = rewards_of("thops", &items);
+    let bell = rewards.iter().find(|r| r.flag == 400360).unwrap();
+    assert_eq!(bell.how, How::Body);
+    assert_eq!((bell.step, bell.end), (None, Some(0)), "{bell:?}");
+    assert!(bell.locked_by.is_empty(), "he dies at both ends: {bell:?}");
+    let gift = rewards.iter().find(|r| r.flag == 400362).unwrap();
+    assert_eq!(
+        (gift.step, gift.end, &gift.locked_by),
+        (None, Some(0), &vec![1])
+    );
+}
+
+/// The ends where the NPC dies are set by hand, only where known: a body
+/// reward of another line keeps its tie.
+#[test]
+fn only_thops_s_ends_say_he_dies() {
+    let dying: Vec<&str> = lines::LINES
+        .iter()
+        .filter(|l| l.ends.iter().any(|e| e.dies))
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(dying, ["thops"]);
+    let items = list(vec![entry(
+        400051,
+        Src::Enemy,
+        Some("Gatekeeper Gostoc"),
+        vec![item("Gostoc's Bell Bearing", G, 8941)],
+    )]);
+    let r = &rewards_of("gostoc", &items)[0];
+    assert!(r.dead && r.end.is_none(), "{r:?}");
+}
+
+/// A reward on a body whose step is done by its own pickup only would wait
+/// for good: it has a condition of its own in the table, or an end or a
+/// death it is tied to. One is left waiting: the sword of D's brother.
+#[test]
+fn no_body_reward_waits_for_its_own_pickup() {
+    let body = |flag, who| entry(flag, Src::Enemy, who, vec![item("A thing", G, 1)]);
+    // Those of the game's item list (1.16.1); a gift or a chest is ready
+    // before its step is done, and needs none.
+    for (id, flag, who) in [
+        ("thops", 540_206, None),
+        ("latenna", 400_130, Some("Old Albus")),
+        ("igon", 400_710, Some("Igon")),
+        ("d-brother", 400_349, Some("D, Hunter of the Dead")),
+        // Two spots, a condition each: none here, or both would be free.
+        ("d-brother", 400_348, Some("D, Beholder of Death")),
+    ] {
+        let line = lines::LINES.iter().find(|l| l.id == id).unwrap();
+        let rs = rewards_of(id, &list(vec![body(flag, who)]));
+        let step = rs[0].step.unwrap_or_else(|| panic!("{id} {flag}: {rs:?}"));
+        assert_eq!(line.steps[step].done, [[i64::from(flag)]], "{id} {flag}");
+        assert_eq!(rs[0].from.is_some(), flag != 400_348, "{id} {flag}");
+    }
+}
+
+/// The conditions, by the flags the scripts use: a thing is ready only
+/// while it lies at its entry's own spot.
+#[test]
+fn a_reward_is_ready_only_at_its_own_spot() {
+    let body = |flag, who| entry(flag, Src::Enemy, who, vec![item("A thing", G, 1)]);
+    let from = |id: &str, flag, on: &[u32]| {
+        let rs = rewards_of(id, &list(vec![body(flag, None)]));
+        let from = rs[0].from.clone().unwrap();
+        from.holds(&|f| on.contains(&f))
+    };
+    assert!(!from(
+        "thops",
+        540_206,
+        &[1_039_399_206, 1_039_399_220, 400_362]
+    ));
+    assert!(from("thops", 540_206, &[3803]) && from("thops", 540_206, &[3803, 3805]));
+    assert!(from("latenna", 400_130, &[]));
+    // D's armour in the Hold: not while he stands there, nor when he was
+    // killed in Limgrave.
+    assert!(!from("d-brother", 400_349, &[4047]) && from("d-brother", 400_349, &[4048]));
+    assert!(!from("d-brother", 400_349, &[4043, 4045]));
+    // Igon's finger at the canyon: not while he still lies by the road.
+    assert!(!from("igon", 400_710, &[]) && from("igon", 400_710, &[4267]));
+    assert!(!from("igon", 400_710, &[2_048_429_219, 4265]));
+    assert!(!from("igon", 400_710, &[2_048_429_219, 4263, 4267]));
+    // What Igon carries when he is killed at the road: his other bow has a
+    // flag of its own, and his last step is done by the ones at the canyon.
+    assert!(!from("igon", 400_711, &[4265]) && from("igon", 400_711, &[4263, 4265]));
+    assert!(!from("igon", 400_711, &[4263, 4267]));
+    let igon = rewards_of("igon", &list(vec![body(400_711, Some("Igon"))]));
+    assert!(igon[0].dead && igon[0].step.is_none(), "{igon:?}");
+}
+
+/// The condition reaches the file, and its flags are read from the game.
+#[test]
+fn a_reward_s_own_condition_is_watched() {
+    let mut file = built(&[]);
+    let on = |f: &QuestsFile| f.flags().contains(&987_654);
+    let mut r = rewards_of(
+        "thops",
+        &list(vec![entry(540_206, Src::Enemy, None, vec![])]),
+    )
+    .remove(0);
+    r.from = Some(Cond(vec![vec![Lit::Flag(987_654)]]));
+    assert!(!on(&file));
+    file.lines[0].rewards = vec![r];
+    assert!(on(&file));
+    let back: QuestsFile = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(back, file);
 }

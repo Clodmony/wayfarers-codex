@@ -172,7 +172,7 @@ PLAN_PROBE = """JSON.stringify((() => { const D = window.codexDungeon, s = D && 
 
 def page_plan(death):
     """The page's plan, watched for a while in a headless browser."""
-    browser = next((b for b in ("brave", "brave-browser", "chromium") if subprocess.run(["sh", "-c", f"command -v {b}"], capture_output=True).returncode == 0), None)
+    browser = next((b for b in (os.environ.get("PAGE_BROWSER"), "brave", "brave-browser", "chromium") if b and subprocess.run(["sh", "-c", f"command -v {b}"], capture_output=True).returncode == 0), None)
     if browser is None:
         info("no headless browser here: the page's plan not looked at")
         return

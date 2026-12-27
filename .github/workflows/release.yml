@@ -1,5 +1,5 @@
-# A `v*` tag builds both release zips with scripts/package.sh and attaches
-# them and their checksums to a draft GitHub Release, for the maintainer to
+# A `v*` tag builds the release zip with scripts/package.sh and attaches
+# it and its checksum to a draft GitHub Release, for the maintainer to
 # check and publish.
 name: Release
 
@@ -38,7 +38,7 @@ jobs:
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml version $v"; exit 1; }
           echo "VERSION=$v" >> "$GITHUB_ENV"
 
-      - name: Build the zips
+      - name: Build the zip
         run: scripts/package.sh
 
       - name: Draft release
@@ -49,5 +49,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "Wayfarer’s Codex $VERSION" \
             --notes "Wayfarer’s Codex $VERSION. Installation: see README.md. Check a download with its .sha256 file." \
-            "$d/wayfarers-codex-$VERSION-linux.zip" "$d/wayfarers-codex-$VERSION-linux.zip.sha256" \
-            "$d/wayfarers-codex-$VERSION-windows.zip" "$d/wayfarers-codex-$VERSION-windows.zip.sha256"
+            "$d/wayfarers-codex-$VERSION.zip" "$d/wayfarers-codex-$VERSION.zip.sha256"

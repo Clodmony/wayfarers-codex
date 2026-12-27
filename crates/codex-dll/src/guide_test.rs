@@ -64,14 +64,23 @@
 //!   second word, sets it (in the run's copy of the test save), once,
 //!   when the phases begin: a grace lit (its guidance starts), or a
 //!   guidance's destination reached (it ends).
+//! - `lift <label> <gate> <flag> <x> <y> <h> <x> <y> <h>`: the way over a
+//!   lift that is not active yet (`lift_<label>`): puts the character at
+//!   the first map point, sets a waypoint at the second and the lift's
+//!   activation flag off, then on, with nothing else changed. The report's
+//!   `lifts` holds what the route said each time, and how many frames
+//!   after the flag it was another one.
 //! - `pause`: a phase with nothing new (what is left of the phase before).
+//! - `health`: the character's health is kept full until the phases are
+//!   over (enemies hit a character that stands about; a death would end
+//!   the run at the last grace).
 //! - `grace`: the grace light (the guide's style): a waypoint 120 m ahead
 //!   with the style "grace" and the brightness "subtle" (`grace`: lights
 //!   stand, nothing is drawn), the brightness "clear" (`grace_clear`:
 //!   more lights come in, one after the other), the style
 //!   "both" (`grace_both`), another waypoint to the right (`grace_turn`:
-//!   the lights follow), a menu open (`grace_menu`: every effect given
-//!   back) and closed (`grace_back`), "drawn" (`grace_drawn`: none left),
+//!   the lights follow), a menu open (`grace_menu`: the light
+//!   stays) and closed (`grace_back`), "drawn" (`grace_drawn`: none left),
 //!   and last a failure of the grace light (`grace_fail`: every effect
 //!   given back, the drawn guide stands in, the page says why).
 //! - `walk <label> <style> <x> <y> [step] [max]`: walks the guide's way to
@@ -88,6 +97,7 @@
 //!   way (the camera behind it: 90 looks at the way from the side, 180
 //!   back along it); `speed=<m/s>` makes it a ride: the character moves on
 //!   every frame without stopping, with a screenshot every `step` metres.
+//!   `range=<metres>` sets Path shown ahead for any style.
 //!   `flow` shows it as the flow, with `fspeed` (metres a second),
 //!   `apart`, `from`, `fahead` and `fup` (metres) for its look;
 //!   `rays` shows the grace light as rays instead of the line; `every`,
@@ -99,6 +109,7 @@
 //!   `rel` all of them are metres ahead and to the right of the camera's
 //!   view when the walk begins.
 //! - `routeoff`: stops following the route (`routeoff`: no effect left).
+//! - `height <metres>`: change the live grace light setting on the same route.
 //! - `home`: puts the character back where the phases began (so the next
 //!   walk goes over the same ground).
 //! - `time <hour> [hold]`: sets the game's clock (in memory; the run's
@@ -123,6 +134,7 @@
 //!
 //! Nothing here runs without the flag file.
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -160,6 +172,26 @@ struct PhaseResult {
     /// Mean and longest time between two frames in the phase.
     frame_ms: f32,
     frame_ms_max: f32,
+    frame_ms_p95: f32,
+    frame_ms_p99: f32,
+    guide_us_mean: f32,
+    #[cfg(feature = "ribbon-test")]
+    frame_ms_p50: f32,
+    #[cfg(feature = "ribbon-test")]
+    guide_us_p50: f32,
+    #[cfg(feature = "ribbon-test")]
+    guide_us_p95: f32,
+    #[cfg(feature = "ribbon-test")]
+    samples: usize,
+    #[cfg(feature = "ribbon-test")]
+    ribbon_m: f32,
+    #[cfg(feature = "ribbon-test")]
+    ribbon_casts_max: u32,
+    flow_casts: u32,
+    flow_casts_max: u32,
+    flow_misses: u32,
+    flow_spawns: u32,
+    held_max: usize,
     /// Lights of the grace light standing at the phase's end, and most.
     grace_last: usize,
     grace_max: usize,
@@ -237,6 +269,7 @@ fn look_spec(words: &[&str]) -> LookSpec {
 /// One `walk` line of the flag file.
 #[derive(Clone, Debug)]
 struct WalkSpec {
+    path_ahead_m: u16,
     style: GuideStyle,
     brightness: GraceBrightness,
     to: [f32; 2],
@@ -284,17 +317,89 @@ struct Walk {
 struct WalkStop {
     phase: String,
     stop: u32,
+    waypoint: Option<u32>,
+    searches: u64,
+    plan_points: usize,
+    guide_points: usize,
+    corner: Option<usize>,
+    plan_off_m: Option<f32>,
+    local: [f32; 3],
+    camera_forward: Option<[f32; 2]>,
+    flow_running: usize,
     walked_m: f32,
     to_go_m: Option<f32>,
-    /// A walking path is followed (else there is no way: the pillar only).
+    /// A walking path is followed.
     path: bool,
     standing: usize,
     fading: usize,
     held: usize,
     rays: Option<u32>,
     drawn: usize,
+    #[cfg(feature = "ribbon-test")]
+    ribbon_m: f32,
     clock: String,
     level: f32,
+}
+
+/// Frames the route gets to settle with the flag off, and again with it on.
+const LIFT_FRAMES: u32 = 600;
+
+/// One `lift` line of the flag file.
+#[derive(Clone, Copy, Debug)]
+struct LiftSpec {
+    gate: u32,
+    flag: u32,
+    from: [f32; 3],
+    to: [f32; 3],
+}
+
+/// What a lift phase found.
+#[derive(Clone, Debug, Default, Serialize)]
+struct LiftSeen {
+    phase: String,
+    gate: u32,
+    off: LiftRoute,
+    on: LiftRoute,
+    /// Frames from the flag to the first other route.
+    changed_after: Option<u32>,
+}
+
+/// The route as the page has it, as far as the lift matters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct LiftRoute {
+    found: bool,
+    length_m: f32,
+    via: Vec<String>,
+    closed: Option<u32>,
+    inactive: bool,
+    says: String,
+    shorter_closed: Option<u32>,
+    player: Option<[f32; 3]>,
+}
+
+impl LiftRoute {
+    fn now(hub: &Hub, position: &Position) -> LiftRoute {
+        let player = position
+            .walking()
+            .zip(position.global)
+            .map(|(m, g)| [m.x, m.y, g.y]);
+        let Some(i) = hub.path_view().path else {
+            return LiftRoute {
+                player,
+                ..Default::default()
+            };
+        };
+        LiftRoute {
+            found: i.found,
+            length_m: i.length_m,
+            via: i.via.iter().map(|v| v.kind.to_string()).collect(),
+            closed: i.blocked.as_ref().map(|b| b.id),
+            inactive: i.blocked.as_ref().is_some_and(|b| b.inactive),
+            says: i.blocked.map(|b| b.says).unwrap_or_default(),
+            shorter_closed: i.shorter_closed.map(|b| b.id),
+            player,
+        }
+    }
 }
 
 /// What the test asks of the character this frame.
@@ -338,6 +443,7 @@ struct Report {
     /// The stop of a walk to take a screenshot of now.
     shot: String,
     walk: Vec<WalkStop>,
+    lifts: Vec<LiftSeen>,
     /// Guidance ray effects the game held before any of ours.
     rays_before: Option<u32>,
     glows_before: Option<u32>,
@@ -349,6 +455,7 @@ pub struct GuideTest {
     place: Option<u32>,
     placed: bool,
     rays: bool,
+    health: bool,
     sfxlist: bool,
     fxlist: bool,
     /// The phases in order (`done` last).
@@ -373,6 +480,17 @@ pub struct GuideTest {
     last_frame: Option<std::time::Instant>,
     /// Frame times of the phase: sum, count, longest (ms).
     times: (f32, u32, f32),
+    frame_times: Vec<f32>,
+    /// Flush together at phase end to keep disk writes out of the timings.
+    flow_trace: String,
+    /// The ribbon test: the guide's times of the phase, the frames of
+    /// each `still` phase, and a death asked for.
+    #[cfg(feature = "ribbon-test")]
+    guide_times: Vec<f32>,
+    #[cfg(feature = "ribbon-test")]
+    stills: Vec<(String, u32)>,
+    #[cfg(feature = "ribbon-test")]
+    pub die: bool,
     /// The `walk` lines, by phase name, and the walk under way.
     walks: Vec<(String, WalkSpec)>,
     walk: Option<Walk>,
@@ -396,6 +514,9 @@ pub struct GuideTest {
     /// whether the character was put there yet.
     views: Vec<(String, [f32; 3])>,
     view: Option<([f32; 3], bool)>,
+    lifts: Vec<(String, LiftSpec)>,
+    /// The lift phase under way and its frames.
+    lift: Option<(LiftSpec, u32)>,
     /// The `flag` lines still to do: the flag and what to set it to.
     flags: Vec<(u32, Option<bool>)>,
     /// The `fxdef` lines still to do: effect id and file.
@@ -463,7 +584,7 @@ const GRACE_PHASES: [&str; 8] = [
 ];
 
 /// The camera's forward direction on the ground (x east, z north).
-fn camera_forward() -> Option<[f32; 2]> {
+pub(crate) fn camera_forward() -> Option<[f32; 2]> {
     let cam = unsafe { CSCamera::instance() }.ok()?;
     let f = cam.pers_cam_1.forward();
     let l = (f.0 * f.0 + f.2 * f.2).sqrt();
@@ -471,12 +592,22 @@ fn camera_forward() -> Option<[f32; 2]> {
 }
 
 impl GuideTest {
+    pub fn is_done(&self) -> bool {
+        self.report.done
+    }
+
+    /// The `health` line: health kept full while the phases run.
+    pub fn keeps_health(&self) -> bool {
+        self.health && self.started && !self.report.done
+    }
+
     pub fn from_flag_file(dir: &Path) -> Option<GuideTest> {
         let text = std::fs::read_to_string(dir.join("wayfarers_codex_guide.txt")).ok()?;
         let mut t = GuideTest {
             place: None,
             placed: false,
             rays: false,
+            health: false,
             sfxlist: false,
             fxlist: false,
             phases: Vec::new(),
@@ -495,6 +626,14 @@ impl GuideTest {
             havok: [0.0; 3],
             last_frame: None,
             times: (0.0, 0, 0.0),
+            frame_times: Vec::new(),
+            flow_trace: String::new(),
+            #[cfg(feature = "ribbon-test")]
+            guide_times: Vec::new(),
+            #[cfg(feature = "ribbon-test")]
+            stills: Vec::new(),
+            #[cfg(feature = "ribbon-test")]
+            die: false,
             walks: Vec::new(),
             walk: None,
             hold: PHASE_FRAMES,
@@ -506,6 +645,8 @@ impl GuideTest {
             runs: Vec::new(),
             runners: Vec::new(),
             defs: Vec::new(),
+            lifts: Vec::new(),
+            lift: None,
             flags: Vec::new(),
             views: Vec::new(),
             view: None,
@@ -515,6 +656,8 @@ impl GuideTest {
         let (mut checks, mut sfx, mut assets) = (false, Vec::new(), Vec::new());
         let mut grace = false;
         let (mut times, mut homes) = (0, 0);
+        #[cfg(feature = "ribbon-test")]
+        let mut steps = 0;
         // The `fx` and `pause` phases, in the file's order.
         let (mut late, mut pauses) = (Vec::new(), 0);
         for line in text.lines() {
@@ -523,6 +666,7 @@ impl GuideTest {
                 Some("checks") => checks = true,
                 Some("place") => t.place = w.next().and_then(|g| g.parse().ok()),
                 Some("rays") => t.rays = true,
+                Some("health") => t.health = true,
                 Some("time") => {
                     if let Some(h) = w
                         .next()
@@ -557,6 +701,7 @@ impl GuideTest {
                         t.walks.push((
                             name.clone(),
                             WalkSpec {
+                                path_ahead_m: key("range").unwrap_or_default() as u16,
                                 style,
                                 brightness: v
                                     .get(6)
@@ -609,6 +754,7 @@ impl GuideTest {
                                         from: key("from").unwrap_or(d.from),
                                         ahead: key("fahead").unwrap_or(d.ahead),
                                         up: key("fup").unwrap_or(d.up),
+                                        offset: d.offset,
                                     }
                                 }),
                             },
@@ -617,6 +763,11 @@ impl GuideTest {
                     }
                 }
                 Some("routeoff") => late.push("routeoff".into()),
+                Some("height") => {
+                    if let Some(h) = w.next().and_then(|s| s.parse::<f64>().ok()) {
+                        late.push(format!("height_{h}"));
+                    }
+                }
                 Some("home") => {
                     homes += 1;
                     late.push(format!("home{homes}"));
@@ -709,11 +860,64 @@ impl GuideTest {
                         t.flags.push((id, w.next().map(|x| x != "0")));
                     }
                 }
+                Some("lift") => {
+                    let v: Vec<&str> = w.collect();
+                    let n: Vec<f32> = v.iter().skip(3).filter_map(|x| x.parse().ok()).collect();
+                    let id = |i: usize| v.get(i).and_then(|x| x.parse::<u32>().ok());
+                    if let (Some(label), Some(gate), Some(flag), &[a, b, c, d, e, f]) =
+                        (v.first(), id(1), id(2), &n[..])
+                    {
+                        let name = format!("lift_{label}");
+                        let (from, to) = ([a, b, c], [d, e, f]);
+                        let spec = LiftSpec {
+                            gate,
+                            flag,
+                            from,
+                            to,
+                        };
+                        t.lifts.push((name.clone(), spec));
+                        late.push(name);
+                    }
+                }
                 Some("fxdef") => {
                     if let (Some(id), Some(file)) =
                         (w.next().and_then(|x| x.parse().ok()), w.next())
                     {
                         t.defs.push((id, file.to_string()));
+                    }
+                }
+                #[cfg(feature = "ribbon-test")]
+                Some("still") => {
+                    if let Some(label) = w.next() {
+                        let name = format!("perf_{label}");
+                        let n = w.next().and_then(|n| n.parse().ok()).unwrap_or(600);
+                        t.stills.push((name.clone(), n));
+                        late.push(name);
+                    }
+                }
+                // A row of screenshots of what stands (the script).
+                Some("burst") => {
+                    if let Some(label) = w.next() {
+                        late.push(format!("burst_{label}"));
+                    }
+                }
+                #[cfg(feature = "ribbon-test")]
+                Some(word @ ("menu" | "off" | "on" | "die")) => {
+                    steps += 1;
+                    late.push(format!("cln{steps}_{word}"));
+                }
+                #[cfg(feature = "ribbon-test")]
+                Some("mode") => {
+                    if let Some(mode) = w.next() {
+                        steps += 1;
+                        late.push(format!("mode{steps}_{mode}"));
+                    }
+                }
+                #[cfg(feature = "ribbon-test")]
+                Some("warp") => {
+                    if let Some(grace) = w.next() {
+                        steps += 1;
+                        late.push(format!("warp{steps}_{grace}"));
                     }
                 }
                 Some("pause") => {
@@ -792,6 +996,7 @@ impl GuideTest {
             return false;
         };
         let route = NewRoute {
+            quest: String::new(),
             format: None,
             version: None,
             name: name.into(),
@@ -809,7 +1014,10 @@ impl GuideTest {
                     dungeon: None,
                     grace: None,
                     note: String::new(),
+                    items: Vec::new(),
                     death: false,
+                    travel: None,
+                    needs: String::new(),
                 })
                 .collect(),
         };
@@ -915,6 +1123,17 @@ impl GuideTest {
         }
         self.hold = PHASE_FRAMES;
         self.walk = None;
+        self.lift = self
+            .lifts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, s)| (*s, 0));
+        guide.depth_seen.clear();
+        if name.starts_with("burst_") {
+            self.hold = 2 * PHASE_FRAMES;
+        }
+        #[cfg(feature = "ribbon-test")]
+        self.ribbon_enter(hub, &name);
         self.view = self
             .views
             .iter()
@@ -923,6 +1142,10 @@ impl GuideTest {
         if name.starts_with("home") {
             self.go_home = true;
             self.hold = 120;
+        }
+        if let Some(h) = name.strip_prefix("height_").and_then(|m| m.parse().ok()) {
+            Self::set_settings(hub, |s| s.height_m = h);
+            self.hold = 180;
         }
         if let Some((hour, hold)) = name
             .strip_prefix("time")
@@ -1011,6 +1234,7 @@ impl GuideTest {
                     style,
                     brightness,
                     shape,
+                    path_ahead_m: spec.path_ahead_m,
                     ..Default::default()
                 }
             });
@@ -1027,6 +1251,10 @@ impl GuideTest {
             self.sfx(id);
         } else if let Some(asset) = name.strip_prefix("asset_") {
             self.asset(asset, player);
+        }
+        #[cfg(feature = "ribbon-test")]
+        if name.starts_with("mode") {
+            guide.ribbon_mode = name.split_once('_').and_then(|(_, m)| m.parse().ok());
         }
         match name.as_str() {
             "ahead" => {
@@ -1304,6 +1532,37 @@ impl GuideTest {
 
     /// One stop further on a walk, or its end: where to put the character
     /// (`None`: stay).
+    #[cfg(feature = "ribbon-test")]
+    fn ribbon_enter(&mut self, hub: &Hub, name: &str) {
+        if let Some((_, n)) = self.stills.iter().find(|(p, _)| p == name) {
+            self.hold = PHASE_FRAMES + n;
+        }
+        if let Some(grace) = name
+            .strip_prefix("warp")
+            .and_then(|n| n.split_once('_'))
+            .and_then(|(_, g)| g.parse().ok())
+        {
+            // Frames count only while the player is tracked, and again
+            // only a while after the loading screen.
+            crate::warp::request(grace, 0);
+            self.hold = 600;
+        }
+        if !name.starts_with("cln") {
+            return;
+        }
+        if name.ends_with("_menu") {
+            escape();
+            self.hold = 300;
+        } else if name.ends_with("_off") {
+            Self::set_settings(hub, |s| s.enabled = false);
+        } else if name.ends_with("_on") {
+            Self::set_settings(hub, |s| s.enabled = true);
+        } else if name.ends_with("_die") {
+            self.die = true;
+            self.hold = 900;
+        }
+    }
+
     fn walk_on(&mut self, hub: &Hub, position: &Position, player: &PlayerIns) -> Option<Move> {
         let w = self.walk.as_mut()?;
         let name = self.report.phase.clone();
@@ -1413,6 +1672,75 @@ impl GuideTest {
         })
     }
 
+    /// One frame of a lift phase: true once it is over.
+    fn lift_on(&mut self, hub: &Hub, position: &Position) -> (bool, Option<Move>) {
+        // A fresh run folder: the walking paths come first.
+        if hub.path_view().status.state == codex_core::server::MapState::Building {
+            return (false, None);
+        }
+        let Some((spec, frames)) = self.lift.as_mut() else {
+            return (true, None);
+        };
+        let (spec, frame) = (*spec, *frames);
+        *frames += 1;
+        // Flag 0: a way nothing closes, no flag to set.
+        let set = |on: bool| {
+            if spec.flag != 0
+                && let Ok(man) = unsafe { eldenring::cs::CSEventFlagMan::instance_mut() }
+            {
+                man.virtual_memory_flag.set_flag(spec.flag, on);
+            }
+        };
+        let name = self.report.phase.clone();
+        match frame {
+            0 => {
+                set(false);
+                let (Some(m), Some(g)) = (position.walking(), position.global) else {
+                    self.note(format!("{name}: not on a map"));
+                    return (true, None);
+                };
+                // A map pixel is a metre; north is up.
+                let [x, y, h] = spec.from;
+                let by = [x - m.x, h + 0.4 - g.y, m.y - y];
+                return (false, Some(Move { by, face: None }));
+            }
+            60 => {
+                let [x, y, h] = spec.to;
+                Self::seed_route(hub, position, &[[x, y]], Some(h), &name);
+            }
+            LIFT_FRAMES => {
+                let off = LiftRoute::now(hub, position);
+                self.note(format!("{name}: flag {} off: {off:?}", spec.flag));
+                self.report.lifts.push(LiftSeen {
+                    phase: name,
+                    gate: spec.gate,
+                    off,
+                    ..Default::default()
+                });
+                set(true);
+            }
+            f if f > LIFT_FRAMES => {
+                let now = LiftRoute::now(hub, position);
+                let over = f >= 2 * LIFT_FRAMES;
+                if let Some(seen) = self.report.lifts.last_mut() {
+                    let key = |r: &LiftRoute| (r.found, r.closed, r.inactive, r.length_m.round());
+                    if seen.changed_after.is_none() && key(&now) != key(&seen.off) {
+                        seen.changed_after = Some(f - LIFT_FRAMES);
+                    }
+                    if over {
+                        seen.on = now.clone();
+                    }
+                }
+                if over {
+                    self.note(format!("{name}: flag {} on: {now:?}", spec.flag));
+                    return (true, None);
+                }
+            }
+            _ => {}
+        }
+        (false, None)
+    }
+
     /// One frame; returns what to do with the character (to stand on the
     /// grace of `place`, or a stop further on a walk).
     pub fn frame(
@@ -1424,6 +1752,7 @@ impl GuideTest {
         guide: &mut Guide,
         frame_count: u64,
     ) -> Option<Move> {
+        guide.measure = !self.report.done;
         // On a map, or inside a small dungeon (the guide goes on there).
         if position.status != Status::Tracking || position.walking().is_none() {
             self.settled = 0;
@@ -1552,7 +1881,19 @@ impl GuideTest {
         let now = std::time::Instant::now();
         if let Some(last) = self.last_frame.replace(now) {
             let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            if !self.report.done && ms > 80. {
+                log(&format!(
+                    "guide test: {} frame {} took {ms:.1} ms, guide {:.2} ms, lights {:?}",
+                    self.report.phase,
+                    self.frames,
+                    guide.guide_us * 0.001,
+                    guide.grace_count()
+                ));
+            }
             self.times = (self.times.0 + ms, self.times.1 + 1, self.times.2.max(ms));
+            if !self.report.done {
+                self.frame_times.push(ms);
+            }
         }
         let havok = HavokPosition(havok[0], havok[1], havok[2], 0.0);
         if !self.rays_done {
@@ -1633,6 +1974,37 @@ impl GuideTest {
                     r.hud = guide.hud();
                     r.frame_ms = self.times.0 / self.times.1.max(1) as f32;
                     r.frame_ms_max = self.times.2;
+                    r.guide_us_mean += (guide.guide_us - r.guide_us_mean) / self.frames as f32;
+                    #[cfg(feature = "ribbon-test")]
+                    {
+                        // A `still` phase is timed only once it has
+                        // settled, past its screenshot.
+                        if r.name.starts_with("perf_") && self.frames == PHASE_FRAMES {
+                            self.frame_times.clear();
+                            self.guide_times.clear();
+                            self.times = (0.0, 0, 0.0);
+                        }
+                        self.guide_times.push(guide.guide_us);
+                        r.ribbon_m = guide.ribbon_m;
+                        r.ribbon_casts_max = r.ribbon_casts_max.max(guide.ribbon_casts);
+                    }
+                    r.flow_casts += guide.flow_casts;
+                    r.flow_casts_max = r.flow_casts_max.max(guide.flow_casts);
+                    r.flow_misses += guide.flow_misses;
+                    r.flow_spawns += guide.flow_spawns;
+                    if !guide.flow_trace.is_empty() {
+                        let _ = writeln!(
+                            self.flow_trace,
+                            "flow {} {} ms={:.3} guide_us={:.1} active={standing} held={held} spawns={} {}",
+                            r.name,
+                            self.frames,
+                            self.frame_times.last().copied().unwrap_or_default(),
+                            guide.guide_us,
+                            guide.flow_spawns,
+                            guide.flow_trace
+                        );
+                    }
+                    r.held_max = r.held_max.max(held);
                     r.grace_last = standing;
                     r.grace_max = r.grace_max.max(standing);
                     r.grace_fading = fading;
@@ -1649,9 +2021,24 @@ impl GuideTest {
                     && w.frames == STOP_SHOT_FRAMES
                 {
                     let target = hub.guide_frame().and_then(|f| f.target);
+                    let view = hub.path_view();
+                    let path = view.path.as_ref();
+                    let here = codex_core::navigate::Here::of(position);
                     let stop = WalkStop {
                         phase: self.report.phase.clone(),
                         stop: w.stop,
+                        waypoint: target.as_ref().map(|t| t.waypoint),
+                        searches: view.searches,
+                        plan_points: path.map_or(0, |p| p.points.len()),
+                        guide_points: target.as_ref().map_or(0, |t| t.path_local.len()),
+                        corner: target.as_ref().and_then(|t| t.path_corner),
+                        plan_off_m: path.zip(here).and_then(|(p, h)| {
+                            codex_core::navigate::cursor(&p.points, h.at, h.have_height)
+                                .map(|c| c.2)
+                        }),
+                        local: position.local,
+                        camera_forward: camera_forward(),
+                        flow_running: guide.flow_running(),
                         walked_m: w.walked,
                         to_go_m: target.as_deref().and_then(|t| t.distance_m),
                         path: target.as_deref().is_some_and(|t| t.path.is_some()),
@@ -1660,6 +2047,8 @@ impl GuideTest {
                         held,
                         rays: rays_now(),
                         drawn: guide.drawn,
+                        #[cfg(feature = "ribbon-test")]
+                        ribbon_m: guide.ribbon_m,
                         clock: self.clock(None),
                         level: guide.grace_level(),
                     };
@@ -1705,12 +2094,44 @@ impl GuideTest {
                         _ => {}
                     }
                 }
-                let over = match &self.walk {
-                    Some(w) => w.done,
-                    None => self.frames >= self.hold,
+                let mut lift_over = None;
+                if self.lift.is_some() {
+                    let (over, put) = self.lift_on(hub, position);
+                    walk_move = put.or(walk_move);
+                    lift_over = Some(over);
+                }
+                let over = match (&self.walk, lift_over) {
+                    (_, Some(over)) => over,
+                    (Some(w), _) => w.done,
+                    _ => self.frames >= self.hold,
                 };
                 if over && let Some(r) = self.report.phases.last_mut() {
+                    if !self.flow_trace.is_empty() {
+                        log(self.flow_trace.trim_end());
+                        self.flow_trace.clear();
+                    }
                     r.clock = clock_now();
+                    self.frame_times.sort_unstable_by(f32::total_cmp);
+                    let percentile = |p: usize| {
+                        let i = (self.frame_times.len() * p).div_ceil(100).saturating_sub(1);
+                        self.frame_times.get(i).copied().unwrap_or_default()
+                    };
+                    #[cfg(feature = "ribbon-test")]
+                    {
+                        self.guide_times.sort_unstable_by(f32::total_cmp);
+                        let guide_at = |p: usize| {
+                            let i = (self.guide_times.len() * p).div_ceil(100).saturating_sub(1);
+                            self.guide_times.get(i).copied().unwrap_or_default()
+                        };
+                        r.frame_ms_p50 = percentile(50);
+                        r.guide_us_p50 = guide_at(50);
+                        r.guide_us_p95 = guide_at(95);
+                        r.samples = self.guide_times.len();
+                        self.guide_times.clear();
+                    }
+                    r.frame_ms_p95 = percentile(95);
+                    r.frame_ms_p99 = percentile(99);
+                    self.frame_times.clear();
                 }
                 if over && self.phase + 1 < self.phases.len() {
                     self.phase += 1;

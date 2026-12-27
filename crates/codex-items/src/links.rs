@@ -63,6 +63,7 @@
 use std::collections::HashMap;
 
 use codex_core::coords::{BlockId, Layer, MapName, WorldMapper, map_px};
+use codex_core::fall::{GAP, JUMP, LEDGE};
 use codex_core::paths::{Link, LinkEnd, LinkKind};
 use codex_map::pathgraph::{Join, Layouts};
 
@@ -170,6 +171,22 @@ const fn step(from: [f32; 3], to: [f32; 3], two_way: bool) -> Join {
     Join::plain(MapName::Overworld, from, to, two_way)
 }
 
+/// A way that is no plain walk: `kind` as in [`Join::kind`], `via` what
+/// the player does there.
+const fn by(
+    kind: &'static str,
+    from: [f32; 3],
+    to: [f32; 3],
+    two_way: bool,
+    via: &'static str,
+) -> Join {
+    Join {
+        kind,
+        via,
+        ..Join::plain(MapName::Overworld, from, to, two_way)
+    }
+}
+
 /// Ways on foot inside one map that its navmesh leaves open: map pixel x,
 /// y and height of both ends. They become edges of the graph.
 pub const STEPS: &[Join] = &[
@@ -180,6 +197,85 @@ pub const STEPS: &[Join] = &[
     // The floor of Highroad Cave's pit and the slope that leads into it:
     // two meshes 2.7 m apart at the same height.
     step([4051.2, 6422.4, 101.7], [4048.6, 6421.9, 102.0], true),
+    // The Academy of Raya Lucaria (stage 71). The navmesh leaves out what
+    // is only jumped, and the ladders whose top has no ground within the
+    // passages' reach. "Clear": a body of 0.3 m by 1.8 m passes in the
+    // stock collision.
+    // From the courtyard behind the Red Wolf onto a fallen strut 2.7 m
+    // below its edge, up the strut, over the stairs' railing (1 to 1.6 m
+    // above the strut's end). Clear; walkthroughs name it as the way on.
+    // Nothing to stand on lies under it: at 409 m and 399 m are the two
+    // planes every dungeon has under its pits (hit filters 13 and 15,
+    // taken for the death camera and the kill plane).
+    by(
+        JUMP,
+        [1974.25, 4912.75, 422.5],
+        [1991.0, 4915.5, 425.0],
+        false,
+        "Drop onto the fallen strut below the edge, walk up it and jump over the railing onto the stairs. A miss is deadly.",
+    ),
+    // From the broken stairs by the graveyard's bridge down to the yard,
+    // 2.75 m (walked in the game).
+    by(
+        LEDGE,
+        [1869.25, 4856.0, 354.5],
+        [1868.5, 4859.25, 351.75],
+        false,
+        "Drop from the broken stairs into the yard.",
+    ),
+    // Over the parapet of the landing above the courtyard, 6.3 m down to
+    // the stairs outside. Clear from 1.2 m up; guides name it.
+    by(
+        JUMP,
+        [1911.5, 4935.75, 435.0],
+        [1908.75, 4935.0, 428.75],
+        false,
+        "Jump over the parapet onto the stairs below.",
+    ),
+    // The ladder 14001532 to the broken window of the Radagon Icon's
+    // room.
+    by(
+        "ladder",
+        [1979.75, 5008.25, 420.25],
+        [1980.5, 5013.25, 435.25],
+        true,
+        "",
+    ),
+    // The hole in the broken floor above the Graven-School Talisman,
+    // 12 m. Guides name it.
+    by(
+        LEDGE,
+        [1926.75, 5011.0, 422.0],
+        [1923.5, 5011.0, 410.0],
+        false,
+        "Drop through the hole in the floor.",
+    ),
+    // The ladder 14001542 above the tower's lift (Terra Magica).
+    by(
+        "ladder",
+        [1866.25, 4897.0, 587.25],
+        [1863.5, 4896.0, 595.25],
+        true,
+        "",
+    ),
+    // Between two roofs 4.5 m apart at one height. Clear, but no source
+    // names it: the route stops there. The same planes lie 24 m below.
+    by(
+        GAP,
+        [1755.75, 4968.0, 425.25],
+        [1760.25, 4968.75, 425.5],
+        false,
+        "The next roof is across the gap. A miss is deadly.",
+    ),
+    // The ladder 14001538 from the cage's foot through the hole in the
+    // floor above, 45 m (Full Moon Crossbow).
+    by(
+        "ladder",
+        [1797.5, 4996.25, 410.75],
+        [1801.25, 4991.25, 455.75],
+        true,
+        "",
+    ),
 ];
 
 /// Warps the events do not start from an action button: the asset the
@@ -193,6 +289,7 @@ pub const HAND_WARPS: &[Warp] = &[
         block: (60, 49, 53),
         point: 1049532500,
         ride: true,
+        waits: None,
     },
 ];
 
@@ -221,6 +318,166 @@ pub const NEEDS: &[(u32, &str)] = &[
     (12031500, "Fia's Champions defeated"),
 ];
 
+/// What opens some connections in the player's world (stage 57b), by the
+/// entity id of the asset the player uses: key items held (all of them),
+/// or flags (any one on). Checked by hand against the scripts: the Grand
+/// Lifts' `common` event 930 checks both medallion halves (`3:4`) each
+/// time before the ride; Raya Lucaria's seals check the key (stage 57's
+/// notes); the lift under the Church District's water is taken once
+/// `m21_00_00_00` event 21002500 has drained it (flag 21000500). The
+/// ones a key opens for good (the Imbued Sword Key is used up) or a quest
+/// step opens need separate activation evidence.
+pub const LINK_GATES: &[(u32, &[u32], &[u32], &str)] = &[
+    // m60_33_47 event 1033472610 checks goods 8186, sets this
+    // flag and consumes the key. The waygate reads the same flag.
+    (
+        1033471610,
+        &[8186],
+        &[1033470610],
+        "Activate the Four Belfries waygate with an Imbued Sword Key",
+    ),
+    (
+        1038501500,
+        &[8105, 8106],
+        &[],
+        "The Grand Lift of Dectus: needs both halves of the Dectus Medallion",
+    ),
+    (
+        1038501502,
+        &[8105, 8106],
+        &[],
+        "The Grand Lift of Dectus: needs both halves of the Dectus Medallion",
+    ),
+    (
+        1049531500,
+        &[8107],
+        &[],
+        "The Grand Lift of Rold: needs the Rold Medallion",
+    ),
+    (
+        1049531502,
+        &[8107],
+        &[],
+        "The Grand Lift of Rold: needs the Rold Medallion",
+    ),
+    (
+        1049531506,
+        &[8175, 8176],
+        &[],
+        "The Grand Lift of Rold's hidden stop: needs both halves of the Haligtree Secret Medallion",
+    ),
+    (
+        1035451600,
+        &[8109],
+        &[],
+        "Raya Lucaria's seal: needs an Academy Glintstone Key",
+    ),
+    (
+        1035461600,
+        &[8109],
+        &[],
+        "Raya Lucaria's seal: needs an Academy Glintstone Key",
+    ),
+    (
+        1035461601,
+        &[8109],
+        &[],
+        "Raya Lucaria's seal: needs an Academy Glintstone Key",
+    ),
+    (
+        1036471600,
+        &[8109],
+        &[],
+        "Raya Lucaria's seal: needs an Academy Glintstone Key",
+    ),
+    (
+        34111150,
+        &[8111],
+        &[],
+        "The Carian Study Hall: needs the Carian Inverted Statue",
+    ),
+    (
+        21001526,
+        &[],
+        &[21000500],
+        "The lift down to the Tree-Worship Passage stands under water until the Church District is drained (the lever on its walls south of the cathedral)",
+    ),
+];
+
+/// Ways listed by hand that wait for a boss (stage 57b): the [`DESCENTS`]
+/// entry of this need, the gate's id, the boss's defeat flag, where the
+/// boss stands (map pixel, for naming it on the page) and what the way is.
+/// The crater of the fallen star: Starscourge Radahn's defeat flag, as
+/// his own block (m60_52_38_00) and `common`'s great-boss events read it;
+/// the star falls right after the fight.
+pub const BOSS_WAYS: &[(&str, u32, u32, [f32; 3], &str)] = &[(
+    "Starscourge Radahn defeated (the fallen star opens the crater)",
+    1252380801,
+    1252380800,
+    [6222.3, 6805.7, 34.6],
+    "The crater of the fallen star",
+)];
+
+/// Gives the connections of [`LINK_GATES`] and [`BOSS_WAYS`] their gate.
+pub fn gate_links(links: &mut [Link]) {
+    use codex_core::ways::{Gate, GateKind};
+    for l in links.iter_mut() {
+        if let Some(&(_, id, flag, boss, text)) = BOSS_WAYS
+            .iter()
+            .find(|b| l.entity == 0 && l.needs.as_deref() == Some(b.0))
+        {
+            l.gate = Some(Gate {
+                every: false,
+                unless: Vec::new(),
+                during: Vec::new(),
+                id,
+                kind: GateKind::Boss,
+                flags: vec![flag],
+                item: None,
+                also: Vec::new(),
+                at: l.from.at,
+                front: None,
+                lever: None,
+                boss: Some(boss),
+                area: None,
+                text: format!("{text}: open once its boss is beaten"),
+                source: "links::BOSS_WAYS".into(),
+                hand: true,
+                free: false,
+                lift: None,
+            });
+            continue;
+        }
+        let Some(&(id, items, flags, text)) = LINK_GATES.iter().find(|g| g.0 == l.entity) else {
+            continue;
+        };
+        l.gate = Some(Gate {
+            every: false,
+            unless: Vec::new(),
+            during: Vec::new(),
+            id,
+            kind: if items.is_empty() {
+                GateKind::Event
+            } else {
+                GateKind::Key
+            },
+            flags: flags.to_vec(),
+            item: items.first().copied(),
+            also: items.iter().skip(1).copied().collect(),
+            at: l.from.at,
+            front: None,
+            lever: None,
+            boss: None,
+            area: None,
+            text: text.into(),
+            source: format!("links::LINK_GATES (asset {id})"),
+            hand: true,
+            free: false,
+            lift: None,
+        });
+    }
+}
+
 /// A warp the player starts at an asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Warp {
@@ -232,7 +489,14 @@ pub struct Warp {
     pub point: i32,
     /// With a cutscene: a coffin's ride.
     pub ride: bool,
+    /// The flag a sending gate waits for, 0 when it waits for none (stage
+    /// 67); `None` for an event whose lock was not read.
+    pub waits: Option<u32>,
 }
+
+/// The common events of the sending gates, and which of their arguments
+/// is the flag the gate waits for before it shows and takes a press.
+const GATE_WAITS: [(u32, usize); 2] = [(90005605, 7), (90005646, 0)];
 
 /// The warp of an event started with `args`, if it waits for an action
 /// button and then warps.
@@ -269,6 +533,7 @@ fn warp_of(e: &Event, args: &[u8]) -> Option<Warp> {
         block,
         point,
         ride,
+        waits: None,
     })
 }
 
@@ -278,29 +543,61 @@ fn has_warp(e: &Event) -> bool {
         .any(|i| i.is(2003, 14) || i.is(2002, 11))
 }
 
+/// The lock of a sending gate, as far as its event tells. One whose place
+/// asks for something (`needs`) keeps that text: the gate itself has no
+/// lock there, the way to it has.
+pub(crate) fn warp_gate(
+    w: &Warp,
+    kind: LinkKind,
+    at: LinkEnd,
+    needs: Option<&str>,
+) -> Option<codex_core::ways::Gate> {
+    let flag = w.waits?;
+    if kind != LinkKind::Portal || needs.is_some() {
+        return None;
+    }
+    let mut g = codex_core::ways::Gate::transition(
+        codex_core::ways::GateKind::Event,
+        w.button as u32,
+        at.at,
+        format!("sending gate {}, waits for flag {flag}", w.button),
+    );
+    if flag == 0 {
+        g.free = true;
+    } else {
+        g.flags = vec![flag];
+        g.text = "This sending gate is not active yet.".into();
+    }
+    Some(g)
+}
+
 /// Every warp the scripts start: the events of `script` and of
 /// `common_func` that it starts (`2000:0`, `2000:6`) with their
 /// arguments.
 pub fn warps_of(script: &Emevd, common: Option<&Emevd>) -> Vec<Warp> {
     let mut out = Vec::new();
-    for e in &script.events {
-        for i in &e.instructions {
-            let target = if i.is(2000, 0) {
-                Some(script)
-            } else if i.is(2000, 6) {
-                common
-            } else {
-                None
-            };
-            let Some(t) = target.and_then(|s| s.get(arg_i32(&i.args, 4) as u32 as u64)) else {
-                continue;
-            };
-            if !has_warp(t) {
-                continue;
-            }
-            if let Some(w) = warp_of(t, i.args.get(8..).unwrap_or(&[]))
-                && !out.contains(&w)
-            {
+    for i in crate::gates::initializers(script) {
+        let target = if i.is(2000, 0) {
+            Some(script)
+        } else if i.is(2000, 6) {
+            common
+        } else {
+            None
+        };
+        let Some(t) = target.and_then(|s| s.get(arg_i32(&i.args, 4) as u32 as u64)) else {
+            continue;
+        };
+        if !has_warp(t) {
+            continue;
+        }
+        let args = i.args.get(8..).unwrap_or(&[]);
+        if let Some(mut w) = warp_of(t, args) {
+            w.waits = GATE_WAITS
+                .iter()
+                .find(|g| i.is(2000, 6) && g.0 == arg_i32(&i.args, 4) as u32)
+                .filter(|g| args.len() >= 4 * (g.1 + 1))
+                .and_then(|g| u32::try_from(arg_i32(args, 4 * g.1)).ok());
+            if !out.contains(&w) {
                 out.push(w);
             }
         }
@@ -316,6 +613,9 @@ pub struct Found {
     levers: Vec<(bool, u32, LinkEnd)>,
     /// Entity id to its place, for the ids asked for.
     pub(crate) entities: HashMap<i32, LinkEnd>,
+    /// The same for the small dungeons, which have no place on the maps
+    /// of their own: under the grid they belong to (stage 67).
+    pub(crate) inside: HashMap<i32, LinkEnd>,
     /// The model of each asset asked for.
     pub(crate) models: HashMap<i32, String>,
 }
@@ -347,6 +647,16 @@ impl Found {
         };
         if (block.area(), block.block()) == ROUNDTABLE {
             return;
+        }
+        let parts = layout.parts.iter().map(|p| (p.entity, p.pos));
+        let regions = layout.regions.iter().map(|r| (r.entity, r.pos));
+        for (entity, pos) in parts.chain(regions) {
+            if entity > 0
+                && wanted(entity)
+                && let Some(at) = crate::inside::place(block, pos, mapper)
+            {
+                self.inside.entry(entity).or_insert(at);
+            }
         }
         for p in layout.parts.iter().filter(|p| p.entity > 0) {
             let asset = p.kind == msb::PART_ASSET;
@@ -448,9 +758,11 @@ impl Found {
                     from: top.2,
                     to: bottom.2,
                     two_way: true,
+                    gate: None,
                     needs: needs(top.1),
                     entity: top.1,
                     name: None,
+                    doubtful: false,
                 });
             }
         }
@@ -484,10 +796,14 @@ impl Found {
                 from: *from,
                 to: *to,
                 two_way: false,
+                gate: None,
                 needs: needs(w.button as u32),
                 entity: w.button as u32,
                 name: None,
+                doubtful: false,
             };
+            let gate = warp_gate(w, link.kind, link.from, link.needs.as_deref());
+            let link = Link { gate, ..link };
             if !out.contains(&link) {
                 out.push(link);
             }
@@ -504,9 +820,11 @@ impl Found {
                     at: d.to.1,
                 },
                 two_way: d.two_way,
+                gate: None,
                 needs: d.needs.map(str::to_string),
                 entity: 0,
                 name: None,
+                doubtful: false,
             });
         }
         // The regions' ways (stage 23a), listed by hand too.
@@ -522,13 +840,52 @@ impl Found {
     }
 }
 
+/// A shared upper control can occur in two overlapping layouts. At
+/// Siofra Well the lower lever with the smallest Z belongs to a script
+/// whose lower stop is absent. Resolve the duplicate by the two named
+/// stops, never by widening the graph's floor tolerance.
+fn resolve_well(link: &mut Link, calls: &crate::shadow::Calls, found: &Found) -> bool {
+    if link.kind != LinkKind::Lift || link.from.map == link.to.map {
+        return true;
+    }
+    let matching = calls
+        .controls
+        .iter()
+        .filter(|c| c.upper as u32 == link.entity);
+    if matching.clone().nth(1).is_none() {
+        return true;
+    }
+    let near = |a: LinkEnd, b: LinkEnd, height: f32| {
+        a.map == b.map
+            && (a.at[2] - b.at[2]).abs() < height
+            && (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]) <= LIFT_PAIR_M
+    };
+    let mut candidates = matching.filter_map(|c| {
+        let lower = *found.entities.get(&c.lower)?;
+        let top = *found.entities.get(&c.stops[0])?;
+        let bottom = *found.entities.get(&c.stops[1])?;
+        (found.entities.get(&c.upper) == Some(&link.from)
+            && near(lower, link.to, LIFT_FLOOR_M)
+            && near(top, link.from, LIFT_FLOOR_SMALL_M)
+            && near(bottom, lower, LIFT_FLOOR_SMALL_M))
+        .then_some(lower)
+    });
+    let Some(lower) = candidates.next() else {
+        return false;
+    };
+    if candidates.next().is_some() {
+        return false;
+    }
+    link.to = lower;
+    true
+}
+
 /// The lifts of the overworld's and the underground's maps that the
 /// shared lift events name ([`crate::shadow::Calls`]: the platform's
 /// stops, by the regions the script gives it), stage 50b: the castles',
 /// the academy's, Farum Azula's, the Haligtree's and Volcano Manor's lifts
-/// have levers and platforms of models of their own. A lift that one of
-/// `have` (the lifts grouped by their levers) already stops at is left
-/// out: it is the same lift.
+/// have levers and platforms of models of their own. Require the
+/// same entity and the same pair of stops, respecting direction.
 pub fn event_lifts(calls: &crate::shadow::Calls, found: &Found, have: &[Link]) -> Vec<Link> {
     let near = |a: &LinkEnd, b: &LinkEnd| {
         a.map == b.map
@@ -547,11 +904,11 @@ pub fn event_lifts(calls: &crate::shadow::Calls, found: &Found, have: &[Link]) -
         let known = have
             .iter()
             .chain(&out)
-            .filter(|l| l.kind == LinkKind::Lift)
+            .filter(|l| l.kind == LinkKind::Lift && l.entity == used as u32)
             .any(|l| {
-                [l.from, l.to]
-                    .iter()
-                    .any(|e| near(e, &from) || near(e, &to))
+                l.two_way
+                    && ((near(&l.from, &from) && near(&l.to, &to))
+                        || (near(&l.from, &to) && near(&l.to, &from)))
             });
         if known {
             continue;
@@ -561,6 +918,7 @@ pub fn event_lifts(calls: &crate::shadow::Calls, found: &Found, have: &[Link]) -
             from,
             to,
             two_way: true,
+            gate: None,
             needs: NEEDS
                 .iter()
                 .chain(crate::regions::NEEDS)
@@ -568,6 +926,7 @@ pub fn event_lifts(calls: &crate::shadow::Calls, found: &Found, have: &[Link]) -
                 .map(|n| n.1.to_string()),
             entity: used as u32,
             name: None,
+            doubtful: false,
         });
     }
     out
@@ -616,11 +975,24 @@ pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Layouts> {
     let mut out = Layouts::default();
     src.each_msb(&mut |_, _, block, bytes| {
         if let Ok(layout) = bytes.and_then(|b| msb::parse(&b)) {
+            let first = out.passages.len();
             out.passages
                 .extend(passages::of_block_with(block, &layout, mapper, &ladders));
             out.passages.extend(crate::shadow::passages_of_block(
-                block, &layout, mapper, &shadow,
+                block, &layout, mapper, &shadow, &ladders,
             ));
+            for p in &mut out.passages[first..] {
+                if p.kind == codex_map::pathgraph::PassageKind::Door && p.entity != 0 {
+                    p.activation_flag = layout
+                        .objacts
+                        .iter()
+                        .find_map(|o| {
+                            let asset = layout.parts.get(usize::try_from(o.part).ok()?)?;
+                            (o.flag > 0 && asset.entity as u32 == p.entity).then_some(o.flag as u32)
+                        })
+                        .or(p.activation_flag);
+                }
+            }
             found.add_block(block, &layout, mapper, &|e| wanted.contains(&e));
             inside.add_block(block, &layout, mapper);
             springs.add_block(block, &layout, mapper);
@@ -630,12 +1002,118 @@ pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Layouts> {
     // the graphs (where a jump lands is not in the files).
     out.springs = springs.springs();
     out.links = found.links(&warps);
+    out.links.retain_mut(|l| resolve_well(l, &shadow, &found));
     // The small dungeons' own lifts, after the maps' connections.
     out.links.extend(inside.links());
     out.links
         .extend(crate::shadow::links(&shadow, &warps, &found));
     let lifts = event_lifts(&shadow, &found, &out.links);
     out.links.extend(lifts);
+    gate_links(&mut out.links);
+    for p in &mut out.passages {
+        use codex_map::pathgraph::PassageKind;
+        if p.kind != PassageKind::Door {
+            p.activation_flag = shadow.activation_flags.get(&(p.entity as i32)).copied();
+        }
+        // A ladder no script lets down simply stands there (stage 67).
+        if matches!(p.kind, PassageKind::Ladder | PassageKind::ScriptLadder) {
+            p.free = p.entity != 0 && !shadow.ladders.contains(&(p.entity as i32));
+        }
+    }
+    for c in &shadow.controls {
+        let end = |id| found.entities.get(&id).or_else(|| found.inside.get(&id));
+        let point = |id| end(id).map(|end| end.at);
+        let lift = codex_core::ways::actions::Lift {
+            platform: c.platform as u32,
+            position: c.position,
+            moving: c.moving,
+            // A plate lift's stops, where its call region has no place.
+            upper: point(c.upper).or_else(|| c.plate.then(|| point(c.stops[0]))?),
+            lower: point(c.lower).or_else(|| c.plate.then(|| point(c.stops[1]))?),
+            activation: shadow.activation(c),
+            plate: c.plate,
+            step_off: None,
+        };
+        let source = format!("{} platform {}, stops {:?}", c.event, c.platform, c.stops);
+        // The lift's own edges of a graph take the record by platform,
+        // whether a connection was found for it or not.
+        if let Some(top) = end(c.upper).or_else(|| end(c.stops[0])) {
+            let mut g = codex_core::ways::Gate::transition(
+                codex_core::ways::GateKind::Lift,
+                c.used as u32,
+                top.at,
+                source.clone(),
+            );
+            g.lift = Some(Box::new(lift.clone()));
+            out.lifts.push((top.map, g));
+        }
+        for link in out
+            .links
+            .iter_mut()
+            .filter(|l| l.kind == LinkKind::Lift && l.entity == c.used as u32)
+        {
+            // A well's top region may belong to the underground
+            // layout even with the lever on the surface. Its XYZ uses
+            // the shared grid. Keep the original call signal there.
+            // Leyndell's lifts name no stops: there the levers decide.
+            let stops = c.stops.map(point);
+            if c.stops != [0; 2] && stops.contains(&None) {
+                continue;
+            }
+            let near = |p: [f32; 3], q: [f32; 3]| {
+                (p[2] - q[2]).abs() <= LIFT_FLOOR_SMALL_M
+                    && (p[0] - q[0]).hypot(p[1] - q[1]) <= LIFT_PAIR_M
+            };
+            // A small dungeon's ends are the levers themselves.
+            let at = |stop: Option<[f32; 3]>, lever: Option<[f32; 3]>, q| {
+                stop.into_iter().chain(lever).any(|p| near(p, q))
+            };
+            if !at(stops[0], lift.upper, link.from.at) || !at(stops[1], lift.lower, link.to.at) {
+                continue;
+            }
+            let g = link.gate.get_or_insert_with(|| {
+                codex_core::ways::Gate::transition(
+                    codex_core::ways::GateKind::Lift,
+                    link.entity,
+                    link.from.at,
+                    source.clone(),
+                )
+            });
+            g.lift = Some(Box::new(lift.clone()));
+        }
+    }
+    for &(entity, a, b) in &shadow.lifts {
+        if !out
+            .links
+            .iter()
+            .any(|l| l.kind == LinkKind::Lift && l.entity == entity as u32)
+        {
+            out.unplaced.push(format!(
+                "lift {entity} stops {a}/{b}: missing stop region or no shared map placement"
+            ));
+        }
+    }
+    for w in &warps {
+        if !out
+            .links
+            .iter()
+            .any(|l| l.entity == w.button as u32 && found.entities.get(&w.point) == Some(&l.to))
+        {
+            out.unplaced.push(format!(
+                "warp {} arrival {}: {}",
+                w.button,
+                w.point,
+                if !found.entities.contains_key(&w.button) {
+                    "no mapped button"
+                } else if !found.entities.contains_key(&w.point) {
+                    "no mapped destination"
+                } else {
+                    "excluded instance or unsupported map pair"
+                }
+            ));
+        }
+    }
+    codex_core::ways::actions::deduplicate(&mut out.links);
     // The open world's castles and ruins: their meshes get the dungeons'
     // gap rules (stage 50e).
     out.areas = crate::legacy_areas::OPEN_CASTLES
@@ -647,6 +1125,7 @@ pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Layouts> {
         .iter()
         .chain(crate::regions::STEPS)
         .chain(crate::shadow::STEPS)
+        .chain(crate::found_ways::WAYS)
         .copied()
         .chain(crate::dungeon_ways::WAYS.iter().map(|w| w.join()))
         .collect();
@@ -736,6 +1215,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn steps_listed_by_hand_are_sound() {
+        for s in STEPS {
+            let depth = s.from[2] - s.to[2];
+            match s.kind {
+                // Said to be checked: never one that hurts, and with the
+                // words for the player.
+                JUMP | LEDGE | GAP => {
+                    assert!(!s.two_way && s.via.ends_with('.'), "{s:?}");
+                    assert!(depth < codex_core::fall::HURTS_FROM_M, "{s:?}");
+                    assert!(s.kind != LEDGE || depth > 0.0, "{s:?}");
+                    // The guide's warning sign goes by these very words.
+                    assert_eq!(
+                        s.via.contains("deadly"),
+                        s.via.ends_with(codex_core::fall::MISS_KILLS)
+                    );
+                }
+                "ladder" => assert!(s.two_way && depth < 0.0, "{s:?}"),
+                kind => assert!(kind.is_empty(), "{s:?}"),
+            }
+        }
+    }
+
+    /// Every jump and ladder listed by hand finds ground at both ends in
+    /// the built graph and is an edge there. (The older plain steps snap
+    /// farther; the build lists those that join nothing.)
+    #[test]
+    #[ignore = "requires the rebuilt graphs in CODEX_ACADEMY_PATHS"]
+    fn steps_listed_by_hand_are_in_the_graph() {
+        let dir = std::path::PathBuf::from(std::env::var_os("CODEX_ACADEMY_PATHS").unwrap());
+        let g = std::fs::read(dir.join("overworld.bin")).unwrap();
+        let g = codex_core::paths::Graph::from_bytes(&g).unwrap();
+        for s in STEPS.iter().filter(|s| !s.kind.is_empty()) {
+            let off = codex_map::pathgraph::JOIN_OFF_M;
+            let end = |p| {
+                g.node_near(p, off, 1.0)
+                    .unwrap_or_else(|| panic!("no ground: {s:?}"))
+            };
+            let (a, b) = (end(s.from), end(s.to));
+            assert!(g.edges(a).contains(&b), "{s:?}");
+            assert!(!s.two_way || g.edges(b).contains(&a), "{s:?}");
+        }
+    }
+
+    #[test]
     fn warps_come_from_the_events_a_script_starts() {
         let common = script(&[gate_event(90005605)]);
         let mut start = i32s(&[0, 90005605u32 as i32, 1047561500]);
@@ -786,18 +1309,60 @@ pub(crate) mod tests {
                     button: 1047561500,
                     block: (12, 5, 0),
                     point: 12052020,
-                    ride: false
+                    ride: false,
+                    waits: None,
                 },
                 Warp {
                     button: 12021502,
                     block: (12, 3, 0),
                     point: 12032502,
-                    ride: true
+                    ride: true,
+                    waits: None,
                 },
             ]
         );
         // Without the shared events only the block's own.
         assert_eq!(warps_of(&s, None).len(), 1);
+    }
+
+    #[test]
+    fn a_sending_gate_says_what_it_waits_for() {
+        let common = script(&[gate_event(90005605), gate_event(90005646), gate_event(7)]);
+        let call = |event: u32, args: &[i32]| {
+            let mut a = i32s(&[0, event as i32, 77]);
+            a.extend_from_slice(&[12, 5, 0, 0]);
+            a.extend_from_slice(&i32s(args));
+            let s = script(&[(0, vec![(2000, 6, a)], vec![])]);
+            warps_of(&s, Some(&common))[0].waits
+        };
+        // The eighth argument of the one event, the first of the other.
+        assert_eq!(call(90005605, &[5, 1, 2, 3, 4, 0, 0]), Some(0));
+        assert_eq!(call(90005605, &[5, 1, 2, 3, 4, 9410, 0]), Some(9410));
+        assert_eq!(call(90005646, &[5]), Some(77));
+        // Too short a call, and an event nobody read: nothing is claimed.
+        assert_eq!(call(90005605, &[5, 1]), None);
+        assert_eq!(call(7, &[5, 1, 2, 3, 4, 9410, 0]), None);
+
+        let at = LinkEnd {
+            map: MapName::Overworld,
+            at: [1., 2., 3.],
+        };
+        let warp = |waits| Warp {
+            button: 77,
+            block: (12, 5, 0),
+            point: 5,
+            ride: false,
+            waits,
+        };
+        let gate = |waits, needs| warp_gate(&warp(waits), LinkKind::Portal, at, needs);
+        assert!(gate(Some(0), None).unwrap().free);
+        let g = gate(Some(9410), None).unwrap();
+        assert!(!g.free && g.flags == [9410] && !g.text.is_empty());
+        // No lock of its own, but its place asks for something; a warp
+        // whose event was not read; a coffin.
+        assert!(gate(Some(0), Some("a quest")).is_none());
+        assert!(gate(None, None).is_none());
+        assert!(warp_gate(&warp(Some(0)), LinkKind::Coffin, at, None).is_none());
     }
 
     fn part(name: &str, entity: i32, pos: [f32; 3]) -> msb::Part {
@@ -828,6 +1393,7 @@ pub(crate) mod tests {
                 block: (12, 2, 0),
                 point: 12022210,
                 ride: false,
+                waits: None,
             },
             // A gate between two places of the surface.
             Warp {
@@ -835,6 +1401,7 @@ pub(crate) mod tests {
                 block: (60, 45, 37),
                 point: 1045372600,
                 ride: false,
+                waits: None,
             },
             // An evergaol: into its own copy of the place, left out.
             Warp {
@@ -842,6 +1409,7 @@ pub(crate) mod tests {
                 block: (60, 45, 37),
                 point: 1045372600,
                 ride: false,
+                waits: None,
             },
             // A grand lift: a warp with a cutscene, straight up.
             Warp {
@@ -849,6 +1417,7 @@ pub(crate) mod tests {
                 block: (60, 45, 37),
                 point: 1045372500,
                 ride: true,
+                waits: None,
             },
             // Into the Roundtable Hold: left out.
             Warp {
@@ -856,6 +1425,7 @@ pub(crate) mod tests {
                 block: (11, 10, 0),
                 point: 1045372600,
                 ride: false,
+                waits: None,
             },
             // A coffin below; its point is a part, not a region.
             Warp {
@@ -863,6 +1433,7 @@ pub(crate) mod tests {
                 block: (12, 2, 0),
                 point: 12022502,
                 ride: true,
+                waits: None,
             },
             // A point no layout places: left out.
             Warp {
@@ -870,6 +1441,7 @@ pub(crate) mod tests {
                 block: (12, 2, 0),
                 point: 1,
                 ride: false,
+                waits: None,
             },
         ];
         let wanted: Vec<i32> = warps.iter().flat_map(|w| [w.button, w.point]).collect();
@@ -1007,6 +1579,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_well_lever_with_both_matching_stops_can_be_used() {
+        let upper = LinkEnd {
+            map: MapName::Overworld,
+            at: [10., 20., 27.],
+        };
+        let lower = |h| LinkEnd {
+            map: MapName::Underground,
+            at: [15., 20., h],
+        };
+        let mut found = Found::default();
+        found.entities.extend([
+            (1, upper),
+            (2, lower(-492.)),
+            (3, lower(-481.)),
+            (4, upper),
+            (6, lower(-482.)),
+        ]);
+        let mut calls = crate::shadow::Calls::default();
+        for (lower, stop) in [(2, 5), (3, 6)] {
+            calls.controls.push(crate::shadow::LiftCall {
+                event: crate::shadow::LIFT,
+                used: 1,
+                plate: false,
+                upper: 1,
+                lower,
+                stops: [4, stop],
+                platform: lower + 10,
+                position: 17,
+                moving: 18,
+                activation: 0,
+            });
+        }
+        let mut link = Link {
+            kind: LinkKind::Lift,
+            entity: 1,
+            from: upper,
+            to: lower(-492.),
+            two_way: true,
+            gate: None,
+            name: None,
+            needs: None,
+            doubtful: false,
+        };
+        assert!(resolve_well(&mut link, &calls, &found));
+        assert_eq!(link.to, lower(-481.));
+        calls.controls.reverse();
+        found.entities.insert(5, lower(-492.));
+        assert!(!resolve_well(&mut link, &calls, &found));
+        found.entities.remove(&5);
+        found.entities.get_mut(&6).unwrap().map = MapName::Overworld;
+        assert!(!resolve_well(&mut link, &calls, &found));
+        found.entities.insert(6, lower(-472.));
+        assert!(!resolve_well(&mut link, &calls, &found));
+    }
+
+    #[test]
     fn the_shared_lift_events_lifts_join_the_base_games_floors() {
         let end = |map, at| LinkEnd { map, at };
         let o = MapName::Overworld;
@@ -1038,14 +1666,33 @@ pub(crate) mod tests {
             from: end(MapName::Underground, [2572.5, 4724.5, 97.2]),
             to: end(MapName::Underground, [2559.8, 4728.7, 67.1]),
             two_way: true,
+            gate: None,
             needs: None,
             entity: 12011511,
             name: None,
+            doubtful: false,
         };
-        let l = event_lifts(&calls, &found, &[well]);
+        let l = event_lifts(&calls, &found, std::slice::from_ref(&well));
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].entity, 14001516);
         assert_eq!((l[0].from.at[2], l[0].to.at[2]), (463.8, 440.2));
         assert!(l[0].two_way && l[0].kind == LinkKind::Lift);
+        let mut more = calls;
+        more.lifts.extend([
+            (12011511, 12012511, 12012513),
+            (12011512, 12012511, 12012512),
+            (12011511, 12012512, 12012511),
+        ]);
+        found
+            .entities
+            .insert(12012513, end(MapName::Underground, [2566.2, 4726.6, 27.0]));
+        let links = event_lifts(&more, &found, &[well]);
+        assert_eq!(links.len(), 3);
+        assert!(
+            links
+                .iter()
+                .any(|l| l.entity == 12011511 && l.to.at[2] == 27.)
+        );
+        assert!(links.iter().any(|l| l.entity == 12011512));
     }
 }
