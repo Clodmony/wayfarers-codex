@@ -41,6 +41,10 @@ game tests use (flag files, key presses, warps) sits behind codex-dll's
 build does not contain it. `scripts/check-release.py` refuses a zip with test
 code in it, and `scripts/no-test-code.sh` checks that it does.
 
+`scripts/build-release.sh <tag> <folder>` builds the zip we publish: in a
+container (docker or podman) with a fixed compiler, linker and C library, so
+GitHub's release build and yours hold the same files.
+
 `scripts/package.sh` builds the release zip from the committed source
 (`git archive HEAD`, so commit first), the same way every time: local paths
 are remapped out of the DLL, the zip entries are sorted and dated to the

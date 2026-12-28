@@ -1,52 +1,56 @@
-# A `v*` tag builds the release zip with scripts/package.sh and attaches
-# it and its checksum to a draft GitHub Release, for the maintainer to
-# check and publish.
+# A `v*` tag builds the release zip and attaches it and its checksum to a
+# draft GitHub Release, for the maintainer to check and publish. Started by
+# hand with a tag, it builds that tag again and renews its draft (never a
+# published release). scripts/build-release.sh builds with fixed tools, so the
+# zip holds the same files as one built with it anywhere else.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag whose draft release to build again, such as v0.5.7"
+        required: true
 
 permissions:
   contents: write
 
 env:
-  RUST_TOOLCHAIN: "1.100.1"
-  WIN: x86_64-pc-windows-gnu
-  # package.sh's scratch folder: package-src, package-target, dist.
-  CODEX_SCRATCH: ${{ github.workspace }}/../scratch
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
-      - name: Toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$WIN"
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: MinGW (linker and windres for the Windows target)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+        with:
+          fetch-depth: 0
 
       - name: The tag matches the version
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml version $v"; exit 1; }
+          v=$(git show "refs/tags/$TAG:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          [ "v$v" = "$TAG" ] || { echo "tag $TAG, Cargo.toml version $v"; exit 1; }
           echo "VERSION=$v" >> "$GITHUB_ENV"
 
       - name: Build the zip
-        run: scripts/package.sh
+        run: scripts/build-release.sh "refs/tags/$TAG" "$RUNNER_TEMP/dist"
 
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          d="$CODEX_SCRATCH/dist"
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "Wayfarer’s Codex $VERSION" \
-            --notes "Wayfarer’s Codex $VERSION. Installation: see README.md. Check a download with its .sha256 file." \
-            "$d/wayfarers-codex-$VERSION.zip" "$d/wayfarers-codex-$VERSION.zip.sha256"
+          d="$RUNNER_TEMP/dist"
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case $draft in
+            none)
+              gh release create "$TAG" --draft --verify-tag \
+                --title "Wayfarer’s Codex $VERSION" \
+                --notes "Wayfarer’s Codex $VERSION. Installation: see README.md. Check a download with its .sha256 file." \
+                "$d/wayfarers-codex-$VERSION.zip" "$d/wayfarers-codex-$VERSION.zip.sha256" ;;
+            true)
+              gh release upload "$TAG" --clobber \
+                "$d/wayfarers-codex-$VERSION.zip" "$d/wayfarers-codex-$VERSION.zip.sha256" ;;
+            *) echo "$TAG is published already"; exit 1 ;;
+          esac
