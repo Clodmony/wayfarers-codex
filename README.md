@@ -2,6 +2,8 @@
 
 # Wayfarer’s Codex
 
+[![Downloads on GitHub](https://img.shields.io/github/downloads/Clodmony/wayfarers-codex/total?label=downloads&color=ff8a50)](https://github.com/Clodmony/wayfarers-codex/releases)
+
 A live map for Elden Ring in your browser. Open it on a second monitor, a
 phone or a tablet while you play: your position on the world map, the
 items still to find and those you picked up, routes you plan by clicking
