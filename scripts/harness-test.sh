@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The test harness's two decisions about the player's own game, on made-up
-# process lists and save folders (no game, nothing of the player's read):
+# The test harness's decisions about the player's own game and data, on made-up
+# process lists and folders (no game, nothing of the player's read):
 #   - whose Elden Ring is running (scripts/slot.sh);
-#   - which changes in the real save folder fail a run (scripts/save-gate.py).
+#   - which changes in the real save folder fail a run (scripts/save-gate.py);
+#   - which folder a run may clean (scripts/run-folder.sh).
 # Prints PASS/FAIL lines; exit 1 if any failed. Part of scripts/verify.sh.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -92,4 +93,35 @@ base; sed -i '/^CodexTest.sl2 /d' "$T/after"
 eq "$(verdict 1)" FAIL "the test save removed"
 base; sed -i '/^ER0000.sl2 /d' "$T/after"
 eq "$(verdict 1)" FAIL "beside it: the player's save removed"
+
+# --- the folder a run cleans -------------------------------------------------
+# A made-up home with an install and a scratch folder of its own.
+H=$T/home; I=$H/.local/share/wayfarers-codex; W=$H/scratch
+mkdir -p "$I/wayfarers_codex/routes" "$W/run-test/wayfarers_codex" "$W/unpacked" "$W/theirs/wayfarers_codex" "$W/linked" "$H/elsewhere/wayfarers_codex"
+echo mine > "$I/wayfarers_codex/routes/route.json"
+touch "$W/unpacked/wayfarers_codex.dll" "$W/unpacked/.codex-test-run" "$W/linked/.codex-test-run"
+ln -s "$I" "$W/run-link"
+ln -s "$I/wayfarers_codex" "$W/linked/wayfarers_codex"
+ln -s "$W" "$H/scratch-link"
+may() {  # <run folder> <given: 1> [scratch folder]: yes, or no
+  if (unset XDG_DATA_HOME; HOME=$H; . "$ROOT/scripts/run-folder.sh"; own_run_folder "$1" "${3:-$W}" "$2") > "$T/why"; then echo yes; else echo no; fi
+}
+eq "$(may "$W/run-test" 0)" yes "a run's usual folder, from before the mark"
+eq "$(may "$W/new/run" 1)" yes "a new folder in the scratch folder"
+eq "$(may "$W/unpacked" 1)" yes "a folder a test script unpacked and marked"
+eq "$(may "$H/scratch-link/run-test" 0)" yes "the scratch folder reached through a link"
+eq "$(may "$W/theirs" 1)" no "a folder in the scratch folder no test made"
+eq "$(may "$W" 1)" no "the scratch folder itself"
+eq "$(may "$W/../elsewhere" 1)" no "a folder outside the scratch folder"
+eq "$(may "$I" 1)" no "the player's install"
+eq "$(may "$I/" 1 "$H/.local/share")" no "the install, with a scratch folder around it"
+eq "$(may "$I/run-test" 0 "$I")" no "a scratch folder that is the install"
+eq "$(may "$W/run-link" 0)" no "a run folder that is a link to the install"
+eq "$(may "$W/linked" 1)" no "a data folder that is a link to the install's"
+touch "$I/.codex-test-run"
+eq "$(may "$I" 1)" no "the install, even with the mark"
+eq "$(cat "$I/wayfarers_codex/routes/route.json")" mine "asking changes nothing"
+# run-test.sh asks before the first line that deletes or makes a folder.
+first() { grep -nE "$1" "$ROOT/scripts/run-test.sh" | head -1 | cut -d: -f1; }
+eq "$(( $(first '^\[\[ -z \$RUN \]\] \|\| run_folder_check') < $(first '^ *(rm|mkdir|cp|chmod|touch) ') ))" 1 "run-test.sh asks before it deletes anything"
 exit $failed

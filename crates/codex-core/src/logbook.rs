@@ -30,7 +30,7 @@ pub mod catalog;
 pub mod preview;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coords::{BlockId, DUNGEON_AREAS, MapName};
 use crate::explored::Character;
+use crate::kept::Kept;
 use crate::tracker::{Position, Status};
 
 pub use catalog::Catalog;
@@ -540,9 +541,24 @@ pub struct Overview {
     pub kills: Vec<KillView>,
     pub series: Series,
     pub settings: Settings,
+    /// How many events the journey holds and the time of the newest, so a
+    /// page that has them all need not ask again.
+    pub events_count: usize,
+    pub events_newest: Option<u64>,
     /// A file that could not be read or written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// How urgent a change of the overview is for the pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    #[default]
+    None,
+    /// Only play time, metres or the trail: told every 10 s.
+    Slow,
+    /// Anything else: told at once (at most once a second).
+    Now,
 }
 
 /// `GET /api/logbook/events`.
@@ -594,6 +610,11 @@ struct Book {
     dirty: bool,
     saved_at: u64,
     problem: Option<String>,
+    /// Files that are there but could not be read (their names): never
+    /// written over, read again at each save (every 10 s).
+    held: BTreeSet<String>,
+    /// For the log, at the switch.
+    notes: Vec<String>,
     // What the readings were, for the next one.
     last_t: Option<u64>,
     anchor: Option<Anchor>,
@@ -689,13 +710,17 @@ impl Recorder {
         if let Some(p) = &book.problem {
             self.log.push(format!("logbook: {p}"));
         }
+        let mut book = book;
+        for n in book.notes.drain(..) {
+            self.log.push(format!("logbook: {}: {n}", who.key));
+        }
         self.book = Some(book);
     }
 
-    /// One reading. True if the overview changed.
-    pub fn step(&mut self, r: &Reading) -> bool {
+    /// One reading: how the overview changed.
+    pub fn step(&mut self, r: &Reading) -> Change {
         let Some(book) = self.book.as_mut() else {
-            return false;
+            return Change::None;
         };
         let changed = book.step(r, &self.catalog, &mut self.log);
         self.flush(r.position.unix_ms, false);
@@ -719,6 +744,12 @@ impl Recorder {
     /// Changes the character's settings and saves them.
     pub fn set_settings(&mut self, change: SettingsChange) -> Result<Settings, String> {
         let b = self.book.as_mut().ok_or("no character loaded yet")?;
+        if let Some(dir) = b.dir.clone().filter(|_| b.held.contains("settings.json")) {
+            b.retry_held(&dir);
+            if b.held.contains("settings.json") {
+                return Err(b.problem.clone().unwrap_or_default());
+            }
+        }
         let mut s = b.settings;
         s.record = change.record.unwrap_or(s.record);
         s.trail = change.trail.unwrap_or(s.trail);
@@ -757,6 +788,7 @@ impl Recorder {
         if matches!(what, "trail" | "all") {
             for m in MapName::ALL {
                 remove(&b.dir, &format!("trail-{}.bin", m.as_str()))?;
+                b.held.remove(&format!("trail-{}.bin", m.as_str()));
             }
             b.trail.clear();
             b.trail_pending.clear();
@@ -765,6 +797,7 @@ impl Recorder {
         }
         if matches!(what, "journey" | "all") {
             remove(&b.dir, "events.jsonl")?;
+            b.held.remove("events.jsonl");
             b.events.clear();
         }
         if what == "all" {
@@ -774,6 +807,8 @@ impl Recorder {
             b.totals.last = last;
             // The steps done stay known: they are the save's, not news.
             b.totals.steps = steps;
+            // Asked for: the held totals may be written over now.
+            b.held.remove("totals.json");
             b.anchor = None;
             b.away = None;
             b.dirty = true;
@@ -798,6 +833,8 @@ impl Recorder {
                 kills: Vec::new(),
                 series: Series::default(),
                 settings: Settings::default(),
+                events_count: 0,
+                events_newest: None,
                 problem: None,
             };
         };
@@ -805,7 +842,9 @@ impl Recorder {
     }
 
     /// The events of the kinds given (all when empty), newest first,
-    /// older than `from` (exclusive), at most `limit`.
+    /// older than `from` (exclusive), at most `limit`, and on to the end of
+    /// the last moment reached: the next part asks for older ones than
+    /// that, so events of the same moment must not be split.
     pub fn events(&self, kinds: &[&str], from: Option<u64>, limit: usize) -> EventsPage {
         let limit = limit.clamp(1, MAX_PAGE);
         let Some(b) = self.book.as_ref() else {
@@ -819,10 +858,16 @@ impl Recorder {
             .iter()
             .rev()
             .filter(|e| from.is_none_or(|f| e.t < f))
-            .filter(|e| kinds.is_empty() || kinds.contains(&e.kind.as_str()));
-        let events: Vec<Event> = it.by_ref().take(limit).cloned().collect();
+            .filter(|e| kinds.is_empty() || kinds.contains(&e.kind.as_str()))
+            .peekable();
+        let mut events: Vec<Event> = it.by_ref().take(limit).cloned().collect();
+        if let Some(t) = events.last().map(|e| e.t) {
+            while let Some(e) = it.next_if(|e| e.t == t) {
+                events.push(e.clone());
+            }
+        }
         EventsPage {
-            more: it.next().is_some(),
+            more: it.peek().is_some(),
             events,
         }
     }
@@ -857,59 +902,19 @@ impl Book {
         flags_then: Option<Arc<Vec<u32>>>,
     ) -> Book {
         let dir = root.map(|r| r.join(&who.key));
-        let mut problem = None;
-        let mut totals = Totals::new(now);
-        let mut settings = Settings::default();
-        let mut events = Vec::new();
-        let mut trail = BTreeMap::new();
-        if let Some(dir) = &dir {
-            match std::fs::read(dir.join("totals.json")) {
-                Ok(b) => match serde_json::from_slice::<Totals>(&b) {
-                    Ok(t) => totals = t,
-                    Err(e) => {
-                        let aside = dir.join("totals.json.unreadable");
-                        let _ = std::fs::rename(dir.join("totals.json"), &aside);
-                        problem = Some(format!(
-                            "totals.json was unreadable ({e}); set aside, the totals start again"
-                        ));
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => problem = Some(format!("totals.json: {e}")),
-            }
-            if let Ok(b) = std::fs::read(dir.join("settings.json"))
-                && let Ok(s) = serde_json::from_slice(&b)
-            {
-                settings = s;
-            }
-            if let Ok(text) = std::fs::read_to_string(dir.join("events.jsonl")) {
-                events = text
-                    .lines()
-                    .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-                    .collect();
-                events.sort_by_key(|e| e.t);
-            }
-            for m in MapName::ALL {
-                if let Ok(b) = std::fs::read(dir.join(format!("trail-{}.bin", m.as_str()))) {
-                    let pieces = read_trail(&b);
-                    if !pieces.is_empty() {
-                        trail.insert(m, pieces);
-                    }
-                }
-            }
-        }
-        let fresh = totals.since_unix_ms == now;
-        Book {
+        let mut book = Book {
             who: who.clone(),
-            dir,
-            settings,
-            totals,
-            events,
-            trail,
+            dir: dir.clone(),
+            settings: Settings::default(),
+            totals: Totals::new(now),
+            events: Vec::new(),
+            trail: BTreeMap::new(),
             trail_pending: Vec::new(),
-            dirty: fresh,
+            dirty: false,
             saved_at: now,
-            problem,
+            problem: None,
+            held: BTreeSet::new(),
+            notes: Vec::new(),
             last_t: None,
             anchor: None,
             trail_last: None,
@@ -934,14 +939,127 @@ impl Book {
             kills_seen: None,
             level_seen: None,
             region_cache: None,
+        };
+        if let Some(dir) = &dir {
+            let mut names = vec!["totals.json".to_string(), "settings.json".into()];
+            names.push("events.jsonl".into());
+            names.extend(MapName::ALL.map(|m| format!("trail-{}.bin", m.as_str())));
+            let mut why = None;
+            for name in names {
+                match crate::kept::read_kept(&dir.join(&name)) {
+                    Kept::Missing => {}
+                    Kept::Read(b) => book.take(dir, &name, &b),
+                    Kept::Held(e) => {
+                        why.get_or_insert(e);
+                        book.held.insert(name);
+                    }
+                }
+            }
+            if let Some(why) = why {
+                book.problem = Some(book.held_sentence(&why));
+            }
+        }
+        book.dirty = book.totals.since_unix_ms == now;
+        book
+    }
+
+    /// The page's sentence for the held files.
+    fn held_sentence(&self, why: &str) -> String {
+        let names: Vec<&str> = self.held.iter().map(String::as_str).collect();
+        crate::kept::held_sentence(
+            &format!("logbook/{}/{}", self.who.key, names.join(", ")),
+            why,
+        )
+    }
+
+    /// Takes the file `name` of the character's folder `dir`, read as
+    /// `bytes`.
+    fn take(&mut self, dir: &Path, name: &str, bytes: &[u8]) {
+        match name {
+            "totals.json" => match serde_json::from_slice::<Totals>(bytes) {
+                Ok(t) => self.totals = t,
+                Err(e) => {
+                    let aside = dir.join("totals.json.unreadable");
+                    let _ = std::fs::rename(dir.join("totals.json"), &aside);
+                    self.problem = Some(format!(
+                        "totals.json was unreadable ({e}); set aside, the totals start again"
+                    ));
+                }
+            },
+            "settings.json" => {
+                if let Ok(s) = serde_json::from_slice(bytes) {
+                    self.settings = s;
+                }
+            }
+            "events.jsonl" => {
+                // A line cut in the middle of a letter (a crash while it
+                // was written) costs that line, not the timeline.
+                self.events = String::from_utf8_lossy(bytes)
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+                    .collect();
+                self.events.sort_by_key(|e| e.t);
+            }
+            _ => {
+                if let Some(m) = MapName::ALL
+                    .into_iter()
+                    .find(|m| name == format!("trail-{}.bin", m.as_str()))
+                {
+                    if !(bytes.len() as u64).is_multiple_of(TRAIL_RECORD) {
+                        // Where the half point is cannot be told: at the
+                        // end (cut back at the next save, nothing lost) or,
+                        // from a release before the cut, further up (the
+                        // points after it show wrong lines). Not guessed.
+                        self.notes.push(format!(
+                            "{name} ends in half a point ({} bytes over): it is cut back to \
+                             whole points at the next save; should the trail show wrong \
+                             lines, Forget the trail clears it",
+                            bytes.len() as u64 % TRAIL_RECORD
+                        ));
+                    }
+                    let pieces = read_trail(bytes);
+                    if pieces.is_empty() {
+                        self.trail.remove(&m);
+                    } else {
+                        self.trail.insert(m, pieces);
+                    }
+                }
+            }
         }
     }
 
-    fn step(&mut self, r: &Reading, cat: &Catalog, log: &mut Vec<String>) -> bool {
-        let p = r.position;
+    /// Reads the held files again; one that can be read is taken. The
+    /// appended files (events, trail) hold what came meanwhile as well; the
+    /// totals and settings of the file replace the ones counted meanwhile.
+    fn retry_held(&mut self, dir: &Path) {
+        let mut why = None;
+        for name in std::mem::take(&mut self.held) {
+            match crate::kept::read_once(&dir.join(&name)) {
+                Kept::Missing => {}
+                Kept::Read(b) => self.take(dir, &name, &b),
+                Kept::Held(e) => {
+                    why.get_or_insert(e);
+                    self.held.insert(name);
+                }
+            }
+        }
+        let held = why.map(|w| self.held_sentence(&w));
+        if self
+            .problem
+            .as_deref()
+            .is_some_and(|p| p.contains("nothing is saved over it"))
+        {
+            self.problem = held;
+        }
+    }
+
+    fn step(&mut self, r: &Reading, cat: &Catalog, log: &mut Vec<String>) -> Change {
+        let p = &*r.position.for_records();
         let t = p.unix_ms;
         let record = self.settings.record;
         let mut changed = false;
+        // Only play time or metres changed: no hurry to tell the pages.
+        let mut slow = false;
         let in_world = matches!(p.status, Status::Tracking | Status::Unmapped);
         // Where the player is, for the events.
         let walking = p.walking().filter(|_| p.status == Status::Tracking);
@@ -976,7 +1094,7 @@ impl Book {
                     .entry(t / HOUR_MS * HOUR_MS)
                     .or_insert(0);
                 self.dirty = true;
-                changed = true;
+                slow = true;
             }
         }
         self.last_t = in_world.then_some(t);
@@ -998,9 +1116,18 @@ impl Book {
                 equipment_icons: l.equipment_icons.clone(),
             };
             if read != self.totals.last && read.level.is_some() {
+                // The play time moves with every reading.
+                let same = LastRead {
+                    play_ms: self.totals.last.play_ms,
+                    ..read.clone()
+                } == self.totals.last;
                 self.totals.last = read;
                 self.dirty = true;
-                changed = true;
+                if same {
+                    slow = true;
+                } else {
+                    changed = true;
+                }
             }
             if let Some(level) = l.level.filter(|_| record) {
                 match self.level_seen {
@@ -1061,7 +1188,7 @@ impl Book {
 
         // Movement: the way on foot and on Torrent, the trail, travels.
         if record {
-            changed |= self.movement(p, walking, live.is_some_and(|l| l.mounted), cat);
+            changed |= self.movement(p, walking, live.is_some_and(|l| l.mounted), cat, &mut slow);
         } else {
             self.anchor = None;
             self.away = None;
@@ -1106,7 +1233,13 @@ impl Book {
         if let Some(routes) = r.routes {
             changed |= self.routes_step(routes, t);
         }
-        changed
+        if changed {
+            Change::Now
+        } else if slow {
+            Change::Slow
+        } else {
+            Change::None
+        }
     }
 
     /// The region of a reading: a small dungeon's, else the nearest
@@ -1254,6 +1387,7 @@ impl Book {
         walking: Option<crate::tracker::MapPoint>,
         mounted: bool,
         cat: &Catalog,
+        slow: &mut bool,
     ) -> bool {
         let t = p.unix_ms;
         let mut changed = false;
@@ -1302,7 +1436,7 @@ impl Book {
                             self.totals.walked_m += f64::from(d);
                         }
                         self.dirty = true;
-                        changed = true;
+                        *slow = true;
                     }
                     self.anchor = Some(here);
                 }
@@ -1356,7 +1490,7 @@ impl Book {
                     x: m.x,
                     y: m.y,
                 });
-                changed = true;
+                *slow = true;
             }
         }
         changed
@@ -1564,8 +1698,20 @@ impl Book {
             let wrote = std::fs::create_dir_all(dir).and_then(|_| {
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
+                    .read(true)
                     .append(true)
                     .open(dir.join("events.jsonl"))?;
+                // A last line without its end (a crash while it was
+                // written) is ended first, or this event would join it.
+                let len = f.metadata()?.len();
+                if len > 0 {
+                    let mut last = [0u8];
+                    f.seek(std::io::SeekFrom::Start(len - 1))?;
+                    f.read_exact(&mut last)?;
+                    if last[0] != b'\n' {
+                        f.write_all(b"\n")?;
+                    }
+                }
                 writeln!(f, "{line}")
             });
             if let Err(err) = wrote {
@@ -1585,7 +1731,7 @@ impl Book {
             self.dirty = false;
             return;
         };
-        if self.trail_pending.is_empty() && !self.dirty {
+        if self.trail_pending.is_empty() && !self.dirty && self.held.is_empty() {
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -1602,16 +1748,32 @@ impl Book {
         }
         for (m, buf) in by_map {
             let name = format!("trail-{}.bin", m.as_str());
+            // Not in append mode: cutting needs full write access on Windows.
             let wrote = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(false)
                 .open(dir.join(&name))
-                .and_then(|mut f| f.write_all(&buf));
+                .and_then(|mut f| {
+                    // Half a point at the end (a full disk, a crash while
+                    // it was written) would shift every point after it:
+                    // cut back to whole points first.
+                    let len = f.metadata()?.len();
+                    let whole = len - len % TRAIL_RECORD;
+                    if whole != len {
+                        f.set_len(whole)?;
+                    }
+                    f.seek(std::io::SeekFrom::Start(whole))?;
+                    f.write_all(&buf)
+                });
             if let Err(e) = wrote {
                 self.problem = Some(format!("{name}: {e}"));
             }
         }
-        if self.dirty {
+        if !self.held.is_empty() {
+            self.retry_held(&dir);
+        }
+        if self.dirty && !self.held.contains("totals.json") {
             match serde_json::to_vec(&self.totals) {
                 Ok(text) => {
                     if let Err(e) = crate::store::write_atomic(&dir.join("totals.json"), &text) {
@@ -1771,6 +1933,8 @@ impl Book {
                     .collect(),
             },
             settings: self.settings,
+            events_count: self.events.len(),
+            events_newest: self.events.last().map(|e| e.t),
             problem: self.problem.clone(),
         }
     }
@@ -1913,8 +2077,12 @@ fn diff(old: &[u32], new: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (add, remove)
 }
 
+/// The bytes of one trail point.
+const TRAIL_RECORD: u64 = 16;
+
 /// The pieces of a trail file: 16 bytes a point (time in ms, x, y, little
-/// endian); a point with x = NaN starts a new piece.
+/// endian); a point with x = NaN starts a new piece. Bytes after the last
+/// whole point are left out.
 fn read_trail(b: &[u8]) -> Pieces {
     let mut pieces: Pieces = Vec::new();
     for rec in b.as_chunks::<16>().0 {
@@ -1934,34 +2102,55 @@ fn read_trail(b: &[u8]) -> Pieces {
     pieces
 }
 
-/// Each map's explored share in percent: explored cells among the cells
-/// with walkable ground (`land`, from the path graphs).
+/// The explored map's cells with ground on the land of one map, sorted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LandCells {
+    /// Of the graph the ways go by.
+    pub now: Vec<u32>,
+    /// Of the path file alone: what every version up to 0.5.7 counted.
+    pub before: Vec<u32>,
+}
+
+/// Each map's explored share in percent, by the ground the ways go by.
+/// Explored cells off it that counted before still count, and the whole is
+/// never more than it was: so no share is lower than it was, and the ways
+/// lead to all of it.
 pub fn explored_pct(
-    land: &BTreeMap<MapName, Vec<u32>>,
+    land: &BTreeMap<MapName, LandCells>,
     explored: &crate::explored::Explored,
 ) -> BTreeMap<MapName, f32> {
     land.iter()
-        .filter(|(_, cells)| !cells.is_empty())
-        .map(|(&m, cells)| {
-            let seen = cells.iter().filter(|&&c| explored.has(m, c)).count();
-            (m, seen as f32 * 100.0 / cells.len() as f32)
+        .filter(|(_, l)| !l.now.is_empty() && !l.before.is_empty())
+        .map(|(&m, l)| {
+            let seen = |cells: &[u32]| cells.iter().filter(|&&c| explored.has(m, c)).count();
+            let off = (l.before.iter())
+                .filter(|&&c| explored.has(m, c) && l.now.binary_search(&c).is_err())
+                .count();
+            let all = (l.now.len() + off).min(l.before.len());
+            let share = (seen(&l.now) + off) as f32 * 100.0 / all as f32;
+            (m, share.min(100.0))
         })
         .collect()
 }
 
-/// The explored map's cells with walkable ground on the land of a path
-/// graph (small dungeons left out), sorted.
-pub fn land_cells(g: &crate::paths::Graph) -> Vec<u32> {
-    let mut cells: Vec<u32> = (0..g.node_count() as u32)
-        .filter(|&n| !g.is_inside(n))
-        .filter_map(|n| {
-            let p = g.position(n);
-            crate::explored::cell_of(p[0], p[1])
-        })
-        .collect();
-    cells.sort_unstable();
-    cells.dedup();
-    cells
+/// The cells of the land of a path graph as it is in its file (small
+/// dungeons left out).
+pub fn land_cells(g: &crate::paths::Graph) -> LandCells {
+    let cells = |points: &mut dyn Iterator<Item = crate::paths::Point>| {
+        let mut cells: Vec<u32> = points
+            .filter_map(|p| crate::explored::cell_of(p[0], p[1]))
+            .collect();
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    };
+    let old = (0..g.node_count() as u32).filter(|&n| !g.is_inside(n));
+    let before = cells(&mut old.map(|n| g.position(n)));
+    let now = g.land_in_use().map(|p| cells(&mut p.into_iter()));
+    LandCells {
+        now: now.unwrap_or_else(|| before.clone()),
+        before,
+    }
 }
 
 #[cfg(test)]

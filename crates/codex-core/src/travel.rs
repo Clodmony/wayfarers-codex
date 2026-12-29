@@ -24,7 +24,8 @@ pub enum Refusal {
     Dead,
     /// A travel asked for before has not arrived yet.
     Travelling,
-    /// One of the game's menus is open, or a cutscene plays.
+    /// One of the game's menus other than its map is open, or a cutscene
+    /// plays.
     Menu,
     /// Co-op, an invasion, Seamless Co-op with others in the session.
     Multiplayer,
@@ -167,6 +168,8 @@ pub struct Facts {
     /// The character sits at a Site of Grace (the game's own flag), so
     /// the menu that is open is the grace's.
     pub resting: bool,
+    /// The game's own map is open: the menu travel is asked for in.
+    pub map_open: bool,
     pub multiplayer: bool,
     /// An enemy's or a boss's health bar is on the screen.
     pub fighting: bool,
@@ -199,7 +202,7 @@ pub fn decide(f: &Facts, text: impl Fn(i32) -> Option<String>) -> Result<(), Ref
     if f.travelling {
         return Err(Refusal::Travelling);
     }
-    if !f.normal_play && !f.resting {
+    if !f.normal_play && !f.resting && !f.map_open {
         return Err(Refusal::Menu);
     }
     if f.multiplayer {
@@ -325,6 +328,7 @@ mod tests {
             travelling: false,
             normal_play: true,
             resting: false,
+            map_open: false,
             multiplayer: false,
             fighting: false,
             grace: Some(GraceFacts {
@@ -348,6 +352,39 @@ mod tests {
             ..fine()
         };
         assert_eq!(decide(&f, no_text), Ok(()));
+    }
+
+    #[test]
+    fn the_open_map_is_no_menu_to_close() {
+        let map = Facts {
+            normal_play: false,
+            map_open: true,
+            ..fine()
+        };
+        assert_eq!(decide(&map, no_text), Ok(()));
+        // The other rules hold with the map open as without.
+        let refused = |f: Facts| decide(&f, no_text).unwrap_err().code();
+        assert_eq!(
+            refused(Facts {
+                multiplayer: true,
+                ..map.clone()
+            }),
+            "multiplayer"
+        );
+        assert_eq!(
+            refused(Facts {
+                blocking: vec![4270],
+                ..map.clone()
+            }),
+            "game"
+        );
+        assert_eq!(
+            refused(Facts {
+                map_open: false,
+                ..map
+            }),
+            "menu"
+        );
     }
 
     #[test]

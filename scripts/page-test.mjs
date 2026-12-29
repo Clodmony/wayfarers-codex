@@ -1179,10 +1179,10 @@ async function travelHints(b, { post, asked, refuse }) {
   await check("hint: ... two presses there travel to its grace", () => asked().length === n + 1 && last() === "9101", () => asked().join(","));
 
   // The guide's suggestion for a far stop; the second stop's is another.
-  const far = await post("/api/routes", { name: "Far hint", waypoints: [{ name: "Castle gate", x: 4100, y: 8600 },
+  const farRoute = await post("/api/routes", { name: "Far hint", waypoints: [{ name: "Castle gate", x: 4100, y: 8600 },
     { name: "Shadow gate", x: 4500, y: 5900, map: "dlc" }, { name: "Church", x: 3700, y: 7480 }] });
   await b.eval(`showTab("route"); 0`);
-  await post("/api/active", { route: far.id });
+  await post("/api/active", { route: farRoute.id });
   await check("hint: the bar's suggestion is a button, reached by keyboard", async () => await isText(BAR, HINT)
     && await b.eval(`(() => { const e = document.querySelector(${JSON.stringify(BAR)}); return e.type === "button" && e.tabIndex === 0
       && e.getAttribute("aria-expanded") === "false"; })()`), async () => await text(b, "#hud-ft"));
@@ -1245,10 +1245,10 @@ async function travelHints(b, { post, asked, refuse }) {
 
   // Another stop, another grace: the offer goes, the button follows; the
   // open tools of a row stay as they are when only the hint changes.
-  await post(`/api/routes/${far.id}/progress`, { action: "set_next", waypoint: far.waypoints[1].id });
+  await post(`/api/routes/${farRoute.id}/progress`, { action: "set_next", waypoint: farRoute.waypoints[1].id });
   await check("hint: another grace: the open offer goes, bar and row name the new one", async () => await b.waitFor(`/^Fast travel to Preview grace shadow/
     .test(document.querySelector(${JSON.stringify(BAR)})?.textContent) && !document.querySelector(".travel-row")
-    && document.querySelector(${JSON.stringify(ROW)})?.closest(".wp-row").dataset.id === "${far.waypoints[1].id}"`, 8000), async () => await text(b, "#hud-ft"));
+    && document.querySelector(${JSON.stringify(ROW)})?.closest(".wp-row").dataset.id === "${farRoute.waypoints[1].id}"`, 8000), async () => await text(b, "#hud-ft"));
 
   // Unlit in the game: never offered.
   pick([9001, 9003, 9008, 9101]);
@@ -1280,7 +1280,7 @@ async function travelHints(b, { post, asked, refuse }) {
 
   // The guide's hint goes and comes: the list follows without being drawn
   // anew, so the row, its open tools and the focus stay.
-  await post(`/api/routes/${far.id}/progress`, { action: "set_next", waypoint: far.waypoints[0].id });
+  await post(`/api/routes/${farRoute.id}/progress`, { action: "set_next", waypoint: farRoute.waypoints[0].id });
   await isText(ROW, HINT);
   await b.idle();
   await sleep(1000); // (the changed route's own redraws are over)
@@ -1297,7 +1297,7 @@ async function travelHints(b, { post, asked, refuse }) {
   // A phone: nothing overlaps, nothing sticks out.
   await b.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await drawerAway(b);
-  await post(`/api/routes/${far.id}/progress`, { action: "set_next", waypoint: far.waypoints[0].id });
+  await post(`/api/routes/${farRoute.id}/progress`, { action: "set_next", waypoint: farRoute.waypoints[0].id });
   await isText(BAR, HINT);
   await shoot("phone-closed.png");
   if (await there(BAR)) await b.clickSel(BAR);
@@ -1348,7 +1348,7 @@ async function travelHints(b, { post, asked, refuse }) {
 
   // No hint any more (a stop nearby): no button, no offer.
   await b.eval(`document.querySelector(".travel-row") || document.querySelector(${JSON.stringify(BAR)})?.click(); 0`);
-  await post(`/api/routes/${far.id}/progress`, { action: "set_next", waypoint: far.waypoints[2].id });
+  await post(`/api/routes/${farRoute.id}/progress`, { action: "set_next", waypoint: farRoute.waypoints[2].id });
   await check("hint: gone with the hint: no button in the bar or the list, no offer", async () => await b.waitFor(`$("hud-ft").hidden && !$("hud").hidden
     && !document.querySelector(".hud-travel, .wp-travel-hint, .travel-row")`, 15000), async () => await text(b, "#hud-ft"));
 }
@@ -1753,6 +1753,48 @@ async function main() {
   const a = await openPage(`${base}/?zoom=0`);
   let d = await a.data();
   await check("empty data folder to start", async () => { d = await a.data(); return d.routes.length === 0 && d.markers.length === 0; }, () => `${d.routes.length} routes`);
+
+  // A request the server never answers is cut off with a message, and the
+  // queue behind it goes on (finding 42).
+  await check("a hanging request is cut off and the queue goes on", async () => await a.eval(`(async () => {
+    const orig = window.fetch;
+    window.fetch = (u, init) => String(u).includes("/api/data")
+      ? new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(init.signal.reason)))
+      : orig(u, init);
+    plan.apiMs = 300;
+    let ran = false;
+    const t0 = Date.now();
+    reload();
+    await enqueue(async () => { ran = true; });
+    const ms = Date.now() - t0;
+    window.fetch = orig;
+    plan.apiMs = 15000;
+    return ran && ms < 5000 && $("toast").textContent.includes("did not answer");
+  })()`));
+  // The best order may take longer than any other request.
+  await check("a slow best order is waited for", async () => await a.eval(`(async () => {
+    const orig = window.fetch;
+    window.fetch = (u, init) => String(u) !== "/api/path/order" ? orig(u, init) : new Promise((done, rej) => {
+      init.signal.addEventListener("abort", () => rej(init.signal.reason));
+      setTimeout(() => done(new Response('{"order":[1,0]}')), 1200);
+    });
+    plan.apiMs = 300;
+    const o = await codexSelect.askedOrder([{ map: "overworld", x: 1, y: 1 }, { map: "overworld", x: 2, y: 2 }], null, 0);
+    window.fetch = orig;
+    plan.apiMs = 15000;
+    return !!o && o.order.length === 2;
+  })()`));
+  await check("a normal request still works afterwards", async () => { d = await a.data(); return Array.isArray(d.routes); });
+
+  // A stream that goes quiet without a goodbye (finding 43): after the time
+  // without any message the page says so and connects again.
+  await a.eval(`codexStream.silentMs = 1200; codexStream.checkMs = 300; window.__oldStream = codexStream.es; window.__oldStream.close(); 0`);
+  await check("a quiet stream is shown as disconnected", async () => await a.waitFor(`/disconnected/i.test($("status").textContent)`, 12000));
+  await check("a quiet stream is opened again", async () => {
+    const ok = await a.waitFor(`codexStream.es !== window.__oldStream && $("status").textContent === "Tracking"`, 15000);
+    await a.eval(`codexStream.silentMs = 40000; codexStream.checkMs = 5000; 0`);
+    return ok;
+  });
 
   // The explorer can give the map its space back without changing maps or
   // routes, and hidden controls must leave the keyboard focus order.
@@ -2487,6 +2529,9 @@ async function itemsPhase() {
   pick([102, 201]);
   const a = await openPage(`${base}/?zoom=1&items=1`);
   await a.waitFor(`codexItems.items.file && codexItems.items.known`);
+  // Finding 44: the picked-up flags come only through the stream (first all
+  // of them, then the changes); no request's older answer can replace them.
+  await check("items: the page asks for no picked list by request", async () => await a.eval(`!performance.getEntriesByType("resource").some((r) => r.name.includes("/api/items/picked"))`));
   await a.eval(`followBox.checked = false; map.setView(ll(${CX}, ${CY}), 1, { animate: false }); 0`);
   await sleep(300);
   const P = {
@@ -3625,6 +3670,20 @@ async function paths() {
     && words[9] === "The Shadow Keep's lower halls (not on the path map)"
     && words[10] === "120 m to where the game carries you on, touch the withered arm in the cocoon, then 90 m on foot · needs: Mohg"; },
     () => JSON.stringify(words));
+  // A gate without known ground behind it (the Chapel of Anticipation): the
+  // way ends there, and its own words are said.
+  let gates;
+  await check("the way to a place behind a gate says what to do at the gate", async () => { gates = await a.eval(`(() => {
+    const end = { map: "overworld", at: [0, 0, 0] };
+    const v = (kind, name, stance) => ({ kind, dir: "across", from: end, to: end, name, stance });
+    const say = (via, rest, more) => codexWalk.crossText({ off: false, rest, then: 0, via, gate: via.at(-1), ...more });
+    const portal = v("portal", "Use the sending gate.", "Dismount first.");
+    return [say([portal], 110), say([portal], 5), say([v("warp", "Go in here to the last fight.")], 60),
+      say([v("lift"), portal], 40, { then: 90 })];
+  })()`); return gates[0] === "110 m to the sending gate. Use the sending gate."
+    && gates[1] === "5 m to the sending gate. Dismount first. Use the sending gate."
+    && gates[2] === "60 m to the way in. Go in here to the last fight."
+    && /then 90 m on foot .* · Use the sending gate\.$/.test(gates[3]); }, () => JSON.stringify(gates));
   // The metres left count the height, as the mod does: up a 30 m ladder.
   const tall = await a.eval(`codexWalk.ahead([[0, 0, 0], [10, 0, 0], [10, 0, 30], [20, 0, 30]], { x: 5, y: 0, h: 0 }).rest`);
   await check("the metres left count a ladder's height", () => Math.abs(tall - 45) < 0.01, () => tall);
@@ -3637,6 +3696,47 @@ async function paths() {
     return [with_.includes("Older walking paths are used on: Overworld, Realm of Shadow"), without.includes("Older walking paths")];
   })()`);
   await check("older paths are said, by map", () => older[0] === true && older[1] === false, () => JSON.stringify(older));
+  // What the server sends for a way on the calculated network and over three
+  // connections (recorded, page-answers/), as the player goes along it.
+  const answer = JSON.parse(readFileSync(new URL("page-answers/across-maps.json", import.meta.url), "utf8"));
+  const { name: farName, x: farX, y: farY, h: farH, map: farMap } = answer.target;
+  const farRoute = await post("/api/routes", { name: "Far", waypoints: [{ name: farName, x: farX, y: farY, h: farH, map: farMap }] });
+  await post("/api/active", { route: farRoute.id });
+  await a.waitFor(`(() => { const t = codexWalk.walk.view.path?.target; return t && t.route === ${JSON.stringify(farRoute.id)}
+    && activeRoute()?.id === t.route; })()`, 10000);
+  const told = await a.eval(`(() => {
+    const w = codexWalk.walk, kept = [w.view, plan.player, shownMap];
+    const path = { ...${JSON.stringify(answer)}, target: { ...kept[0].path.target } };
+    w.view = { ...kept[0], path };
+    const at = (x, h) => {
+      plan.player = { ...kept[1], name: "overworld", x, y: 7217, h, live: true, inside: null };
+      updateGuide();
+      return $("hud-text").textContent;
+    };
+    const parts = () => partsLayer.getLayers().map((l) => l.getTooltip()?.getContent() || (l.getLatLngs ? "line of " + l.getLatLngs().length : ""));
+    const on = (map) => { shownMap = map; updateGuide(); return parts(); };
+    const out = { start: at(3671, 100), line: pathLine.getLatLngs().map((q) => [q.lat, q.lng]), marks: parts(),
+      below: on("underground"), shadow: on("dlc") };
+    shownMap = "overworld";
+    out.crates = at(3730, 112);
+    out.unproved = at(3745, 112);
+    out.pool = at(3755, 112);
+    [w.view, plan.player, shownMap] = kept;
+    updateGuide();
+    return out;
+  })()`);
+  const saw = JSON.stringify(told);
+  check("a recorded answer: the bar counts to the first connection, up the ladder, and names the rest",
+    /^Far side · 116 m to .+, jump on Torrent to the Underground, then 60 m on foot \(2 more connections on the way\) · then climb the ladder up/.test(told.start)
+    && !/not checked|crates|Poison/.test(told.start), saw);
+  check("a recorded answer: the line goes up the ladder and on", told.line.length === 8 && told.line.every((q) => q.every(Number.isFinite)), saw);
+  check("a recorded answer: the words of a step are said at the step", / · Break the crates\./.test(told.crates)
+    && / · This step is not checked\./.test(told.unproved) && / · Poison for about 20 m\./.test(told.pool), saw);
+  check("a recorded answer: each map shows its parts and its ends of the connections",
+    told.marks.some((t) => /^Jump on Torrent/.test(t)) && told.below.includes("line of 3") && told.below.some((t) => /^The old stairs/.test(t))
+    && told.shadow.filter((t) => t === "line of 2").length >= 2 && told.shadow.some((t) => /^Spiritspring up/.test(t)), saw);
+  await post("/api/active", { route: r4.id });
+  await a.waitFor(`codexWalk.walk.view.path?.target.route === ${JSON.stringify(r4.id)}`, 10000);
   // Round a waypoint reached early (stage 31): the path goes on to its
   // point and round it; the drawn way leads to the corner until the
   // player has passed it, even where the way back runs nearer, then on.
@@ -3980,6 +4080,15 @@ async function paths() {
     ["Ride to the door of Test Catacombs.", "Dismount first. Open the door", "Ride to the door of Test Catacombs."])
     && gate.far.shut.join("|") === "Ride to the door of Test Catacombs. Opens from the other side|Opens from the other side"
     && gate.far.behind === "Open the door", JSON.stringify(gate.far));
+  // What hangs over its ground says so, at its own place only, and never
+  // where no way in is known.
+  const hang = await a.eval(`(() => {
+    const at = { map: "overworld", x: 2090, y: 5241.5 }, open = { noWayIn: false, short: null };
+    return [hangs(at, open), hangs({ ...at, x: 2094 }, open), hangs({ ...at, map: "dlc" }, open),
+      hangs(at, { ...open, noWayIn: true }), hangs({ map: "dlc", x: 5227.6, y: 4317.1 }, open), HANGS_SAYS];
+  })()`);
+  check("what hangs overhead is told apart, and only where a way leads below it",
+    JSON.stringify(hang) === JSON.stringify([true, false, false, false, true, "It hangs overhead. Shoot it down."]), JSON.stringify(hang));
   // Finding 23: the back of a door that opens from its other side, and no
   // way round known: no way in, and nothing sends the player to the door.
   check("a door that opens only from its other side says no way in is known",
@@ -4096,8 +4205,8 @@ async function paths() {
   goTo("overworld");
   // GATE_SHOTS=<folder>: the line in the real bar, at desktop and phone width.
   if (process.env.GATE_SHOTS) {
-    const far = await post("/api/routes", { name: "Gate shots", radius_m: 5, waypoints: [{ name: "The lift", x: 3900, y: 7400, map: "overworld", h: 100 }] });
-    await post("/api/active", { route: far.id });
+    const farRoute = await post("/api/routes", { name: "Gate shots", radius_m: 5, waypoints: [{ name: "The lift", x: 3900, y: 7400, map: "overworld", h: 100 }] });
+    await post("/api/active", { route: farRoute.id });
     await a.waitFor(`!document.getElementById("hud").hidden`, 10000);
     await a.eval(`(() => {
       const I = codexItems.items;
@@ -7315,14 +7424,82 @@ async function logbookPhase() {
     return (await a.eval(`document.querySelectorAll("#lb-events .lb-event-row").length`)) === Math.min(50, list.length)
       && (await a.eval(`document.querySelector("#lb-events .lb-event-row").dataset.key.split("|")[0]`)) === String(list[0].t);
   });
+  // Finding 62: an overview that only has more metres asks for no events;
+  // one with another count, or without the count (an older server), does.
+  const eventsAsked = (change) => a.eval(`(async () => {
+    await lbEventsBusy;
+    const orig = window.fetch;
+    let asked = 0;
+    window.fetch = (u, i) => { if (String(u).includes("/api/logbook/events")) asked++; return orig(u, i); };
+    const ov = JSON.parse(JSON.stringify(logbook.overview));
+    ${change}
+    setOverview(ov);
+    await lbEventsBusy;
+    window.fetch = orig;
+    return asked;
+  })()`);
+  await check("logbook: more metres alone ask for no events", async () => (await eventsAsked(`ov.totals.walked_m += 1; ov.totals.play_seconds += 1;`)) === 0);
+  await check("logbook: another event count asks for the events", async () => (await eventsAsked(`ov.events_count += 1;`)) >= 1);
+  await check("logbook: an overview without the count asks as before", async () => (await eventsAsked(`delete ov.events_count; delete ov.events_newest;`)) >= 1);
+  // The server tells a change of only time and metres every 10 s: in 12 s
+  // of the preview's walk, a few overviews, not twelve.
+  await check("logbook: a walk alone sends few overviews", async () => await a.eval(`(async () => {
+    let n = 0;
+    hooks.logbook.push(() => { n++; });
+    await new Promise((r) => setTimeout(r, 12000));
+    return n <= 4;
+  })()`));
   await check("logbook: bosses and regions from the server", async () => (await a.eval(`document.querySelectorAll("#lb-boss-list li").length`)) === ov.bosses.length
     && (await a.eval(`document.querySelectorAll("#lb-regions-table tbody tr").length`)) === Math.min(8, ov.regions.length));
+  // Finding 63: a live update does not build the timeline's rows again, and
+  // the rows an event asked for go when the logbook is closed.
+  await check("logbook: a live update leaves the timeline alone", async () => await a.eval(`(async () => {
+    await lbEventsBusy;
+    const orig = lbModel.timeline;
+    let n = 0;
+    lbModel.timeline = function () { n++; return orig.apply(this, arguments); };
+    const ov = JSON.parse(JSON.stringify(logbook.overview));
+    ov.totals.walked_m += 1;
+    setOverview(ov);
+    lbModel.timeline = orig;
+    return n === 0 && document.querySelectorAll("#lb-events .lb-event-row").length > 0;
+  })()`));
+  await a.eval(`logbook.shown = 120; 0`);
+  await a.clickSel("#logbook-close");
+  await check("logbook: closed, the timeline is back to 50 rows", async () => await a.eval(`logbook.shown === 50`));
+  await a.clickSel("#logbook-open");
+  await a.waitFor(`!$("logbook").hidden`);
+  await check("logbook: reopened, the timeline is drawn", async () => await a.waitFor(`document.querySelectorAll("#lb-events .lb-event-row").length > 0`, 5000));
   await check("logbook: the kills from the recorder (the preview's made-up kinds)", async () => ov.totals.kills === 26 && ov.kills.length === 3
     && (await lbText(a, "#lb-kills-total")) === fmt(ov.totals.kills) && (await a.eval(`document.querySelectorAll("#lb-kill-list li").length`)) === ov.kills.length
     && (await lbText(a, "#lb-kill-list li .lb-kill-count")) === fmt(ov.kills[0].count) && (await lbText(a, "#lb-kill-list li .lb-kill-name small")) === ov.kills[0].model
     && ov.regions.reduce((n, r) => n + (r.kills || 0), 0) === ov.totals.kills,
   `${ov.totals.kills} kills, ${JSON.stringify(ov.kills.map((k) => [k.name, k.model, k.count]))}`);
   await jpeg(a, "logbook-preview-top.jpg", "Desktop, 1280 px: the logbook with the preview's own recorded history (the real recorder, made-up names)");
+  // Finding 65: a trail answer that comes after the trail was forgotten (or
+  // the character changed) does not bring the old trail back.
+  await check("logbook: a late trail answer does not bring a forgotten trail back", async () => await a.eval(`(async () => {
+    while (Object.keys(lbTrailBusy).length) await new Promise((r) => setTimeout(r, 50));
+    const saved = logbook.trail;
+    const orig = window.fetch;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    window.fetch = async (u, i) => {
+      if (!String(u).includes("/api/logbook/trail")) return orig(u, i);
+      await gate;
+      return new Response(JSON.stringify({ map: shownMap, pieces: [[[1, 10, 10], [2, 11, 11]]] }), { headers: { "content-type": "application/json" } });
+    };
+    logbook.trail = {};
+    const p = loadTrail(true);
+    window.fetch = orig;
+    logbook.trail = {}; // forgotten while the request is under way
+    const forgotten = logbook.trail;
+    release();
+    await p;
+    const ok = Object.keys(forgotten).length === 0;
+    logbook.trail = saved;
+    return ok;
+  })()`));
   // The trail's past on each map.
   const trailOf = (m) => a.eval(`fetch("/api/logbook/trail?map=${m}", { cache: "no-store" }).then((r) => r.json())`);
   const tr = await trailOf("overworld");
@@ -8278,6 +8455,31 @@ async function bestOrderPhase() {
       on({ name: "Hood" }, memento), on({ name: "Boss" }, { name: "Boss" }), on({ name: "Boss" }, { name: "Boss", h: 60 }),
       on({ name: "Boss" }, { name: "Boss", dungeon: "m31_07" }), on(memento, { name: "Boss" })];
   })()`); return JSON.stringify(known) === JSON.stringify([false, true, true, true, false, true, false, false, false]); }, () => JSON.stringify(known));
+  // Finding 67: a redraw of the box looks at the route once, not once for
+  // each place.
+  let finds67 = -1;
+  await check("bestorder: the box looks at the route once for all its places", async () => {
+    finds67 = await a.eval(`(() => {
+    let finds = 0;
+    const progress = [];
+    progress.find = function (...args) { finds++; return Array.prototype.find.apply(this, args); };
+    const at = { map: "overworld", h: 5 };
+    const r = { id: "t67", name: "t67", next: 1, waypoints: Array.from({ length: 30 }, (_, i) => ({ id: i + 1, ...at, x: 1000 + i, y: 1000, name: "w" + i })), progress };
+    const saved = plan.data;
+    plan.data = { ...saved, routes: [r], active: "t67" };
+    try {
+      codexSelect.offerAll("Test", Array.from({ length: 40 }, (_, i) => ({ kind: "place", name: "p" + i, x: 2000 + i, y: 2000, ...at, key: "p" + i })));
+      return finds;
+    } catch (e) {
+      return String(e);
+    } finally {
+      plan.data = saved;
+      codexSelect.closeOffer();
+    }
+  })()`);
+    // Once for each waypoint (30), a few times over at most; for each place (40) it was 1,200.
+    return typeof finds67 === "number" && finds67 > 0 && finds67 <= 150;
+  }, () => `${finds67} looks at the progress`);
   // And to a new route named after the dungeon.
   await a.clickSel("#items-dungeons li button");
   await a.waitFor(`!!document.querySelector(".leaflet-popup .add-all")

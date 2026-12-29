@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::coords::MapName;
 use crate::order::{Stop, Unlock};
+use crate::paths::beyond::Beyond;
 use crate::paths::doors::{CRATER_WAY, STAR_FELL};
 use crate::paths::{Graph, Link, World};
 use crate::ways::{Gate, GateKind, STONESWORD_KEY, WorldState};
@@ -62,6 +63,13 @@ impl Planner {
             .iter()
             .flat_map(|g| g.gates().gates.iter())
             .chain(self.links.iter().filter_map(|l| l.gate.as_ref()))
+            .chain(self.raw.iter().flat_map(|g| g.beyond()).map(Beyond::gate))
+    }
+
+    /// The flags by which the gates to places without ground are done with.
+    fn over(&self) -> impl Iterator<Item = u32> + '_ {
+        let gates = self.raw.iter().flat_map(|g| g.beyond()).map(Beyond::gate);
+        gates.flat_map(|g| g.unless.iter().copied())
     }
 
     /// The flags that say which state a city is in: never turned on here,
@@ -80,7 +88,7 @@ impl Planner {
         let mut used: HashSet<u32> = HashSet::new();
         let mut counts = BTreeMap::new();
         for g in self.gates() {
-            used.extend(g.flags.iter().chain(&g.during));
+            used.extend(g.flags.iter().chain(&g.during).chain(&g.unless));
             for r in g.requirements() {
                 counts.insert(r.item, live.count(r.item).unwrap_or_default());
             }
@@ -88,6 +96,7 @@ impl Planner {
                 used.insert(a.flag);
             }
         }
+        used.extend(self.over());
         WorldState {
             known: live.known,
             flags: live.flags.intersection(&used).copied().collect(),
@@ -97,17 +106,23 @@ impl Planner {
             mounted: None,
             proven_falls: live.proven_falls_only(),
             met: Vec::new(),
+            opens_only: Vec::new(),
         }
     }
 
-    /// `now` with every gate open but the cities' states. Radahn's star has
-    /// fallen: Nokron opens by it, and all it takes is the ground it hit.
+    /// `now` with every gate open but the cities' states, and what a flag
+    /// would shut still as it is now. Radahn's star has fallen: Nokron opens
+    /// by it, and all it takes is the ground it hit.
     pub fn all(&self, now: &WorldState) -> WorldState {
         let keep = self.state_flags();
         let mut all = now.clone();
         if self.gates().any(|g| g.id == CRATER_WAY) {
             all.flags.insert(STAR_FELL);
         }
+        let shut_by = self.gates().flat_map(|g| g.unless.iter().copied());
+        all.opens_only = shut_by.filter(|f| !now.flags.contains(f)).collect();
+        all.opens_only.sort_unstable();
+        all.opens_only.dedup();
         for g in self.gates().filter(|g| !g.kind.is_state()) {
             all.flags
                 .extend(g.watched_flags().filter(|f| !keep.contains(f)));
@@ -115,6 +130,10 @@ impl Planner {
                 let held = all.count(r.item).unwrap_or_default();
                 all.count_item(r.item, r.count.saturating_sub(held));
             }
+        }
+        // That a gate leads nowhere any more opens nothing.
+        for f in self.over().filter(|f| !now.flags.contains(f)) {
+            all.flags.remove(&f);
         }
         all
     }
@@ -278,6 +297,80 @@ mod tests {
             assert_eq!(planner.now(&live), now);
         }
     }
+    /// With everything open, a connection its boss's death shuts stays as it
+    /// is now, beside the fog the same flag opens.
+    #[test]
+    fn everything_open_shuts_nothing() {
+        let gate = |flags: &[u32], unless: &[u32]| Gate {
+            flags: flags.to_vec(),
+            unless: unless.to_vec(),
+            free: flags.is_empty(),
+            ..Gate::transition(GateKind::Event, 1, [0.; 3], "test".into())
+        };
+        let (fog, into) = (gate(&[500], &[]), gate(&[], &[500]));
+        let link = |gate: &Gate| {
+            serde_json::from_value::<Link>(serde_json::json!({
+                "from": {"map": "overworld", "at": [0., 0., 0.]},
+                "to": {"map": "overworld", "at": [9., 0., 0.]},
+                "kind": "portal", "two_way": false, "entity": 1, "source": "test", "gate": gate,
+            }))
+            .unwrap()
+        };
+        let planner = Planner::new(vec![], vec![link(&fog), link(&into)]);
+        let mut live = WorldState::observed();
+        let now = planner.now(&live);
+        assert!(!fog.open_in(&now) && into.open_in(&now));
+        let all = planner.all(&now);
+        assert!(fog.open_in(&all) && into.open_in(&all));
+        // Once he is dead it is gone, in the plan and with everything open.
+        live.flags.insert(500);
+        let now = planner.now(&live);
+        assert!(!into.open_in(&now) && !into.open_in(&planner.all(&now)));
+    }
+
+    /// From a grace each, before they are beaten: the ways the travel hint
+    /// looks for, with every door open.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn graces_lead_to_bosses_a_scene_carries_the_player_to() {
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let raw: Vec<_> = (MapName::ALL.into_iter())
+            .filter_map(|m| graphs.raw(m, &|_| {}))
+            .collect();
+        let planner = Planner::new(raw, graphs.links().to_vec());
+        let now = planner.now(&WorldState::observed());
+        let world = planner.world_in(&planner.all(&now));
+        for l in planner
+            .links
+            .iter()
+            .filter(|l| l.gate.as_ref().is_some_and(|g| !g.unless.is_empty()))
+        {
+            let open = |s: &WorldState| l.available(false, s);
+            assert!(
+                !open(&now) || open(&planner.all(&now)),
+                "{} {:?}",
+                l.entity,
+                l.name
+            );
+        }
+        for id in [14000800, 34140850] {
+            let shuts = |l: &&Link| l.gate.as_ref().is_some_and(|g| g.unless.contains(&id));
+            let l = planner.links.iter().find(shuts).unwrap();
+            // The First Step, to where the scene sets the player down.
+            let r = world.find(
+                MapName::Overworld,
+                [3699.2, 7350.5, 92.0],
+                true,
+                l.to.map,
+                [l.to.at[0], l.to.at[1]],
+                Some(l.to.at[2]),
+            );
+            println!("{id} {:?}: {:?}", l.name, r.as_ref().map(|r| r.length_m));
+            assert!(r.is_ok(), "{id}");
+        }
+    }
+
     use crate::navigate::{Graphs, Here};
     use crate::order::{Plan, Warps, order_table, table_planned};
 

@@ -174,6 +174,14 @@ impl Row {
             gate.also = also.to_vec();
             gate.text = self.shut.into();
         }
+        // Where a fight carries the player on: a plan leads through it.
+        if self.more("boss").is_some() {
+            gate.kind = GateKind::Boss;
+        }
+        // It leads there no more once one of these is on.
+        gate.unless = (self.more("unless").unwrap_or_default().split('+'))
+            .filter_map(|n| n.parse().ok())
+            .collect();
         // As the build's own springs: open, with Torrent.
         let gate = (kind != LinkKind::Spring).then_some(gate);
         let mut link = Link {
@@ -187,6 +195,10 @@ impl Row {
             gate,
             doubtful: self.more("doubtful").is_some(),
         };
+        // The build's own links have what they ask for by now, this one not.
+        if kind == LinkKind::Spring {
+            super::asks::read(std::slice::from_mut(&mut link));
+        }
         super::asks::whistle(&mut link);
         link
     }
@@ -506,6 +518,21 @@ mod tests {
         assert!(l.to.at[2] - l.from.at[2] < 45.);
     }
 
+    /// The stairs above a sealed spring of the Rauh ruins begin 30.3 m from
+    /// its foot, just past what the build looks at.
+    #[test]
+    fn the_sealed_springs_far_ledge_asks_for_the_cairn_and_the_steed() {
+        let mut springs = rides_of(0).into_iter().filter(|l| l.needs.is_some());
+        let l = springs.find(|l| l.kind == LinkKind::Spring).unwrap();
+        assert!((l.to.at[2] - l.from.at[2]) < 64.);
+        let mut rider = with(&[]);
+        rider.count_item(crate::paths::asks::WHISTLE, 1);
+        assert!(!l.available(false, &rider));
+        rider.flags.insert(2044460500);
+        assert!(l.available(false, &rider));
+        assert!(!l.available(false, &with(&[2044460500])));
+    }
+
     #[test]
     fn a_way_from_another_map_comes_out_where_the_network_stands() {
         let r = rows().flatten().find(|r| r.kind == Kind::Lands).unwrap();
@@ -662,6 +689,27 @@ mod tests {
             assert!(l.available(false, &with(&[boss])));
             assert!(!l.available(true, &with(&[boss])));
         }
+    }
+
+    #[test]
+    fn the_chapels_gate_takes_a_key_and_the_last_fight_is_over_once_won() {
+        let gate = made(1034471610);
+        assert_eq!((gate.kind, gate.two_way), (LinkKind::Portal, false));
+        let shut = gate.stop(false, &with(&[])).unwrap();
+        assert_eq!(shut.says, "Needs an Imbued Sword Key");
+        assert_eq!((shut.item, shut.item_held), (Some(8186), Some(false)));
+        assert!(gate.available(false, &with(&[1034470610])));
+        // In, on to the second arena, and back up after the win.
+        let (lost, first, won) = (with(&[]), with(&[19000802]), with(&[19000802, 19000800]));
+        let open = |id, s: &WorldState| made(id).available(false, s);
+        assert!(open(19001500, &lost) && open(19001500, &first) && !open(19001500, &won));
+        assert!(!open(19002812, &lost) && open(19002812, &first) && !open(19002812, &won));
+        assert!(!open(19002814, &first) && open(19002814, &won));
+        let on = made(19002812).stop(false, &lost).unwrap();
+        assert_eq!(
+            on.says,
+            "Win the first fight. The game then carries you on."
+        );
     }
 
     #[test]

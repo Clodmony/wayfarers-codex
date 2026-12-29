@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use codex_core::coords::{BlockId, Layer, MapName, WorldMapper, map_px};
+use codex_core::kept::Unread;
 use serde::{Deserialize, Serialize};
 
 use crate::emevd::{self, Emevd};
@@ -988,9 +989,11 @@ pub fn ensure<'a>(
             built: false,
         });
     }
-    let mut file = build(source()?.as_ref(), params, rows, places, items, &names()?)?;
-    file.build = short_hash(&fp);
-    file.fingerprint = fp;
+    let source = source()?;
+    let mut file = build(source.as_ref(), params, rows, places, items, &names()?)?;
+    // Built without a file that could not be read: again at the next start.
+    file.fingerprint = Unread::mark(&source.unread(), &fp);
+    file.build = short_hash(&file.fingerprint);
     file.lang = places.lang.clone();
     std::fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     let json = serde_json::to_string(&file).map_err(|e| e.to_string())?;

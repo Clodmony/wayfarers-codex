@@ -29,6 +29,7 @@
 //!   after a talk) is listed without a position: its place has the map of
 //!   the block whose script gives it, or none (`common`), and no `x`/`y`.
 
+pub mod altered;
 pub mod bosses;
 pub mod bytes;
 pub mod category;
@@ -64,6 +65,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use codex_core::coords::{
     BlockId, Global, Layer, LegacyConv, MapName, TILE_SIZE, WorldMapper, map_px,
 };
+use codex_core::kept::Unread;
 use codex_map::archive::{Archive, Entry as ArchiveEntry, find_pem_keys, path_hash};
 use codex_map::mods::ModFiles;
 use codex_map::{Decompress, binder, game::decompress_dcx};
@@ -77,8 +79,10 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// Bumped when the file's layout or its contents' rules change. (20: what
 /// the 512 m and 1 km blocks place stood 128 m too far east and north. 21: the
-/// plants of [`OUT_OF_REACH`] are left out; 22: 15 more of them.)
-pub const FORMAT: u32 = 22;
+/// plants of [`OUT_OF_REACH`] are left out; 22: 15 more of them. 23: a list up
+/// to 0.5.7 may lack what a file that could not be read holds, without saying
+/// so.)
+pub const FORMAT: u32 = 23;
 /// [`ItemsFile::texts_from`]: the names come from the game's memory, or from
 /// its text files.
 pub const TEXTS_GAME: &str = "game";
@@ -1116,6 +1120,9 @@ pub struct Dungeon {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub msb_files: usize,
+    /// The map layouts, event scripts and talk scripts left out, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     /// Blocks found in more than one archive (the DLC's copy is used).
     pub msb_in_two_archives: usize,
     /// Map layouts and event scripts read from mods' files instead of
@@ -1548,16 +1555,23 @@ pub fn ensure(
     let mut file = build(&source, params, &names, progress)?;
     file.texts_from = texts_from.to_string();
     file.stats.texts_from_game_files = filled;
-    file.fingerprint = fp.clone();
-    file.build = short_hash(&fp);
     file.lang = lang.to_string();
     file.build_seconds = started.elapsed().as_secs_f32();
-    write_file(data_dir, &file)?;
+    keep(data_dir, &mut file, &fp, &source)?;
     Ok(Ready {
         file,
         path,
         built: true,
     })
+}
+
+/// Writes a list built from `source`: under the fingerprint `fp`, or, if a
+/// file could not be read, under one the next start does not take, so that
+/// it is built again then.
+fn keep(data_dir: &Path, file: &mut ItemsFile, fp: &str, source: &dyn Source) -> Result<()> {
+    file.fingerprint = Unread::mark(&source.unread(), fp);
+    file.build = short_hash(&file.fingerprint);
+    write_file(data_dir, file)
 }
 
 fn write_file(data_dir: &Path, file: &ItemsFile) -> Result<()> {
@@ -1605,6 +1619,11 @@ pub trait Source {
     fn mod_file_counts(&self) -> (usize, usize) {
         (0, 0)
     }
+    /// The files that could not be read so far (not those read and not
+    /// understood): what is built without them is not complete.
+    fn unread(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The archives of a game install.
@@ -1618,6 +1637,7 @@ pub struct GameFiles<'a> {
     /// Block name → where its binder of talk scripts is.
     talks: Vec<(String, FileAt)>,
     duplicates: usize,
+    unread: std::cell::RefCell<Unread>,
     mods: &'a ModFiles,
     oodle: &'a dyn Decompress,
 }
@@ -1787,6 +1807,7 @@ impl<'a> GameFiles<'a> {
             emevds,
             talks,
             duplicates,
+            unread: Default::default(),
             mods,
             oodle,
         })
@@ -1800,13 +1821,14 @@ impl<'a> GameFiles<'a> {
 
     /// A packed file: the mods' if they have it (and `mods`), else Data0's.
     fn packed(&self, path: &str, mods: bool) -> Option<Result<Vec<u8>>> {
-        if mods && let Some(bytes) = self.mods.read(path) {
-            return Some(bytes);
+        let mut unread = self.unread.borrow_mut();
+        if mods && let Some(f) = self.mods.find(path) {
+            return Some(unread.read(path, || read_mod(f)));
         }
         let mut archives = self.archives.borrow_mut();
         let data0 = &mut archives.iter_mut().find(|(n, _)| *n == "Data0")?.1;
         data0.find(path)?;
-        Some(data0.read(path))
+        Some(unread.read(path, || data0.read(path)))
     }
 
     /// The first of `<base>_dlc02`, `<base>_dlc01` and `<base>` the game
@@ -1897,41 +1919,57 @@ impl<'a> GameFiles<'a> {
         (count(&self.msbs), count(&self.emevds))
     }
 
-    fn read(&self, at: &FileAt) -> Result<Vec<u8>> {
-        match at {
-            FileAt::Mod(f) => codex_map::mods::read_file(f),
-            FileAt::Archive(i, entry) => self.archives.borrow_mut()[*i].1.read_entry(entry),
-        }
-        .and_then(|b| decompress_dcx(self.oodle, &b))
+    /// Reads and unpacks a file; `name` is what it is noted under if it
+    /// cannot be read.
+    fn read(&self, name: &str, at: &FileAt) -> Result<Vec<u8>> {
+        self.unread
+            .borrow_mut()
+            .read(name, || match at {
+                FileAt::Mod(f) => read_mod(f),
+                FileAt::Archive(i, entry) => self.archives.borrow_mut()[*i].1.read_entry(entry),
+            })
+            .and_then(|b| decompress_dcx(self.oodle, &b))
     }
+}
+
+/// A mod's file; its folder stays out of the reason, which is kept with the
+/// built list.
+fn read_mod(f: &codex_map::mods::ModFile) -> Result<Vec<u8>> {
+    codex_map::mods::read_file(f)
+        .map_err(|e| e.replace(&f.path.display().to_string(), "the mod's file"))
 }
 
 impl Source for GameFiles<'_> {
     fn each_msb(&self, each: &mut EachMsb) -> Result<()> {
         let total = self.msbs.len();
         for (done, (block, at)) in self.msbs.iter().enumerate() {
-            each(done + 1, total, block, self.read(at));
+            each(
+                done + 1,
+                total,
+                block,
+                self.read(&format!("{block}.msb"), at),
+            );
         }
         Ok(())
     }
 
     fn each_emevd(&self, each: &mut EachScript) -> Result<()> {
         for (name, at) in &self.emevds {
-            each(name, self.read(at));
+            each(name, self.read(&format!("{name}.emevd"), at));
         }
         Ok(())
     }
 
     fn each_talk(&self, each: &mut EachScript) -> Result<()> {
         for (name, at) in &self.talks {
-            each(name, self.read(at));
+            each(name, self.read(&format!("{name}.talkesdbnd"), at));
         }
         Ok(())
     }
 
     fn read_file(&self, path: &str) -> Option<Vec<u8>> {
         if let Some(f) = self.mods.find(path) {
-            return self.read(&FileAt::Mod(f.clone())).ok();
+            return self.read(path, &FileAt::Mod(f.clone())).ok();
         }
         let h = path_hash(path);
         let found = {
@@ -1946,7 +1984,7 @@ impl Source for GameFiles<'_> {
             })
         };
         let (i, e) = found?;
-        self.read(&FileAt::Archive(i, e)).ok()
+        self.read(path, &FileAt::Archive(i, e)).ok()
     }
 
     fn duplicates(&self) -> usize {
@@ -1955,6 +1993,10 @@ impl Source for GameFiles<'_> {
 
     fn mod_file_counts(&self) -> (usize, usize) {
         GameFiles::mod_file_counts(self)
+    }
+
+    fn unread(&self) -> Vec<String> {
+        self.unread.borrow().files().to_vec()
     }
 }
 
@@ -3664,7 +3706,10 @@ pub fn build(
                 name: name.to_string(),
                 emevd,
             }),
-            Err(_) => b.stats.rewards.scripts_unreadable += 1,
+            Err(e) => {
+                b.stats.rewards.scripts_unreadable += 1;
+                b.stats.left_out.push(format!("event script {name}: {e}"));
+            }
         }
     })?;
     let scan = rewards::scan(&scripts);
@@ -3690,16 +3735,18 @@ pub fn build(
     // The talk scripts: the shops they open, the flags they set and the
     // lots they hand out say which characters to keep from the layouts.
     let mut talks: Vec<merchants::Talk> = Vec::new();
-    source.each_talk(&mut |_, bytes| {
+    source.each_talk(&mut |name, bytes| {
+        let left_out = &mut b.stats.left_out;
         let st = &mut b.stats.merchants;
         st.talk_binders += 1;
-        let Ok(bnd) = bytes else {
-            st.talk_binders_unreadable += 1;
-            return;
-        };
-        let Ok(files) = binder::parse(&bnd) else {
-            st.talk_binders_unreadable += 1;
-            return;
+        let read = bytes.and_then(|bnd| Ok((binder::parse(&bnd)?, bnd)));
+        let (files, bnd) = match read {
+            Ok(r) => r,
+            Err(e) => {
+                st.talk_binders_unreadable += 1;
+                left_out.push(format!("talk scripts {name}: {e}"));
+                return;
+            }
         };
         for f in files {
             let file = f.name.rsplit(['\\', '/']).next().unwrap_or("");
@@ -3716,7 +3763,14 @@ pub fn build(
                         talks.push(talk);
                     }
                 }
-                _ => st.talk_scripts_unreadable += 1,
+                Some(Err(e)) => {
+                    st.talk_scripts_unreadable += 1;
+                    left_out.push(format!("talk script {name}/{file}: {e}"));
+                }
+                None => {
+                    st.talk_scripts_unreadable += 1;
+                    left_out.push(format!("talk script {name}/{file}: past the file's end"));
+                }
             }
         }
     })?;
@@ -3750,6 +3804,8 @@ pub fn build(
             failed[0]
         ));
     }
+    let failed = failed.into_iter().map(|f| format!("map layout {f}"));
+    b.stats.left_out.extend(failed);
     b.stats.msb_in_two_archives = source.duplicates();
     (b.stats.msb_from_mods, b.stats.scripts_from_mods) = source.mod_file_counts();
     b.phase_a = b.entries.keys().copied().collect();

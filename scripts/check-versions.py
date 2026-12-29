@@ -5,10 +5,7 @@
 
 The pinned fromsoftware-rs has fixed addresses for some game versions
 (`eldenring/src/rva.rs`: `(LANG_ID_EN, "2.7.2.0")`, ...). The DLL's list
-(`crates/codex-core/src/game_version.rs`, `SUPPORTED`) must be the same,
-and so must install.sh's `SUPPORTED_VERSIONS`. install.sh's
-`CODEX_VERSION` must be the crates' version (it names the release in the
-copies of the player's profile entries, as the DLL and install.exe do).
+(`crates/codex-core/src/game_version.rs`, `SUPPORTED`) must be the same.
 """
 
 import json
@@ -28,20 +25,8 @@ table = core[core.index("pub const SUPPORTED"):]
 table = table[: table.index("];")]
 ours = {(l, v) for v, l in re.findall(r'version:\s*"([\d.]+)",\s*language:\s*(\w+),', table)}
 
-install = open(os.path.join(root, "dist/install.sh")).read()
-script = set(re.search(r'^SUPPORTED_VERSIONS="([^"]*)"', install, re.M).group(1).split())
-
-release = next(p["version"] for p in meta["packages"] if p["name"] == "codex-dll")
-codex = re.search(r'^CODEX_VERSION=(\S+)$', install, re.M)
-codex = codex.group(1) if codex else None
-
 print(f"fromsoftware-rs {crate['version']}: {sorted(theirs)}")
 print(f"codex-core SUPPORTED: {sorted(ours)}")
-print(f"install.sh SUPPORTED_VERSIONS: {sorted(script)}")
-print(f"crates {release}, install.sh CODEX_VERSION {codex}")
-ok = bool(theirs) and theirs == ours and script == {v for _, v in ours}
-same_release = codex == release
-print("check-versions:", "PASS" if ok and same_release else
-      "FAIL the lists differ" if not ok else "FAIL install.sh's CODEX_VERSION is not the crates' version")
-ok = ok and same_release
+ok = bool(theirs) and theirs == ours
+print("check-versions:", "PASS" if ok else "FAIL the lists differ")
 sys.exit(0 if ok else 1)

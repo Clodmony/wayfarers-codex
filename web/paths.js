@@ -354,7 +354,9 @@ function walkGuide(next, p) {
     return { ...d, atLip };
   });
   const aboard = via[0]?.kind === "lift" && !!activeLift()?.hand_lift;
-  return { found: true, rest: a.rest, off: a.d > 40, a, via, aboard, then, thenShort, short, out, endsOff: path.ends_off_m || 0,
+  // The last connection leads where no ground is known: the way ends there.
+  const gate = via.length && (path.parts || []).length <= via.length ? via.at(-1) : null;
+  return { found: true, gate, rest: a.rest, off: a.d > 40, a, via, aboard, then, thenShort, short, out, endsOff: path.ends_off_m || 0,
     noWayIn: !!path.no_way_in, descent: descent(path),
     entrance: path.entrance || null, notes, blocked: path.blocked || null, shorterClosed: path.shorter_closed || null };
 }
@@ -526,6 +528,11 @@ const toClosed = (g) => (g.blocked && g.blocked.kind !== "wall" ? " to a closed 
 // take the lift down, then 430 m on foot".
 function crossText(g) {
   const v = g.via[0];
+  // A gate the mod knows no ground behind: what to do there, and no more.
+  if (g.gate && g.via.length === 1) {
+    const to = g.off ? "" : `${fmtDistance(g.rest)} to ${v.kind === "warp" ? "the way in" : viaName(v)}. `;
+    return to + (v.stance && isClose(g) ? `${v.stance} ` : "") + g.gate.name + noteText(g.notes);
+  }
   let t = g.aboard ? `on ${viaName(v)}` : `${g.off ? "" : `${fmtDistance(g.rest)} to ${viaName(v)}, `}${viaDo(v)}`;
   if (v.from.map !== v.to.map && v.kind !== "warp") t += ` to the ${MAP_TITLE[v.to.map] || v.to.map}`;
   t += `, then ${fmtDistance(g.then)} on foot${toClosed(g)}`;
@@ -535,6 +542,7 @@ function crossText(g) {
   const needs = g.via.filter((x) => x.needs).map((x) => x.needs);
   if (needs.length) t += ` · needs: ${needs.join("; ")}`;
   if (v.stance && isClose(g)) t += ` · ${v.stance.replace(/\.$/, "")}`;
+  if (g.gate) t += ` · ${g.gate.name}`;
   return t;
 }
 

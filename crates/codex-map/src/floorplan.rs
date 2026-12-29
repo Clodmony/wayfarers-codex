@@ -40,11 +40,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use codex_core::coords::{BlockId, MapName, WorldMapper};
+use codex_core::kept::Unread;
 use codex_core::paths::LinkKind;
 use serde::{Deserialize, Serialize};
 
+use crate::mods::ModFiles;
 use crate::navmesh::NavMesh;
-use crate::pathgraph::{Join, Navmeshes, Placement, ReadPassages, to_point};
+use crate::pathgraph::{Join, Layouts, Navmeshes, Placement, ReadPassages, to_point};
 use crate::{Decompress, Result};
 
 /// Bumped when the files change meaning, to force a rebuild.
@@ -54,8 +56,9 @@ pub const PLANS_FORMAT: u32 = 1;
 /// dungeons' hand-made ways and their marks: 4. Stage 50, more of those
 /// ways: 5. Stage 50b, the shared events' lifts and ladders on every
 /// map: 6. Stage 50c, a block's quarter meshes read too: 7. Stage 61, no
-/// deadly falls: 8.)
-pub const PLANS_PLAN: u32 = 8;
+/// deadly falls: 8. Plans up to 0.5.7 may lack the doors and lifts of a
+/// layout that could not be read, without saying so: 9.)
+pub const PLANS_PLAN: u32 = 9;
 /// The plans' folder in the data folder.
 pub const PLANS_DIR: &str = "dungeons";
 /// Its index.
@@ -2921,6 +2924,73 @@ mod tests {
         );
     }
 
+    /// A build that could not read a file is shown this evening, under an
+    /// address of its own, and never taken as complete at the next start.
+    #[test]
+    fn plans_built_without_a_file_are_built_again() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-floorplan-unread-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        let none = |unread: &[&str]| Layouts {
+            unread: unread.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let fp = fingerprint_of(PLANS_PLAN, "p1_v12_files", &BTreeMap::new());
+        let keep = |unread: &[String], layouts: &ReadPassages| {
+            let partial = dir.join("partial");
+            std::fs::create_dir_all(&partial).unwrap();
+            let layout_error = read_layouts(layouts).1;
+            let m = PlansManifest {
+                format: PLANS_FORMAT,
+                fingerprint: kept_as(&fp, unread, layout_error.as_deref()),
+                dungeons: BTreeMap::new(),
+                skipped: vec!["m30_09: no ground".into()],
+                layout_error,
+                build_seconds: 1.0,
+            };
+            publish(&partial, &dir.join("plans"), &m).unwrap();
+            (load_ready(&dir.join("plans"), &fp).is_some(), m)
+        };
+        // Everything read: kept, "no ground" or not.
+        let (kept, whole) = keep(&[], &|| Ok(none(&[])));
+        assert!(kept);
+        // The layouts not opened, one layout or one navmesh not read.
+        for (unread, layouts) in [
+            (vec![], Err("open Data2.bdt: in use".to_string())),
+            (vec![], Ok(none(&["m31_00_00_00"]))),
+            (vec!["navmesh 3".to_string()], Ok(none(&[]))),
+        ] {
+            let (kept, m) = keep(&unread, &|| layouts.clone());
+            assert!(!kept, "{m:?}");
+            assert_ne!(build_id(&m.fingerprint), build_id(&whole.fingerprint));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mods_layouts_are_part_of_the_plans_fingerprint() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("codex-floorplan-mod-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stamped = || with_mods("fp".into(), &ModFiles::scan(std::slice::from_ref(&dir)));
+        std::fs::create_dir_all(dir.join("menu")).unwrap();
+        std::fs::write(dir.join("menu/icons.tpf.dcx"), "icons").unwrap();
+        assert_eq!(stamped(), "fp", "no layouts: nobody builds again");
+        std::fs::create_dir_all(dir.join("map/mapstudio")).unwrap();
+        std::fs::write(dir.join("map/mapstudio/m31_00_00_00.msb.dcx"), "a").unwrap();
+        let with = stamped();
+        assert_ne!(with, "fp");
+        std::fs::write(dir.join("map/mapstudio/m31_00_00_00.msb.dcx"), "ab").unwrap();
+        assert_ne!(stamped(), with);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn plans_read_back() {
         let (m, _, _, _) = two_floors();
@@ -3014,15 +3084,26 @@ pub enum PlanEvent {
 }
 
 /// Identifies what the plans are built from: the plans' format and plan,
-/// the game's archives and conversion rows (as the paths do) and the
-/// dungeons' marks.
+/// the game's archives and conversion rows (as the paths do), the
+/// dungeons' marks and the mods' layouts and scripts (nothing without
+/// such files).
 pub fn fingerprint(
     game_dir: &Path,
     mapper: &WorldMapper,
     entrances: &BTreeMap<String, [f32; 3]>,
+    mods: &ModFiles,
 ) -> Result<String> {
     let paths = crate::pathgraph::fingerprint(game_dir, mapper)?;
-    Ok(fingerprint_of(PLANS_PLAN, &paths, entrances))
+    let fp = fingerprint_of(PLANS_PLAN, &paths, entrances);
+    Ok(with_mods(fp, mods))
+}
+
+/// `fingerprint` with the mods' files the passages are read from.
+fn with_mods(fingerprint: String, mods: &ModFiles) -> String {
+    match mods.stamp(&["/map/mapstudio", "/event"]) {
+        s if s.is_empty() => fingerprint,
+        s => format!("{fingerprint}_{s}"),
+    }
 }
 
 /// The fingerprint for a plan number, the paths' fingerprint (game files,
@@ -3056,19 +3137,21 @@ pub fn plan_path(dir: &Path, block: &str) -> PathBuf {
 /// Makes sure the floor plans in `<data_dir>/dungeons` were built from
 /// these game files, building them if not. `entrances`: each dungeon's
 /// mark on the map (short block name: pixel and height); `layouts`: the
-/// passages and connections (doors, fog walls, lifts), read only when the
-/// plans are built.
+/// passages and connections (doors, fog walls, lifts) of the game with the
+/// files of `mods`, read only when the plans are built.
+#[allow(clippy::too_many_arguments)]
 pub fn ensure_plans(
     game_dir: &Path,
     data_dir: &Path,
     oodle: &dyn Decompress,
     mapper: &WorldMapper,
     entrances: &BTreeMap<String, [f32; 3]>,
+    mods: &ModFiles,
     layouts: &ReadPassages,
     on: &mut dyn FnMut(PlanEvent),
 ) {
     let result = (|| -> Result<PlansManifest> {
-        let fp = fingerprint(game_dir, mapper, entrances)?;
+        let fp = fingerprint(game_dir, mapper, entrances, mods)?;
         let dir = data_dir.join(PLANS_DIR);
         if let Some(m) = load_ready(&dir, &fp) {
             return Ok(m);
@@ -3158,10 +3241,7 @@ fn build_all(
     }
     let total = source.found();
     progress(0, total);
-    let (layouts, layout_error) = match layouts() {
-        Ok(l) => (l, None),
-        Err(e) => (Default::default(), Some(e)),
-    };
+    let (layouts, layout_error) = read_layouts(layouts);
     let partial = dir.with_file_name(format!("{PLANS_DIR}.partial"));
     if partial.exists() {
         std::fs::remove_dir_all(&partial)
@@ -3203,20 +3283,46 @@ fn build_all(
         done += 1;
         progress(done, total);
     }
-    drop(source);
     let manifest = PlansManifest {
         format: PLANS_FORMAT,
-        fingerprint: fp.to_string(),
+        fingerprint: kept_as(fp, source.unread(), layout_error.as_deref()),
         dungeons,
         skipped,
         layout_error,
         build_seconds: started.elapsed().as_secs_f32(),
     };
-    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    drop(source);
+    publish(&partial, dir, &manifest)?;
+    Ok(manifest)
+}
+
+/// The passages and connections, and why they are missing or not complete.
+fn read_layouts(read: &ReadPassages) -> (Layouts, Option<String>) {
+    match read() {
+        Ok(l) => {
+            let error =
+                (!l.unread.is_empty()).then(|| format!("could not read {}", l.unread.join(", ")));
+            (l, error)
+        }
+        Err(e) => (Layouts::default(), Some(e)),
+    }
+}
+
+/// The fingerprint a build is kept under: `fp`, unless a file could not be
+/// read. Such plans are shown, and built again at the next start.
+fn kept_as(fp: &str, unread: &[String], layout_error: Option<&str>) -> String {
+    let mut unread = unread.to_vec();
+    unread.extend(layout_error.map(str::to_string));
+    Unread::mark(&unread, fp)
+}
+
+/// Writes the index of a finished build and puts it in the place of the one
+/// before.
+fn publish(partial: &Path, dir: &Path, manifest: &PlansManifest) -> Result<()> {
+    let json = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
     std::fs::write(partial.join(PLANS_INDEX), json).map_err(|e| format!("write index: {e}"))?;
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|e| format!("replace {}: {e}", dir.display()))?;
     }
-    std::fs::rename(&partial, dir).map_err(|e| format!("rename plans folder: {e}"))?;
-    Ok(manifest)
+    std::fs::rename(partial, dir).map_err(|e| format!("rename plans folder: {e}"))
 }

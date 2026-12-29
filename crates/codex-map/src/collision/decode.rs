@@ -151,6 +151,15 @@ impl Placement {
         }
         add(p, self.position)
     }
+
+    /// The corners of a box of the member, where the part stands (MSB metres).
+    pub fn corners(self, [lo, hi]: [Point; 2]) -> [Point; 8] {
+        std::array::from_fn(|k| {
+            self.apply(std::array::from_fn(|i| {
+                if k >> i & 1 == 0 { lo[i] } else { hi[i] }
+            }))
+        })
+    }
 }
 
 pub(super) struct Body {
@@ -193,6 +202,11 @@ impl Member {
             }
         }
         Ok(m)
+    }
+
+    /// The corners of every face of its bodies.
+    pub(super) fn faces(&self) -> impl Iterator<Item = [Point; 3]> {
+        (self.bodies.iter()).flat_map(|b| b.faces.iter().map(|t| t.p))
     }
 
     fn body(&mut self, c: Obj) -> Result<()> {

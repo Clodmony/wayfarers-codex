@@ -424,12 +424,10 @@ function setFollowMods(on) {
 
 async function fetchItems() {
   try {
-    const [st, picked] = await Promise.all([
-      fetch("/api/items", { cache: "no-store" }).then((r) => r.json()),
-      fetch("/api/items/picked", { cache: "no-store" }).then((r) => r.json()),
-    ]);
-    if (picked.known) onPicked({ all: picked.flags });
-    onStatus(st);
+    // (The picked-up flags come only through the event stream: it sends
+    // the whole list first and then the changes, so no older answer of a
+    // request can replace a newer state.)
+    onStatus(await fetch("/api/items", { cache: "no-store" }).then((r) => r.json()));
   } catch { /* the event stream brings it */ }
 }
 

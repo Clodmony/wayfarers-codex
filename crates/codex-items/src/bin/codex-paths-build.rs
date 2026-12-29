@@ -218,6 +218,7 @@ fn main() -> Result<(), String> {
             &oodle,
             &mapper,
             &entrances,
+            &mods,
             &layouts,
             &mut |ev| match ev {
                 codex_map::floorplan::PlanEvent::Building(done, total) => {
@@ -247,6 +248,7 @@ fn main() -> Result<(), String> {
         // {failed_msg, dummy, item_type, item}); without it only the
         // scripts' gates.
         p.gates = codex_items::gates::read(&files, &mapper, &rows)?;
+        p.unread = codex_items::Source::unread(&files);
         println!(
             "{} passages, {} connections and {} gates read ({} ObjAct rows)",
             p.passages.len(),
@@ -1921,8 +1923,9 @@ fn check_legacy(
                 .push((kind.into(), name, map, [x, y, h]));
         }
     }
-    // The open world's nodes: those of no block placed by a conversion
-    // row (the legacy dungeons, the small dungeons, the underground).
+    // The open world's nodes: those on the ground of no block placed by a
+    // conversion row (the legacy dungeons, the small dungeons, the
+    // underground).
     let manifest: Value = std::fs::read_to_string(dir.join("paths.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -1941,13 +1944,16 @@ fn check_legacy(
             .any(|m| manifest["maps"][m.as_str()]["legacy"][format!("{block}_00_00")].is_array())
     };
     let maps: Vec<MapName> = graphs.keys().copied().collect();
-    let open: Vec<Vec<[u32; 2]>> = maps.iter().map(|&m| ranges(m)).collect();
+    let inner: Vec<Vec<bool>> = (maps.iter())
+        .map(|&m| {
+            let file = manifest["maps"][m.as_str()]["nodes"].as_u64();
+            standing_on(&graphs[&m], file, &ranges(m))
+        })
+        .collect();
     let open_world = |reach: &Vec<Vec<bool>>| {
         reach.iter().enumerate().any(|(gi, v)| {
             maps.get(gi).is_some_and(|m| *m != MapName::Underground)
-                && v.iter().enumerate().any(|(n, &r)| {
-                    r && !open[gi].iter().any(|[a, b]| (*a..*b).contains(&(n as u32)))
-                })
+                && v.iter().zip(&inner[gi]).any(|(&r, &inner)| r && !inner)
         })
     };
     let mut graph = |m: MapName| graphs.get(&m).cloned();
@@ -2624,8 +2630,63 @@ fn why_missed(
     )
 }
 
+/// How far a point of the calculated network may stand from the build's own
+/// points and still belong to their block.
+const SAME_GROUND_M: f32 = 8.0;
+
+/// Which points stand on the ground of `ranges`, blocks of the build as
+/// `paths.json` lists them. The ranges name the build's own points, the first
+/// `file`. The calculated network's come after those and belong where the
+/// nearest of them stands (a point it gave way to keeps its place).
+fn standing_on(g: &codex_core::paths::Graph, file: Option<u64>, ranges: &[[u32; 2]]) -> Vec<bool> {
+    let all = g.node_count() as u32;
+    let file = file.map_or(all, |f| all.min(f as u32));
+    let own = |n: u32| ranges.iter().any(|[a, b]| (*a..*b).contains(&n));
+    let cell = |p: [f32; 3]| [p[0], p[1]].map(|v| (v / SAME_GROUND_M).floor() as i32);
+    let mut cells: std::collections::HashMap<[i32; 2], Vec<u32>> = Default::default();
+    for n in 0..file {
+        cells.entry(cell(g.position(n))).or_default().push(n);
+    }
+    let nearest = |p: [f32; 3]| {
+        let [x, y] = cell(p);
+        (x - 1..=x + 1)
+            .flat_map(|x| (y - 1..=y + 1).map(move |y| [x, y]))
+            .filter_map(|c| cells.get(&c))
+            .flatten()
+            .map(|&n| {
+                let q = g.position(n);
+                let far = (p[0] - q[0]).hypot(p[1] - q[1]) + 3.0 * (p[2] - q[2]).abs();
+                (far, n)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|&(far, _)| far <= SAME_GROUND_M)
+    };
+    (0..all)
+        .map(|n| match n < file {
+            true => own(n),
+            false => nearest(g.position(n)).is_some_and(|(_, m)| own(m)),
+        })
+        .collect()
+}
+
+/// The points [`pieces_report`] looks at: those on the block's ground, without
+/// the ones no way leads to or from once the calculated network is in.
+fn block_points(g: &codex_core::paths::Graph, file: Option<u64>, range: [u32; 2]) -> Vec<u32> {
+    let all = 0..g.node_count() as u32;
+    let mut used = vec![g.exact_points() == 0; g.node_count()];
+    for n in all.clone() {
+        for m in g.edges(n) {
+            used[n as usize] = true;
+            used[m as usize] = true;
+        }
+    }
+    let on = standing_on(g, file, &[range]);
+    all.filter(|&n| on[n as usize] && used[n as usize])
+        .collect()
+}
+
 /// `INSIDE_PIECES`: a dungeon's pieces of graph (nodes joined by edges
-/// either way) in its node range, which the walk from its mark reaches,
+/// either way) on its own ground, which the walk from its mark reaches,
 /// and for each piece not reached the nearest reached node (the gap a
 /// way would have to cross); then each place's nearest node and piece.
 fn pieces_report(
@@ -2637,14 +2698,15 @@ fn pieces_report(
     mark: [f32; 3],
     list: &[(String, String, [f32; 3])],
 ) {
-    let Some(range) = std::fs::read_to_string(dir.join("paths.json"))
+    let Some((range, file)) = std::fs::read_to_string(dir.join("paths.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| {
             let r = v["maps"][map.as_str()]["legacy"][format!("{d}_00_00")]
                 .as_array()?
                 .clone();
-            Some([r.first()?.as_u64()? as u32, r.get(1)?.as_u64()? as u32])
+            let range = [r.first()?.as_u64()? as u32, r.get(1)?.as_u64()? as u32];
+            Some((range, v["maps"][map.as_str()]["nodes"].as_u64()))
         })
     else {
         println!("  {d}: no node range");
@@ -2669,46 +2731,50 @@ fn pieces_report(
         back.as_ref()
             .is_some_and(|t| t.get(gi).is_some_and(|v| v[n as usize]))
     };
-    // Pieces within the range: union-find over edges inside it.
-    let (a, b) = (range[0], range[1]);
-    let mut up: Vec<u32> = (a..b).collect();
-    fn root(up: &mut [u32], a0: u32, mut x: u32) -> u32 {
-        while up[(x - a0) as usize] != x {
-            let p = up[(x - a0) as usize];
-            up[(x - a0) as usize] = up[(p - a0) as usize];
+    // Pieces within the block: union-find over edges inside it.
+    let own = block_points(g, file, range);
+    let mut inside = vec![false; g.node_count()];
+    for &n in &own {
+        inside[n as usize] = true;
+    }
+    let mut up: Vec<u32> = (0..g.node_count() as u32).collect();
+    fn root(up: &mut [u32], mut x: u32) -> u32 {
+        while up[x as usize] != x {
+            let p = up[x as usize];
+            up[x as usize] = up[p as usize];
             x = p;
         }
         x
     }
-    for n in a..b {
+    for &n in &own {
         for m in g.edges(n) {
-            if m >= a && m < b {
-                let (x, y) = (root(&mut up, a, n), root(&mut up, a, m));
+            if inside[m as usize] {
+                let (x, y) = (root(&mut up, n), root(&mut up, m));
                 if x != y {
-                    up[(x - a) as usize] = y;
+                    up[x as usize] = y;
                 }
             }
         }
     }
     let mut pieces: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
-    for n in a..b {
-        let r = root(&mut up, a, n);
+    for &n in &own {
+        let r = root(&mut up, n);
         pieces.entry(r).or_default().push(n);
     }
-    let reached: Vec<u32> = (a..b).filter(|&n| seen(n)).collect();
+    let reached: Vec<u32> = own.iter().copied().filter(|&n| seen(n)).collect();
     // `INSIDE_DUMP=<file>`: every node of the range, its place, its
     // piece, and whether the walk from the mark reaches it and it walks
     // back (CSV).
     if let Ok(path) = std::env::var("INSIDE_DUMP") {
         let mut t = String::from("node,x,y,h,piece,reached,back\n");
-        for n in a..b {
+        for &n in &own {
             let q = g.position(n);
             t += &format!(
                 "{n},{:.1},{:.1},{:.1},{},{},{}\n",
                 q[0],
                 q[1],
                 q[2],
-                root(&mut up, a, n),
+                root(&mut up, n),
                 u8::from(seen(n)),
                 u8::from(seen_back(n))
             );
@@ -2716,10 +2782,10 @@ fn pieces_report(
         let _ = std::fs::write(&path, t);
     }
     println!(
-        "  {d}: nodes {a}..{b}, {} pieces, {} of {} nodes reached from the mark ({:.1}, {:.1}, {:.1})",
+        "  {d}: {} pieces, {} of {} nodes reached from the mark ({:.1}, {:.1}, {:.1})",
         pieces.len(),
         reached.len(),
-        b - a,
+        own.len(),
         mark[0],
         mark[1],
         mark[2]
@@ -2740,7 +2806,7 @@ fn pieces_report(
         let out_edges = nodes
             .iter()
             .flat_map(|&n| g.edges(n).map(move |m| (n, m)))
-            .filter(|&(_, m)| m < a || m >= b)
+            .filter(|&(_, m)| !inside[m as usize])
             .count();
         let mut gap = String::new();
         if in_ == 0 && !reached.is_empty() {
@@ -2852,7 +2918,7 @@ fn pieces_report(
         let f: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
         (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
     }) {
-        let mut ns: Vec<u32> = (a..b)
+        let mut ns: Vec<u32> = (own.iter().copied())
             .filter(|&n| {
                 let p = g.position(n);
                 p[0] >= bx[0] && p[0] <= bx[2] && p[1] >= bx[1] && p[1] <= bx[3]
@@ -2861,13 +2927,15 @@ fn pieces_report(
         ns.sort_by(|&x, &y| g.position(x)[2].total_cmp(&g.position(y)[2]));
         for n in ns {
             let p = g.position(n);
-            let into: Vec<u32> = (a..b).filter(|&m| g.edges(m).contains(&n)).collect();
+            let into: Vec<u32> = (own.iter().copied())
+                .filter(|&m| g.edges(m).contains(&n))
+                .collect();
             println!(
                 "      node {n} {:.1},{:.1},{:.1} piece {}{} -> {:?} <- {:?}",
                 p[0],
                 p[1],
                 p[2],
-                root(&mut up, a, n),
+                root(&mut up, n),
                 if seen(n) { " reached" } else { "" },
                 g.edges(n),
                 into
@@ -2875,7 +2943,7 @@ fn pieces_report(
         }
     }
     for (kind, what, at) in list {
-        let best = (a..b).min_by(|&x, &y| {
+        let best = own.iter().copied().min_by(|&x, &y| {
             let k = |n: u32| {
                 let p = g.position(n);
                 (p[0] - at[0]).hypot(p[1] - at[1]) + 3.0 * (p[2] - at[2]).abs()
@@ -2889,7 +2957,7 @@ fn pieces_report(
                 at[0],
                 at[1],
                 at[2],
-                root(&mut up, a, n),
+                root(&mut up, n),
                 p[0],
                 p[1],
                 p[2],
@@ -3718,6 +3786,34 @@ mod census_tests {
         assert_eq!(live.flags, expected.flags);
         assert_eq!(live.items, expected.items);
         assert_eq!(live.inventory.unwrap(), [(40, 2), (2, 1)].into());
+    }
+
+    #[test]
+    fn a_calculated_point_belongs_to_the_ground_it_stands_on() {
+        let mut b = GraphBuilder::default();
+        // The build's: two of a castle, one of the land, one of a cave below.
+        for p in [[0., 0., 50.], [4., 0., 50.], [40., 0., 50.], [2., 0., 20.]] {
+            b.add_node(p);
+        }
+        // The calculated: in the castle, on the land, in the cave, far off.
+        for p in [
+            [2., 1., 50.5],
+            [41., 1., 50.],
+            [3., 1., 20.],
+            [90., 0., 50.],
+        ] {
+            b.add_node(p);
+        }
+        b.add_edge(4, 5);
+        let g = b.finish(MapName::Overworld);
+        let castle = [[0, 2]];
+        let on = standing_on(&g, Some(4), &castle);
+        assert_eq!(on, [true, true, false, false, true, false, false, false]);
+        let cave = standing_on(&g, Some(4), &[[3, 4]]);
+        assert_eq!(cave, [false, false, false, true, false, false, true, false]);
+        // A build without the count: its own numbers only.
+        assert!(!standing_on(&g, None, &castle)[4]);
+        assert_eq!(block_points(&g, Some(4), castle[0]), [0, 1, 4]);
     }
 
     #[test]

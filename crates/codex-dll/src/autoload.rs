@@ -82,7 +82,7 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 /// window releases all directions. Never switch focus for a trial.
 #[derive(Default)]
 pub struct Movement {
-    held: [bool; 5],
+    held: [bool; 6],
     jump_on_f: bool,
 }
 
@@ -93,18 +93,23 @@ impl Movement {
     }
 
     pub fn set(&mut self, keys: [i8; 2]) -> bool {
-        self.set_trial(keys, false)
+        self.set_trial(keys, false, false)
     }
-    pub fn set_trial(&mut self, [f, r]: [i8; 2], jump: bool) -> bool {
-        let mut want = [f > 0, f < 0, r > 0, r < 0, jump];
+    pub fn set_trial(&mut self, [f, r]: [i8; 2], jump: bool, sprint: bool) -> bool {
+        let mut want = [f > 0, f < 0, r > 0, r < 0, jump, sprint];
         let mut ok = true;
         if want.contains(&true)
             && !game_window().is_some_and(|w| unsafe { GetForegroundWindow() } == w)
         {
-            want = [false; 5];
+            want = [false; 6];
             ok = false;
         }
-        let keys = if self.jump_on_f { *b"WSDAF" } else { *b"WSDA " };
+        // The last one is Shift, the game's key to sprint.
+        let keys = if self.jump_on_f {
+            *b"WSDAF\x10"
+        } else {
+            *b"WSDA \x10"
+        };
         for ((held, down), vk) in self.held.iter_mut().zip(want).zip(keys) {
             if down != *held {
                 let sent = unsafe {

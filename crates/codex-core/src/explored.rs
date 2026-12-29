@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::coords::MapName;
+use crate::kept::Kept;
 
 pub const FORMAT: &str = "wayfarers-codex-explored";
 pub const VERSION: u32 = 1;
@@ -194,6 +195,17 @@ impl Explored {
         self.maps.get(&map).map_or(0, Bits::count)
     }
 
+    /// Adds the cells of `other` (a file that could be read again later):
+    /// nothing explored meanwhile is lost.
+    pub fn merge(&mut self, other: &Explored) {
+        for (m, b) in &other.maps {
+            let mine = self.maps.entry(*m).or_default();
+            for (w, o) in mine.0.iter_mut().zip(&b.0) {
+                *w |= o;
+            }
+        }
+    }
+
     /// The player stands at (x, y) on `map`: the cells around it, and
     /// around the way from the last position if it was close, count as
     /// explored. Returns the cells new to the map.
@@ -279,6 +291,15 @@ impl Explored {
     }
 }
 
+/// One character's explored map as read from its file.
+pub struct Loaded {
+    pub data: Explored,
+    /// For the page: why the file was set aside or is held.
+    pub problem: Option<String>,
+    /// The file is there but could not be read: never save over it.
+    pub held: bool,
+}
+
 /// The `explored/` folder of the data folder.
 pub struct ExploredStore {
     dir: PathBuf,
@@ -296,47 +317,75 @@ impl ExploredStore {
         crate::store::valid_id(key).then(|| self.dir.join(format!("{key}.json")))
     }
 
-    /// The character's explored map: empty for a new character. An
-    /// unreadable file is set aside (`.unreadable`) and reported, so the
-    /// next save does not overwrite it.
+    /// The character's explored map: empty for a new character. A file
+    /// that does not parse is set aside (`.unreadable`) and reported, so
+    /// the next save does not overwrite it.
     pub fn load(&self, key: &str) -> (Explored, Option<String>) {
+        let l = self.read(key, true);
+        (l.data, l.problem)
+    }
+
+    /// The character's explored map as [`ExploredStore::load`], and
+    /// whether its file is there but could not be read (`held`): the
+    /// caller then must not save over it and tries again later. `wait`:
+    /// first try again for about a second (never on the game's frame
+    /// thread).
+    pub fn read(&self, key: &str, wait: bool) -> Loaded {
+        let empty = |problem: Option<String>, held: bool| Loaded {
+            data: Explored::default(),
+            problem,
+            held,
+        };
         let Some(path) = self.path(key) else {
-            return (Explored::default(), Some(format!("bad key {key:?}")));
+            return empty(Some(format!("bad key {key:?}")), false);
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return (Explored::default(), None);
+        let got = if wait {
+            crate::kept::read_kept(&path)
+        } else {
+            crate::kept::read_once(&path)
         };
-        match serde_json::from_str::<File>(&text)
+        let bytes = match got {
+            Kept::Missing => return empty(None, false),
+            Kept::Held(why) => {
+                let name = format!("explored/{key}.json");
+                return empty(Some(crate::kept::held_sentence(&name, &why)), true);
+            }
+            Kept::Read(b) => b,
+        };
+        let ok = |data| Loaded {
+            data,
+            problem: None,
+            held: false,
+        };
+        match serde_json::from_slice::<File>(&bytes)
             .map_err(|e| e.to_string())
             .and_then(Explored::from_file)
         {
-            Ok(e) => (e, None),
+            Ok(e) => ok(e),
             Err(e) => {
                 let aside = path.with_extension("json.unreadable");
                 let _ = std::fs::rename(&path, &aside);
-                (
-                    Explored::default(),
+                empty(
                     Some(format!(
                         "explored/{key}.json: {e} (kept as {key}.json.unreadable)"
                     )),
+                    false,
                 )
             }
         }
     }
 
-    /// Writes the character's explored map (through a `.tmp` file and a
-    /// rename, so a crash never leaves half a file).
+    /// Writes the character's explored map (as every data file: through a
+    /// `.tmp` file put on the disk and a rename, so neither a crash nor a
+    /// power cut leaves half a file or an empty one).
     pub fn save(&self, character: &Character, explored: &Explored) -> Result<(), String> {
         let path = self
             .path(&character.key)
             .ok_or_else(|| format!("bad key {:?}", character.key))?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let mut bytes =
             serde_json::to_vec(&explored.to_file(character)).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        crate::store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
     }
 
     /// Forgets the character's explored map: its file is removed.
@@ -449,7 +498,10 @@ mod tests {
         assert_eq!(e, Explored::default());
         e.walk(MapName::Overworld, 3671.0, 7216.0);
         e.walk(MapName::Dlc, 100.0, 100.0);
+        let synced = crate::store::SYNCED.with(|n| n.get());
         store.save(&who, &e).unwrap();
+        // On the disk before the rename, as every data file.
+        assert_eq!(crate::store::SYNCED.with(|n| n.get()), synced + 1);
         let (back, problem) = store.load(&who.key);
         assert!(problem.is_none());
         assert_eq!(back.all(), e.all());

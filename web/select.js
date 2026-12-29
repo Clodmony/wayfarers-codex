@@ -61,14 +61,19 @@
   // are told apart by their flags: two may lie on one spot, and one may
   // have several. Waypoints from before they carried flags go by spot and
   // name.
-  function onRoute(r, c) {
-    if (!r) return false;
+  // `index`: the route's waypoints ahead worked out once (`routeIndex`),
+  // for a list of places, not anew for each.
+  function routeIndex(r) {
     const ahead = r.waypoints.filter((w) => !doneOf(r, w));
+    return { covered: new Set(ahead.flatMap((w) => w.items || [])), bare: ahead.filter((w) => !(w.items || []).length) };
+  }
+  function onRoute(r, c, index) {
+    if (!r) return false;
+    const { covered, bare } = index || routeIndex(r);
     const flags = c.items || [];
-    if (!flags.length) return ahead.some((w) => !(w.items || []).length && sameSpot(w, c));
-    const covered = new Set(ahead.flatMap((w) => w.items || []));
+    if (!flags.length) return bare.some((w) => sameSpot(w, c));
     return flags.every((f) => covered.has(f))
-      || ahead.some((w) => !(w.items || []).length && w.name === (c.name || "").slice(0, 80) && sameSpot(w, c));
+      || bare.some((w) => w.name === (c.name || "").slice(0, 80) && sameSpot(w, c));
   }
 
   const summaryText = (list) => {
@@ -123,7 +128,8 @@
     const list = chosen();
     const r = activeRoute();
     const toCurrent = r && !isWalked(r) ? r : null;
-    const fresh = toCurrent ? list.filter((c) => !onRoute(toCurrent, c)) : list;
+    const index = toCurrent && routeIndex(toCurrent);
+    const fresh = toCurrent ? list.filter((c) => !onRoute(toCurrent, c, index)) : list;
     const tooMany = list.length > ORDER_MAX;
     const lines = [];
     lines.push(el("h2", { id: "select-title", class: "select-title", textContent: `Add all: ${offer.title}` }));
@@ -195,7 +201,7 @@
   async function bestOrder(points, from, keepFirst = 0, tries = 1) {
     for (;;) {
       try {
-        return await api("POST", "/api/path/order", { from, points: points.map(stopOf), keep_first: keepFirst, travel: travelOn() });
+        return await api("POST", "/api/path/order", { from, points: points.map(stopOf), keep_first: keepFirst, travel: travelOn() }, plan.orderMs(points.length));
       } catch (e) {
         // The world changed while it was worked out (a door opened): again.
         if (e.status !== 409 || --tries < 1) return null;
@@ -206,7 +212,7 @@
 
   // The same, asked for by the player: the wait for many stops is said.
   function askedOrder(points, from, keepFirst) {
-    if (points.length >= SAY_WAIT) toast(`Working out the best order of ${points.length} stops…`, 120000);
+    if (points.length >= SAY_WAIT) toast(`Working out the best order of ${points.length} stops…`, plan.orderMs(points.length));
     return bestOrder(points, from, keepFirst, 3);
   }
 
@@ -299,7 +305,8 @@
     closeOffer();
     enqueue(async () => {
       let r = mode === "current" ? activeRoute() : null;
-      const all = r ? list.filter((c) => !onRoute(r, c)) : list;
+      const index = r && routeIndex(r);
+      const all = r ? list.filter((c) => !onRoute(r, c, index)) : list;
       if (!all.length) return;
       // Those waiting on a quest or locked go last (stage 72), unordered.
       const points = all.map((c) => waypointFrom(c));

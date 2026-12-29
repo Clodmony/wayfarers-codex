@@ -1,9 +1,12 @@
 # What the game's files say of every door a player opens at the door itself (ObjActParam, layouts, event scripts).
-# map, door, kind (key: with its goods), yaw of the side it opens from, x, y, height, flags, how the side is known: the region of common_func 90005512, the action's point on the model, the event that keeps it open, or tried in the game, half its width
+# map, door, kind (key: with its goods; event: locked until its flag is on), yaw of the side it opens from, x, y, height, flags, how the side is known: the region of common_func 90005512, the action's point on the model, the event that keeps it open, or tried in the game, half its width
+overworld	10001540	event	-40.0	3061.4	6419.9	354.7	10000800	event 10002810	3.0
 overworld	10001560	one_way	-103.4	3046.4	6566.9	345.2	10000560,10008560	region	0.7
 overworld	10001562	one_way	-116.3	3099.1	6741.1	340.7	10000562,10008562	point	0.7
 overworld	10001564	key:8010	153.7	3081.1	6720.9	332.9	10000564,10008564	point	0.7
 overworld	10001566	one_way	-26.3	3135.5	6716.0	349.1	10000566,10008566	region	0.7
+overworld	10011540	event	60.3	2801.0	6780.1	340.7	60210,10018540	event 10012504	1.25
+overworld	10011560	open	60.2	2794.9	6771.6	340.7	10018560	event 10012560: open from flag 102 on, the end of the first visit	0.65
 overworld	11001542	one_way	135.0	4292.9	3493.9	1030.0	11008542	point	1.6
 overworld	11001544	open	-	4204.9	3566.5	1054.9	11008544	event 50	2.9
 overworld	11001546	one_way	150.0	4217.4	3588.5	1054.9	11008546	point	2.9

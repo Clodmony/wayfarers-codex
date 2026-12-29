@@ -253,6 +253,9 @@ pub fn build(
                 if r.built { "built now" } else { "built before" },
                 started.elapsed().as_secs_f32()
             ));
+            for file in &f.stats.left_out {
+                log(&format!("items: left out {file}"));
+            }
             if r.built {
                 log(&format!(
                     "items stats: {}",

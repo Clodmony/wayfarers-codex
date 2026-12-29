@@ -934,7 +934,7 @@ pub fn event_lifts(calls: &crate::shadow::Calls, found: &Found, have: &[Link]) -
 
 /// The passages and the connections of the game's files. A file that
 /// cannot be read is skipped (what it holds is missing, the rest is
-/// kept).
+/// kept) and named in [`Layouts::unread`].
 pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Layouts> {
     // The scripts first: they say which entities to look for.
     let mut scripts: Vec<Emevd> = Vec::new();
@@ -1113,6 +1113,7 @@ pub fn read(src: &dyn Source, mapper: &WorldMapper) -> Result<Layouts> {
             ));
         }
     }
+    out.unread = src.unread();
     codex_core::ways::actions::deduplicate(&mut out.links);
     // The open world's castles and ruins: their meshes get the dungeons'
     // gap rules (stage 50e).

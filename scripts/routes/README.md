@@ -10,7 +10,7 @@ Run them before a change of `exact_*.bin` or of the gates goes in:
 | `shut.sh` | Each gate shut: does the mod still find every way the ground allows, and does it name the open one? | `shut/known.tsv` |
 | `states.sh` | Doors as they really stand, alone, in pairs and in threes: is a place lost? | `states/known.json.gz`, `states/first-known.tsv` |
 | `reach.sh` | Every place from the start and from the graces: lost, or a much longer way? Is a grace locked in? | `states/graces.json.gz` |
-| `table.sh` | Do the tables hold what they must, and does the judge pass what is new in them? | `table/ends-moved.tsv`, `table/ends-none.tsv` |
+| `table.sh` | Do the tables hold what they must, and does the judge pass what is new in them? | `table/ends-moved.tsv`, `table/ends-none.tsv`, `table/judge-old.tsv` |
 
 `states.sh` also counts as a first-time player: a lift that has to be switched on from its other stop stands still
 until that stop is come to on foot. All other counts take these lifts as switched on. A second run starts with every

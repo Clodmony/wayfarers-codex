@@ -31,7 +31,6 @@ fn data(map: MapName) -> Option<&'static [u8]> {
 }
 
 /// The map's network as it is shipped, while it is switched on.
-#[cfg(test)]
 pub(super) fn in_use(map: MapName) -> Option<Table> {
     let d = data(map).filter(|_| enabled())?;
     let nodes = u32::from_le_bytes(d[40..44].try_into().unwrap());
@@ -109,13 +108,15 @@ pub(super) struct Table {
     leaps: Vec<Leap>,
 }
 
-#[cfg(test)]
 impl Table {
     /// Whether plan 35 gives way at `p`.
     pub(super) fn inner(&self, p: Point) -> bool {
         self.cells.inner(p)
     }
+}
 
+#[cfg(test)]
+impl Table {
     /// Whether nothing proves the kept plan 35 link `e`.
     pub(super) fn doubts(&self, e: (u32, u32)) -> bool {
         self.doubtful.contains(&e) || self.unproved.contains(&e)

@@ -25,6 +25,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::coords::MapName;
+use crate::paths::beyond::{Beyond, leaves, together};
 use crate::paths::decks::Deck;
 use crate::paths::foes;
 use crate::paths::{
@@ -203,6 +204,10 @@ impl WalkWatch {
                 }
             }
         }
+        // The gate a place without ground stands for, open or shut.
+        let to = &path.target;
+        let beyond = (graphs.raw.get(&to.map)).and_then(|g| g.beyond_at([to.x, to.y], to.h));
+        check.stops.extend(beyond.map(|b| b.gate().clone()));
         for b in path.blocked.iter().chain(&path.shorter_closed) {
             check.action |= b.action.is_some();
             check.stops.extend(
@@ -604,6 +609,54 @@ impl PathVia {
             to: v.to,
         }
     }
+}
+
+/// Whether the player at `here` has to go through the gate of `b` for the
+/// place: not one who stands in there already.
+fn leads_out(b: &Beyond, here: &Here, place: &Target) -> bool {
+    let inside = b.link.to.map == here.map && b.holds(&here.at);
+    b.link.to.map == place.map
+        && place.h.is_some_and(|h| b.holds(&[place.x, place.y, h]))
+        && !inside
+}
+
+/// The area without ground `place` lies in ([`crate::paths::beyond`]), as the
+/// player's world leaves it.
+fn beyond_of<'a>(
+    here: &Here,
+    place: &Target,
+    graph: Option<&'a Graph>,
+    world: Option<&'a World>,
+) -> Option<&'a Beyond> {
+    let g = graph
+        .filter(|g| g.map == place.map)
+        .or_else(|| world?.graph_at(place.map))?;
+    g.beyond_at([place.x, place.y], place.h)
+        .filter(|b| leads_out(b, here, place))
+}
+
+/// The place itself, or the ground before the gate it stands for.
+fn at_gate(place: &Target, beyond: Option<&Beyond>) -> Target {
+    let mut to = place.clone();
+    if let Some(b) = beyond {
+        (to.x, to.y, to.h) = (b.ground[0], b.ground[1], Some(b.ground[2]));
+        to.dungeon = None;
+    }
+    to
+}
+
+/// The gate of such an area as the connection a way ends at.
+fn through(l: &Link) -> PathVia {
+    PathVia::of(&Via {
+        link: 0,
+        back: false,
+        kind: l.kind,
+        from: l.from,
+        to: l.to,
+        needs: None,
+        name: l.name.clone(),
+        step_off: None,
+    })
 }
 
 fn parts_of(r: Route) -> (Vec<PathPart>, Vec<PathVia>) {
@@ -1049,6 +1102,24 @@ pub fn explain_ways(
     state: &crate::ways::WorldState,
 ) {
     info.world_state = state.known;
+    // What shuts the way to the gate of a place without ground.
+    let beyond = raw.and_then(|g| {
+        let made = g.beyond_in(state);
+        made.into_iter().find(|b| leads_out(b, here, &info.target))
+    });
+    let gate = at_gate(&info.target, beyond.as_ref());
+    let place = std::mem::replace(&mut info.target, gate);
+    explain_to(info, raw, all, here, state);
+    info.target = place;
+}
+
+fn explain_to(
+    info: &mut PathInfo,
+    raw: Option<&Graph>,
+    all: impl FnOnce() -> Option<(Arc<World>, Vec<Link>)>,
+    here: &Here,
+    state: &crate::ways::WorldState,
+) {
     if let Some(raw) = raw {
         explain_closed(info, raw, here, state);
     }
@@ -1597,6 +1668,8 @@ pub struct Graphs {
     /// Maps whose graph could not be read (reason), so it is not tried
     /// again every time.
     broken: BTreeMap<MapName, String>,
+    /// Why the connections could not be read, until it is logged.
+    links_unread: Option<String>,
     /// Maps whose calculated network was refused ([`PathsStatus::older`]).
     refused: std::collections::BTreeSet<MapName>,
     /// Counts up when the graphs change (a new build).
@@ -1694,11 +1767,20 @@ impl Graphs {
     }
 
     pub fn set_dir(&mut self, dir: Option<PathBuf>) {
-        self.links = dir
+        self.links_unread = None;
+        self.links = Vec::new();
+        // Without the file there are none, as in an old build.
+        if let Some(file) = dir
             .as_ref()
-            .and_then(|d| std::fs::read_to_string(d.join(LINKS_FILE)).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+            .map(|d| d.join(LINKS_FILE))
+            .filter(|f| f.exists())
+        {
+            let read = patiently(|| std::fs::read(&file)).map_err(|e| e.to_string());
+            match read.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+                Ok(links) => self.links = links,
+                Err(e) => self.links_unread = Some(e),
+            }
+        }
         crate::ways::actions::deduplicate(&mut self.links);
         (self.links.iter_mut()).for_each(crate::paths::asks::whistle);
         // The spiritsprings as the build wrote them, for the page's map
@@ -1881,6 +1963,7 @@ impl Graphs {
                         .any(|g| g.kind == crate::ways::GateKind::Ladder))
                 || flags_differ
                 || items_differ
+                || raw.beyond_in(old) != raw.beyond_in(state)
             {
                 change.maps.push((*map, raw.clone()));
                 change.changed = true;
@@ -1925,6 +2008,10 @@ impl Graphs {
         for g in self.raw.values() {
             flags.extend(g.gates().flags());
             items.extend(g.gates().items());
+            for b in g.beyond() {
+                flags.extend(b.gate().watched_flags());
+                items.extend(b.gate().keys());
+            }
         }
         for g in self.links.iter().filter_map(|l| l.gate.as_ref()) {
             flags.extend(g.watched_flags());
@@ -1943,12 +2030,15 @@ impl Graphs {
         if let Some(g) = self.loaded.get(&map) {
             return Some(g.clone());
         }
+        if let Some(e) = self.links_unread.take() {
+            log(&format!("paths: the connections are unreadable: {e}"));
+        }
         if self.broken.contains_key(&map) {
             return None;
         }
         let path = self.dir.as_ref()?.join(format!("{}.bin", map.as_str()));
         let t = Instant::now();
-        let read = std::fs::read(&path)
+        let read = patiently(|| std::fs::read(&path))
             .map_err(|e| e.to_string())
             .and_then(|b| Ok((Graph::from_bytes(&b)?, b)));
         match read {
@@ -2006,6 +2096,7 @@ impl Graphs {
                 g.set_shafts(&self.links);
                 // After the shafts: those go by the platforms' own middle.
                 g.rides(&mut self.links);
+                g.find_beyond();
                 g.set_walls(self.walls.links(map));
                 g.pack();
                 let g = Arc::new(g);
@@ -2025,6 +2116,21 @@ impl Graphs {
             }
         }
     }
+}
+
+/// Reads a path file, again for up to two seconds when it is there but
+/// cannot be read: a backup program holds a file for a moment, and one that
+/// fails here costs all routes until the next start.
+fn patiently(mut read: impl FnMut() -> std::io::Result<Vec<u8>>) -> std::io::Result<Vec<u8>> {
+    for _ in 0..10 {
+        match read() {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            done => return done,
+        }
+    }
+    read()
 }
 
 /// The connections' file beside the graphs (a list of [`Link`]).
@@ -2119,11 +2225,25 @@ pub fn bind_drops(
     graph.add_floors();
     // Last: where it is there, nothing of the old network stays.
     let map = graph.map.as_str();
-    Some(match graph.exact_routes()? {
+    let said = graph.exact_routes().map(|said| match said {
         Ok(new) => Ok(format!("paths: {map}: calculated network in, {new:?}")),
         Err(why) => Err(format!(
             "paths: {map}: the calculated network is NOT used, {why}; the old network stays"
         )),
+    });
+    // After every check of a fall: where a mod changed an object, none holds.
+    let altered = crate::paths::altered::Altered::read(dir, graph.map);
+    if altered.is_empty() {
+        return said;
+    }
+    let doubted = format!(
+        "paths: {map}: a mod changes objects, {} falls beside them no longer count as checked",
+        graph.doubt_altered(&altered)
+    );
+    Some(match said {
+        Some(Ok(said)) => Ok(format!("{said}\n{doubted}")),
+        Some(Err(said)) => Err(format!("{said}\n{doubted}")),
+        None => Ok(doubted),
     })
 }
 
@@ -2573,11 +2693,15 @@ impl Follower {
     ) -> &PathInfo {
         self.seq += 1;
         self.searched_h = here.have_height.then_some(here.at[2]);
-        let to = [target.x, target.y];
         let from2 = [here.at[0], here.at[1]];
-        let straight_m = ((to[0] - from2[0]).powi(2) + (to[1] - from2[1]).powi(2)).sqrt();
+        let straight_m = flat2([target.x, target.y], from2);
         let started = Instant::now();
         let same_map = target.map == here.map;
+        // A place without ground of its own: the way to its gate.
+        let beyond = beyond_of(&here, &target, graph, world);
+        let place = target;
+        let target = at_gate(&place, beyond);
+        let to = [target.x, target.y];
         let across = || {
             world.and_then(|w| {
                 w.find(
@@ -2595,7 +2719,7 @@ impl Follower {
             (
                 false,
                 Some(reason),
-                vec![here.at, [to[0], to[1], here.at[2]]],
+                vec![here.at, [place.x, place.y, here.at[2]]],
                 None,
             )
         };
@@ -2716,7 +2840,7 @@ impl Follower {
         no_way_in |= route
             .as_ref()
             .is_some_and(|r| r.no_way_in && r.via.is_empty());
-        let (parts, via) = route.map(parts_of).unwrap_or_default();
+        let (mut parts, mut via) = route.map(parts_of).unwrap_or_default();
         if let Some(first) = parts.first() {
             notes = first.notes.clone();
             ends_short = first.ends_short;
@@ -2736,6 +2860,29 @@ impl Follower {
             }
             _ => None,
         };
+        // At the gate: through it, or what it asks for.
+        let there = found
+            && !no_way_in
+            && ends_off_m.is_none()
+            && !parts.last().map_or(ends_short, |p| p.ends_short);
+        let mut blocked = None;
+        if let Some(b) = beyond.filter(|_| there) {
+            if b.open {
+                if parts.is_empty() {
+                    parts.push(PathPart {
+                        map: here.map,
+                        points: points.clone(),
+                        length_m,
+                        notes: notes.clone(),
+                        ends_short,
+                    });
+                }
+                via.push(through(&b.link));
+            } else {
+                blocked = b.shut.clone();
+            }
+        }
+        let target = place;
         self.searches += 1;
         // The old way again (the player left it and the search leads
         // straight back onto it): the old path stays as it is.
@@ -2786,7 +2933,7 @@ impl Follower {
             seq: self.seq,
             corner: None,
             notes,
-            blocked: None,
+            blocked,
             shorter_closed: None,
             world_state: false,
         };
@@ -2820,6 +2967,8 @@ impl Follower {
             || w.waypoint == target.waypoint
             || old.map != here.map
             || target.map != here.map
+            // What to do at the gate of a place without ground: the search.
+            || graph.beyond_at([target.x, target.y], target.h).is_some()
         {
             return None;
         }
@@ -3087,7 +3236,9 @@ fn onward_legs_to(
         };
         // Up to the connection the way takes, else on foot all along.
         let over = over.and_then(|r| r.parts.into_iter().next());
-        let ends_there = over.is_some();
+        // The gate of a place without ground is a connection too.
+        let gate = (graph.map == to.map).then(|| graph.beyond_at(goal, to.h));
+        let ends_there = over.is_some() || gate.flatten().is_some();
         let Some((mut points, notes, short, length_m)) = over
             .map(|p| (p.points, p.notes, p.ends_short, p.length_m))
             .or_else(|| walk.map(|f| (f.points, f.notes, f.ends_short, f.length_m)))
@@ -3186,95 +3337,83 @@ pub fn plan_with_runs(
     let mut out = Vec::new();
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let from = [a.at[0], a.at[1], a.h.unwrap_or(0.0)];
-        let across =
-            || world.and_then(|w| w.find(a.map, from, a.h.is_some(), b.map, b.at, b.h).ok());
-        let append = |out: &mut Vec<Leg>, r: Route, visit: &mut dyn FnMut(MapName, &[u32])| {
-            for p in &r.parts {
-                visit(p.map, &p.nodes);
-            }
-            let (parts, via) = parts_of(r);
-            let mut via = via.into_iter();
-            for p in parts {
-                out.push(Leg {
-                    map: p.map,
-                    found: true,
-                    reason: None,
-                    points: p.points.iter().map(|q| [q[0], q[1]]).collect(),
-                    length_m: p.length_m,
-                    goal: via
-                        .as_slice()
-                        .first()
-                        .map_or(b.at, |v| [v.from.at[0], v.from.at[1]]),
-                    heights: p.points.iter().map(|q| q[2]).collect(),
-                    then: via.next(),
-                    end_h: p.points.last().map(|q| q[2]),
-                    entrance: None,
-                    ends_short: p.ends_short,
-                });
-            }
-        };
+        'leg: {
+            let from = [a.at[0], a.at[1], a.h.unwrap_or(0.0)];
+            // Out of a place without ground: from its gate on.
+            let from = match (a.h, b.h) {
+                (Some(_), Some(h))
+                    if a.map == b.map && together(a.map, &from, &[b.at[0], b.at[1], h]) =>
+                {
+                    from
+                }
+                (Some(_), _) => leaves(a.map, from),
+                _ => from,
+            };
+            let across =
+                || world.and_then(|w| w.find(a.map, from, a.h.is_some(), b.map, b.at, b.h).ok());
+            let append = |out: &mut Vec<Leg>, r: Route, visit: &mut dyn FnMut(MapName, &[u32])| {
+                for p in &r.parts {
+                    visit(p.map, &p.nodes);
+                }
+                let (parts, via) = parts_of(r);
+                let mut via = via.into_iter();
+                for p in parts {
+                    out.push(Leg {
+                        map: p.map,
+                        found: true,
+                        reason: None,
+                        points: p.points.iter().map(|q| [q[0], q[1]]).collect(),
+                        length_m: p.length_m,
+                        goal: via
+                            .as_slice()
+                            .first()
+                            .map_or(b.at, |v| [v.from.at[0], v.from.at[1]]),
+                        heights: p.points.iter().map(|q| q[2]).collect(),
+                        then: via.next(),
+                        end_h: p.points.last().map(|q| q[2]),
+                        entrance: None,
+                        ends_short: p.ends_short,
+                    });
+                }
+            };
 
-        let straight = Leg {
-            map: a.map,
-            found: false,
-            reason: None,
-            points: vec![a.at, b.at],
-            heights: Vec::new(),
-            goal: b.at,
-            length_m: ((b.at[0] - a.at[0]).powi(2) + (b.at[1] - a.at[1]).powi(2)).sqrt(),
-            then: None,
-            end_h: None,
-            entrance: None,
-            ends_short: false,
-        };
-        if a.map != b.map {
-            if let Some(route) = across() {
-                append(&mut out, route, &mut visit);
-            } else {
+            let straight = Leg {
+                map: a.map,
+                found: false,
+                reason: None,
+                points: vec![a.at, b.at],
+                heights: Vec::new(),
+                goal: b.at,
+                length_m: ((b.at[0] - a.at[0]).powi(2) + (b.at[1] - a.at[1]).powi(2)).sqrt(),
+                then: None,
+                end_h: None,
+                entrance: None,
+                ends_short: false,
+            };
+            if a.map != b.map {
+                if let Some(route) = across() {
+                    append(&mut out, route, &mut visit);
+                } else {
+                    out.push(Leg {
+                        reason: Some("other_map"),
+                        points: vec![a.at],
+                        length_m: 0.,
+                        ..straight
+                    });
+                }
+                break 'leg;
+            }
+            let Some(g) = graph(a.map) else {
                 out.push(Leg {
-                    reason: Some("other_map"),
-                    points: vec![a.at],
-                    length_m: 0.,
+                    reason: Some("no_graph"),
                     ..straight
                 });
-            }
-            continue;
-        }
-        let Some(g) = graph(a.map) else {
-            out.push(Leg {
-                reason: Some("no_graph"),
-                ..straight
-            });
-            continue;
-        };
-        // A waypoint inside a small dungeon no way reaches from the leg's
-        // start: the leg leads to the dungeon's entrance.
-        let mut entrance = |found: Option<&[Point]>| {
-            to_entrance(&g, from, a.h.is_some(), b.dungeon, b.at, b.h, found).map(|(f, e)| {
-                visit(a.map, f.nodes());
-                Leg {
-                    found: true,
-                    points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
-                    heights: f.points.iter().map(|q| q[2]).collect(),
-                    length_m: f.length_m,
-                    end_h: f.points.last().map(|p| p[2]),
-                    entrance: Some(e.dungeon),
-                    goal: [e.at[0], e.at[1]],
-                    ends_short: f.ends_short,
-                    ..straight.clone()
-                }
-            })
-        };
-        match g.find(from, a.h.is_some(), b.at, b.h) {
-            Ok(f) => {
-                if let Some(route) =
-                    world.and_then(|w| w.shortcut_for(&f, a.h.is_some(), b.at, b.h))
-                {
-                    append(&mut out, route, &mut visit);
-                    continue;
-                }
-                out.push(entrance(Some(&f.points)).unwrap_or_else(|| {
+                break 'leg;
+            };
+            // A waypoint inside a small dungeon no way reaches from the leg's
+            // start: the leg leads to the dungeon's entrance.
+            let mut entrance = |found: Option<&[Point]>| {
+                to_entrance(&g, from, a.h.is_some(), b.dungeon, b.at, b.h, found).map(|(f, e)| {
                     visit(a.map, f.nodes());
                     Leg {
                         found: true,
@@ -3282,23 +3421,55 @@ pub fn plan_with_runs(
                         heights: f.points.iter().map(|q| q[2]).collect(),
                         length_m: f.length_m,
                         end_h: f.points.last().map(|p| p[2]),
+                        entrance: Some(e.dungeon),
+                        goal: [e.at[0], e.at[1]],
                         ends_short: f.ends_short,
                         ..straight.clone()
                     }
-                }));
-            }
-            Err(e) => {
-                if e == NoPath::Unreachable
-                    && let Some(route) = across()
-                {
-                    append(&mut out, route, &mut visit);
-                } else {
-                    out.push(entrance(None).unwrap_or(Leg {
-                        reason: Some(e.as_str()),
-                        ..straight
+                })
+            };
+            match g.find(from, a.h.is_some(), b.at, b.h) {
+                Ok(f) => {
+                    if let Some(route) =
+                        world.and_then(|w| w.shortcut_for(&f, a.h.is_some(), b.at, b.h))
+                    {
+                        append(&mut out, route, &mut visit);
+                        break 'leg;
+                    }
+                    out.push(entrance(Some(&f.points)).unwrap_or_else(|| {
+                        visit(a.map, f.nodes());
+                        Leg {
+                            found: true,
+                            points: f.points.iter().map(|p| [p[0], p[1]]).collect(),
+                            heights: f.points.iter().map(|q| q[2]).collect(),
+                            length_m: f.length_m,
+                            end_h: f.points.last().map(|p| p[2]),
+                            ends_short: f.ends_short,
+                            ..straight.clone()
+                        }
                     }));
                 }
+                Err(e) => {
+                    if e == NoPath::Unreachable
+                        && let Some(route) = across()
+                    {
+                        append(&mut out, route, &mut visit);
+                    } else {
+                        out.push(entrance(None).unwrap_or(Leg {
+                            reason: Some(e.as_str()),
+                            ..straight
+                        }));
+                    }
+                }
             }
+        }
+        // To a place without ground: the leg ends at its gate.
+        if let Some(leg) = out.last_mut().filter(|l| l.found && !l.ends_short)
+            && let Some(g) = graph(b.map)
+            && let Some(x) = g.beyond_at(b.at, b.h).filter(|x| x.open)
+        {
+            leg.goal = [x.link.from.at[0], x.link.from.at[1]];
+            leg.then = Some(through(&x.link));
         }
     }
     out
@@ -3339,6 +3510,35 @@ pub fn parse_points(text: &str, map: MapName) -> Option<Vec<PlanPoint<'static>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key of a gate to a place without ground, picked up: the graph is
+    /// made anew, though no gate on it asks for that key.
+    #[test]
+    fn a_key_for_a_place_without_ground_changes_the_graph() {
+        use crate::ways::WorldState;
+        let mut b = crate::paths::GraphBuilder::default();
+        let (a, c) = (
+            b.add_node([1530., 4567.2, 359.]),
+            b.add_node([1543.8, 4567.2, 359.]),
+        );
+        b.add_two_way(a, c);
+        let mut g = b.finish(MapName::Overworld);
+        g.find_beyond();
+        let raw = Arc::new(g);
+        let mut graphs = Graphs::default();
+        graphs.raw.insert(MapName::Overworld, raw.clone());
+        graphs.loaded.insert(MapName::Overworld, raw);
+        let open = |g: &Graphs| g.loaded[&MapName::Overworld].beyond()[0].open;
+        let mut state = WorldState::observed();
+        assert!(graphs.set_state(state.clone()) && !open(&graphs));
+        assert!(graphs.watched().1.contains(&8186) && graphs.watched().0.contains(&1034470610));
+        state.count_item(8186, 1);
+        assert!(graphs.set_state(state.clone()) && open(&graphs));
+        // Used up at the gate: open for good, nothing new.
+        state.count_item(8186, 0);
+        state.flags.insert(1034470610);
+        assert!(!graphs.set_state(state) && open(&graphs));
+    }
 
     #[test]
     fn a_state_change_is_taken_only_by_the_graphs_it_was_made_from() {
@@ -4706,6 +4906,44 @@ mod tests {
             let mut g = Graph::from_bytes(&moved).unwrap();
             assert!(matches!(bind_drops(&mut g, &dir, &moved), Some(Err(_))));
         }
+    }
+
+    #[test]
+    fn a_path_file_held_for_a_moment_is_read_again() {
+        use std::io::{Error, ErrorKind};
+        let mut held = 2;
+        let read = patiently(|| {
+            held -= 1;
+            match held {
+                0 => Ok(vec![1]),
+                _ => Err(Error::from(ErrorKind::PermissionDenied)),
+            }
+        });
+        assert_eq!(read.unwrap(), [1]);
+        // One that is not there is not waited for.
+        let mut asked = 0;
+        let none = patiently(|| {
+            asked += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        });
+        assert!(none.is_err() && asked == 1);
+    }
+
+    #[test]
+    fn damaged_connections_are_logged_once() {
+        let dir = std::env::temp_dir().join(format!("codex-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LINKS_FILE), b"[{").unwrap();
+        let said = std::cell::RefCell::new(0);
+        let log =
+            |m: &str| *said.borrow_mut() += u32::from(m.contains("connections are unreadable"));
+        let mut graphs = Graphs::default();
+        graphs.set_dir(Some(dir.clone()));
+        for _ in 0..2 {
+            assert!(graphs.get(MapName::Overworld, &log).is_none());
+        }
+        assert_eq!(said.take(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Another graph file than the one the calculated network was made for.

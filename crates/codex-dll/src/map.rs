@@ -331,8 +331,8 @@ fn build_plans(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
                     .collect()
             })
             .unwrap_or_default();
+    let mods = crate::mods::files();
     let layouts = || {
-        let mods = crate::mods::files();
         let layouts = codex_items::GameFiles::open(files, &mods, oodle)?;
         codex_items::links::read(&layouts, &mapper)
     };
@@ -344,6 +344,7 @@ fn build_plans(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
         oodle,
         &mapper,
         &entrances,
+        &mods,
         &layouts,
         &mut |ev| match ev {
             PlanEvent::Building(done, total) => {
@@ -372,7 +373,7 @@ fn build_plans(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
                 }
                 if let Some(e) = &m.layout_error {
                     log(&format!(
-                        "dungeon plans: no doors or lifts (map layouts: {e})"
+                        "dungeon plans: doors or lifts are missing, built again at the next start (map layouts: {e})"
                     ));
                 }
                 let floors: usize = m.dungeons.values().map(|d| d.floors).sum();
@@ -464,6 +465,7 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
         let mut l = codex_items::links::read(&layouts, &mapper)?;
         // The ways the world state opens and closes (stage 57).
         l.gates = codex_items::gates::read(&layouts, &mapper, rows)?;
+        l.unread = codex_items::Source::unread(&layouts);
         log(&format!(
             "paths: {} gates of the world state read",
             l.gates.len()
@@ -524,6 +526,19 @@ fn build_paths(hub: &Hub, data_dir: &Path, files: &Path, oodle: &dyn codex_map::
                     m.conversions.len(),
                     m.build_seconds
                 ));
+                // Before the routes read the graphs.
+                match codex_items::altered::ensure(
+                    files,
+                    &data_dir.join(PATHS_DIR),
+                    &mods,
+                    &mapper,
+                    oodle,
+                    &m.fingerprint,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(said)) => log(&format!("paths: {said}")),
+                    Err(e) => log(&format!("paths: the mods' objects are not compared: {e}")),
+                }
                 let total: usize = m.maps.values().map(|s| s.blocks).sum();
                 hub.set_live_paths(
                     PathsStatus {

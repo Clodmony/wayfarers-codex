@@ -23,10 +23,7 @@ const NO_STEED: u16 = 433;
 /// `EquipParamGoods` allows it to the living alone); Seamless Co-op lifts
 /// that one.
 fn no_steed(player: &PlayerIns) -> bool {
-    let banned = (player.chr_ins.special_effect.entries())
-        // SAFETY: rows of the game's own parameters, never freed.
-        .filter_map(|e| e.param_data.map(|p| unsafe { p.as_ref() }))
-        .any(|p| p.state_info() == NO_STEED);
+    let banned = crate::travel::effects(player, NO_STEED).next().is_some();
     banned || (crate::travel::multiplayer() && !crate::travel::seamless())
 }
 

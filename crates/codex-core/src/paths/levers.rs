@@ -50,6 +50,8 @@ const PARTS: &[Part] = &[
         runs: &[
             ([5326.24, 4333.73, 321.05], [5291.8, 4321.8, 342.1], 1.2),
             ([5291.8, 4321.8, 342.1], [5289.0, 4322.5, 343.3], 0.3),
+            // Where the jumps from the ledges in the middle land.
+            ([5326.24, 4333.73, 321.05], [5327.52, 4334.09, 320.35], 0.3),
         ],
         says: FORGE_WORDS,
         source: FORGE_SOURCE,

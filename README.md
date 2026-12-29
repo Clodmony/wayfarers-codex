@@ -195,6 +195,9 @@ terminal (Konsole on the Deck).
    unzip wayfarers-codex-*.zip -d ~/.local/share/
    ```
 
+   If it finds no such file, the download has another name (Nexus Mods changes
+   it): put that name in quotes instead, `unzip "<file name>.zip" -d ~/.local/share/`.
+
 4. **Start Steam**, if it is not running.
 5. **Start the game:**
 
@@ -307,11 +310,11 @@ mod, start the game from Steam as usual.
 a PlayStation or other controller into one the game understands) only works
 when Steam itself starts the game. Two scripts in this repository set that up;
 they are not in the download. Get
-[`install.sh`](dist/install.sh) and [`steam-launch.sh`](dist/steam-launch.sh)
+[`steam-setup.sh`](dist/steam-setup.sh) and [`steam-launch.sh`](dist/steam-launch.sh)
 of the same version, put both into your mod folder, and run there:
 
 ```sh
-bash install.sh --steam --dir .
+bash steam-setup.sh
 ```
 
 It downloads me3's Windows programs from me3's own GitHub release (the version

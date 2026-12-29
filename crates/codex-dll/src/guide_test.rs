@@ -175,18 +175,6 @@ struct PhaseResult {
     frame_ms_p95: f32,
     frame_ms_p99: f32,
     guide_us_mean: f32,
-    #[cfg(feature = "ribbon-test")]
-    frame_ms_p50: f32,
-    #[cfg(feature = "ribbon-test")]
-    guide_us_p50: f32,
-    #[cfg(feature = "ribbon-test")]
-    guide_us_p95: f32,
-    #[cfg(feature = "ribbon-test")]
-    samples: usize,
-    #[cfg(feature = "ribbon-test")]
-    ribbon_m: f32,
-    #[cfg(feature = "ribbon-test")]
-    ribbon_casts_max: u32,
     flow_casts: u32,
     flow_casts_max: u32,
     flow_misses: u32,
@@ -335,8 +323,6 @@ struct WalkStop {
     held: usize,
     rays: Option<u32>,
     drawn: usize,
-    #[cfg(feature = "ribbon-test")]
-    ribbon_m: f32,
     clock: String,
     level: f32,
 }
@@ -483,14 +469,6 @@ pub struct GuideTest {
     frame_times: Vec<f32>,
     /// Flush together at phase end to keep disk writes out of the timings.
     flow_trace: String,
-    /// The ribbon test: the guide's times of the phase, the frames of
-    /// each `still` phase, and a death asked for.
-    #[cfg(feature = "ribbon-test")]
-    guide_times: Vec<f32>,
-    #[cfg(feature = "ribbon-test")]
-    stills: Vec<(String, u32)>,
-    #[cfg(feature = "ribbon-test")]
-    pub die: bool,
     /// The `walk` lines, by phase name, and the walk under way.
     walks: Vec<(String, WalkSpec)>,
     walk: Option<Walk>,
@@ -628,12 +606,6 @@ impl GuideTest {
             times: (0.0, 0, 0.0),
             frame_times: Vec::new(),
             flow_trace: String::new(),
-            #[cfg(feature = "ribbon-test")]
-            guide_times: Vec::new(),
-            #[cfg(feature = "ribbon-test")]
-            stills: Vec::new(),
-            #[cfg(feature = "ribbon-test")]
-            die: false,
             walks: Vec::new(),
             walk: None,
             hold: PHASE_FRAMES,
@@ -656,8 +628,6 @@ impl GuideTest {
         let (mut checks, mut sfx, mut assets) = (false, Vec::new(), Vec::new());
         let mut grace = false;
         let (mut times, mut homes) = (0, 0);
-        #[cfg(feature = "ribbon-test")]
-        let mut steps = 0;
         // The `fx` and `pause` phases, in the file's order.
         let (mut late, mut pauses) = (Vec::new(), 0);
         for line in text.lines() {
@@ -886,38 +856,10 @@ impl GuideTest {
                         t.defs.push((id, file.to_string()));
                     }
                 }
-                #[cfg(feature = "ribbon-test")]
-                Some("still") => {
-                    if let Some(label) = w.next() {
-                        let name = format!("perf_{label}");
-                        let n = w.next().and_then(|n| n.parse().ok()).unwrap_or(600);
-                        t.stills.push((name.clone(), n));
-                        late.push(name);
-                    }
-                }
                 // A row of screenshots of what stands (the script).
                 Some("burst") => {
                     if let Some(label) = w.next() {
                         late.push(format!("burst_{label}"));
-                    }
-                }
-                #[cfg(feature = "ribbon-test")]
-                Some(word @ ("menu" | "off" | "on" | "die")) => {
-                    steps += 1;
-                    late.push(format!("cln{steps}_{word}"));
-                }
-                #[cfg(feature = "ribbon-test")]
-                Some("mode") => {
-                    if let Some(mode) = w.next() {
-                        steps += 1;
-                        late.push(format!("mode{steps}_{mode}"));
-                    }
-                }
-                #[cfg(feature = "ribbon-test")]
-                Some("warp") => {
-                    if let Some(grace) = w.next() {
-                        steps += 1;
-                        late.push(format!("warp{steps}_{grace}"));
                     }
                 }
                 Some("pause") => {
@@ -1132,8 +1074,6 @@ impl GuideTest {
         if name.starts_with("burst_") {
             self.hold = 2 * PHASE_FRAMES;
         }
-        #[cfg(feature = "ribbon-test")]
-        self.ribbon_enter(hub, &name);
         self.view = self
             .views
             .iter()
@@ -1251,10 +1191,6 @@ impl GuideTest {
             self.sfx(id);
         } else if let Some(asset) = name.strip_prefix("asset_") {
             self.asset(asset, player);
-        }
-        #[cfg(feature = "ribbon-test")]
-        if name.starts_with("mode") {
-            guide.ribbon_mode = name.split_once('_').and_then(|(_, m)| m.parse().ok());
         }
         match name.as_str() {
             "ahead" => {
@@ -1528,39 +1464,6 @@ impl GuideTest {
             None => format!("asset {name}: no geometry data for the player's block"),
         };
         self.note(line);
-    }
-
-    /// One stop further on a walk, or its end: where to put the character
-    /// (`None`: stay).
-    #[cfg(feature = "ribbon-test")]
-    fn ribbon_enter(&mut self, hub: &Hub, name: &str) {
-        if let Some((_, n)) = self.stills.iter().find(|(p, _)| p == name) {
-            self.hold = PHASE_FRAMES + n;
-        }
-        if let Some(grace) = name
-            .strip_prefix("warp")
-            .and_then(|n| n.split_once('_'))
-            .and_then(|(_, g)| g.parse().ok())
-        {
-            // Frames count only while the player is tracked, and again
-            // only a while after the loading screen.
-            crate::warp::request(grace, 0);
-            self.hold = 600;
-        }
-        if !name.starts_with("cln") {
-            return;
-        }
-        if name.ends_with("_menu") {
-            escape();
-            self.hold = 300;
-        } else if name.ends_with("_off") {
-            Self::set_settings(hub, |s| s.enabled = false);
-        } else if name.ends_with("_on") {
-            Self::set_settings(hub, |s| s.enabled = true);
-        } else if name.ends_with("_die") {
-            self.die = true;
-            self.hold = 900;
-        }
     }
 
     fn walk_on(&mut self, hub: &Hub, position: &Position, player: &PlayerIns) -> Option<Move> {
@@ -1975,19 +1878,6 @@ impl GuideTest {
                     r.frame_ms = self.times.0 / self.times.1.max(1) as f32;
                     r.frame_ms_max = self.times.2;
                     r.guide_us_mean += (guide.guide_us - r.guide_us_mean) / self.frames as f32;
-                    #[cfg(feature = "ribbon-test")]
-                    {
-                        // A `still` phase is timed only once it has
-                        // settled, past its screenshot.
-                        if r.name.starts_with("perf_") && self.frames == PHASE_FRAMES {
-                            self.frame_times.clear();
-                            self.guide_times.clear();
-                            self.times = (0.0, 0, 0.0);
-                        }
-                        self.guide_times.push(guide.guide_us);
-                        r.ribbon_m = guide.ribbon_m;
-                        r.ribbon_casts_max = r.ribbon_casts_max.max(guide.ribbon_casts);
-                    }
                     r.flow_casts += guide.flow_casts;
                     r.flow_casts_max = r.flow_casts_max.max(guide.flow_casts);
                     r.flow_misses += guide.flow_misses;
@@ -2047,8 +1937,6 @@ impl GuideTest {
                         held,
                         rays: rays_now(),
                         drawn: guide.drawn,
-                        #[cfg(feature = "ribbon-test")]
-                        ribbon_m: guide.ribbon_m,
                         clock: self.clock(None),
                         level: guide.grace_level(),
                     };
@@ -2116,19 +2004,6 @@ impl GuideTest {
                         let i = (self.frame_times.len() * p).div_ceil(100).saturating_sub(1);
                         self.frame_times.get(i).copied().unwrap_or_default()
                     };
-                    #[cfg(feature = "ribbon-test")]
-                    {
-                        self.guide_times.sort_unstable_by(f32::total_cmp);
-                        let guide_at = |p: usize| {
-                            let i = (self.guide_times.len() * p).div_ceil(100).saturating_sub(1);
-                            self.guide_times.get(i).copied().unwrap_or_default()
-                        };
-                        r.frame_ms_p50 = percentile(50);
-                        r.guide_us_p50 = guide_at(50);
-                        r.guide_us_p95 = guide_at(95);
-                        r.samples = self.guide_times.len();
-                        self.guide_times.clear();
-                    }
                     r.frame_ms_p95 = percentile(95);
                     r.frame_ms_p99 = percentile(99);
                     self.frame_times.clear();

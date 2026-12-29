@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/codex-core", "crates/codex-map", "crates/codex-items", "crates/codex-dll", "crates/codex-install"]
+members = ["crates/codex-core", "crates/codex-map", "crates/codex-items", "crates/codex-dll"]
 
 [workspace.package]
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Clodmony/wayfarers-codex"

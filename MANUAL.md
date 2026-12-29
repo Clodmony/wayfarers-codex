@@ -549,9 +549,9 @@ phone shows the time itself.
     travel (places and moments where the game allows none, multiplayer,
     after a trap chest until you rest), in the game's own words. The page is stricter than the game in a few things: it does
     not travel in co-op or any other session (Seamless Co-op included),
-    while a menu, a dialogue or a cutscene is open in the game (resting
-    at a grace is fine: you arrive standing, as from the grace's own
-    map), while you are dead, and
+    while a menu, a dialogue or a cutscene is open in the game (the
+    game's map may stay open, and resting at a grace is fine: you arrive
+    standing, as from the grace's own map), while you are dead, and
     while an enemy's or a boss's health bar is on the screen (the game
     does not let you open its map while enemies fight you; the page goes
     by the health bar). Phones and tablets you paired can travel too. If
@@ -876,6 +876,12 @@ also with mods that change items:
 - Not followed: the **map pictures** and the **walking paths** are built
   from the game's own archives. A mod that redraws the world map or
   changes the terrain is shown with the unmodded map and paths.
+- **Mods that change the shape of objects:** beside such an object the
+  drops no longer count as checked. A route takes a way round if there is
+  one; if not, it goes on over the drop and says that the step is not
+  checked. Everywhere else nothing changes, and neither does it with a mod
+  that only changes how objects look. The first start after the mod changed
+  takes up to a minute longer until the routes are there.
 - Switch: Items tab, **Follow mods**. Off reads the game's own files only
   (names from the text files in your Steam language), from the next start
   of the game on. Use it if a mod's files make the item list fail.
@@ -979,7 +985,7 @@ mod on its first start:
 | File | What |
 |---|---|
 | `map/`, `map-underground/`, `map-dlc/` | The maps' tiles built from your game files (about 43, 14 and 19 MB; `map-dlc` only with Shadow of the Erdtree). Rebuilt by themselves after a game update. Never share them: they are made of the game's art. |
-| `paths/` | The walking paths, built from your game's files after the maps and joined with the calculated ways that come with the mod (about 9 MB for the overworld and 4 MB for the Realm of Shadow, in a few minutes; with them `links.json`, the connections between the maps, and `springs.json`, the spiritsprings). Rebuilt by themselves after a game update. |
+| `paths/` | The walking paths, built from your game's files after the maps and joined with the calculated ways that come with the mod (about 9 MB for the overworld and 4 MB for the Realm of Shadow, usually in a minute or two; with them `links.json`, the connections between the maps, and `springs.json`, the spiritsprings). Rebuilt by themselves after a game update. |
 | `icons/` | The icons of the listed items, cut from your game's menu pictures after the item list (two sheets, 64 and 32 pixels an icon, about 11 MB, in about 2 seconds). Rebuilt by themselves after a game update. `icons/one/` holds the icons of other items the page showed (your equipment, for one), cut one at a time when first shown (a few KB each). Never share them: they are the game's art. |
 | `routes/` | One file per route. |
 | `markers.json` | Your markers. |
@@ -995,4 +1001,5 @@ mod on its first start:
 | `quests.json` | The quest NPCs' places, the questlines' flags and their rewards, built from your game files after the places and the item list (about 230 KB, in about 10 seconds). Rebuilt by itself with the places or the item list. Do not share it: it is made of the game's data. |
 | `symbols/` | The game's map symbols for the places, cut from your game files (about 1.5 MB). Rebuilt by themselves after a game update. Never share them: they are the game's art. |
 
-The mod also writes `wayfarers_codex.log` next to the DLL.
+The mod also writes `wayfarers_codex.log` next to the DLL. When it reaches
+4 MB it becomes `wayfarers_codex.old.log` and a new one starts.

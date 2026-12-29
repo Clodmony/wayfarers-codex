@@ -2254,3 +2254,115 @@ fn a_boss_the_events_move_in_stands_at_their_point() {
     };
     assert_eq!(stands_at(1051360800, &redmane), Some([4.0, 5.0, 6.0]));
 }
+
+// --- files that cannot be read ----------------------------------------------
+
+/// A source whose event script `common` cannot be read, or is not
+/// understood.
+struct WithBadScript {
+    inner: WithScripts,
+    unread: bool,
+}
+
+impl Source for WithBadScript {
+    fn each_msb(&self, each: &mut crate::EachMsb) -> Result<()> {
+        self.inner.each_msb(each)
+    }
+    fn each_emevd(&self, each: &mut crate::EachScript) -> Result<()> {
+        if self.unread {
+            each("common", Err("in use".into()));
+        } else {
+            each("common", Ok(b"another format".to_vec()));
+        }
+        self.inner.each_emevd(each)
+    }
+    fn unread(&self) -> Vec<String> {
+        self.unread
+            .then(|| "common.emevd".to_string())
+            .into_iter()
+            .collect()
+    }
+}
+
+/// A list built without a file that could not be read serves this evening
+/// and is built again at the next start; a file that is only not understood
+/// does not make every start build again. Both are named.
+#[test]
+fn a_list_built_without_a_file_is_built_again() {
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("codex-items-tests")
+        .join("unread");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (params, names) = (reward_params(), names());
+    let mut builds = Vec::new();
+    for unread in [true, false] {
+        let source = WithBadScript {
+            inner: reward_source(),
+            unread,
+        };
+        let mut file = build(&source, &params, &names, &mut |_, _| {}).unwrap();
+        keep(&dir, &mut file, "fp", &source).unwrap();
+        assert!(!file.entries.is_empty());
+        let left_out = &file.stats.left_out;
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].starts_with("event script common: "));
+        assert_eq!(load_ready(&dir, "fp").is_some(), !unread);
+        builds.push(file.build);
+    }
+    // The page fetches the complete list anew.
+    assert_ne!(builds[0], builds[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The game's files: one that cannot be read is noted by its name, without
+/// the player's folders; one that is read and not understood is not.
+#[test]
+fn files_that_cannot_be_read_are_noted() {
+    struct NoOodle;
+    impl Decompress for NoOodle {
+        fn kraken(&self, _: &[u8], _: usize) -> Result<Vec<u8>> {
+            Err("no oodle".into())
+        }
+    }
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("codex-items-tests")
+        .join("held");
+    let _ = std::fs::remove_dir_all(&dir);
+    // A folder in the file's place cannot be read.
+    std::fs::create_dir_all(dir.join("event/common.emevd.dcx")).unwrap();
+    std::fs::write(dir.join("event/common_func.emevd.dcx"), "no script").unwrap();
+    let mods = ModFiles::scan(std::slice::from_ref(&dir));
+    let at = |name: &str| {
+        FileAt::Mod(codex_map::mods::ModFile {
+            path: dir.join(format!("event/{name}.emevd.dcx")),
+            size: 1,
+            mtime: 0,
+        })
+    };
+    let files = GameFiles {
+        archives: Default::default(),
+        msbs: Vec::new(),
+        emevds: ["common", "common_func"]
+            .map(|n| (n.to_string(), at(n)))
+            .into(),
+        talks: Vec::new(),
+        duplicates: 0,
+        unread: Default::default(),
+        mods: &mods,
+        oodle: &NoOodle,
+    };
+    let mut errors = Vec::new();
+    files
+        .each_emevd(&mut |_, bytes| errors.push(bytes.unwrap_err()))
+        .unwrap();
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].starts_with("read the mod's file: "), "{errors:?}");
+    assert_eq!(files.unread(), ["common.emevd"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,7 +1,5 @@
 //! Game-side glue: DLL entry, per-frame reading of the player, self-test.
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "game-tests")]
@@ -57,15 +55,9 @@ static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn log(msg: &str) {
     let Some(dir) = DLL_DIR.get() else { return };
-    let line = format!("[{}] {msg}\n", now_ms());
+    let line = format!("[{}] {msg}", now_ms());
     let _held = LOG_LOCK.lock();
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("wayfarers_codex.log"))
-    {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = codex_core::logfile::append(&dir.join("wayfarers_codex.log"), &line);
 }
 
 /// The folder of a loaded module; 0 is the game's executable.
@@ -571,7 +563,10 @@ impl FrameState {
                     player.chr_ins.debug_flags.disabled_secondary_actions()
                 ));
             }
-            if !self.trial_keys.set_trial(keys, w.trial_jump()) {
+            if !self
+                .trial_keys
+                .set_trial(keys, w.trial_jump(), w.trial_sprint())
+            {
                 self.trial_keys.set([0, 0]);
                 w.end_trial("input unavailable");
             }
@@ -618,6 +613,9 @@ impl FrameState {
                 #[cfg(feature = "walk-trial-guard")]
                 if trial_placement {
                     log(&format!("walk setup: placement delta {d:?}"));
+                    if let Some(yaw) = w.trial_face() {
+                        self.travel.set_face(yaw);
+                    }
                 }
                 physics.chr_proxy_pos_update_requested = true;
             }
@@ -1138,15 +1136,6 @@ impl FrameState {
                 data.hp = data.max_hp;
             }
         }
-        #[cfg(feature = "ribbon-test")]
-        if self
-            .guide_test
-            .as_mut()
-            .is_some_and(|t| std::mem::take(&mut t.die))
-        {
-            player.chr_ins.modules.data.hp = 0;
-            log("guide test: the character's health set to 0");
-        }
         // The travel test's `face` command turns the character like a
         // test walk does.
         #[cfg(feature = "game-tests")]
@@ -1311,7 +1300,7 @@ fn start(hmodule: usize) {
             version: env!("CARGO_PKG_VERSION"),
         });
         hub.attach_store(store);
-        hub.attach_guide_with_ribbon(&data_dir, cfg!(feature = "ground-ribbon"));
+        hub.attach_guide(&data_dir);
         hub.attach_explored(&data_dir);
         hub.attach_travel(&data_dir);
         hub.attach_logbook(&data_dir);

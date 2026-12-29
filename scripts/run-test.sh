@@ -333,7 +333,10 @@
 #                                  # start an installed profile instead (its
 #                                  # DLL already in RUN, the profile's folder);
 #                                  # the test save is given on me3's command
-#                                  # line
+#                                  # line. RUN must lie in the scratch folder
+#                                  # and be a test's own: new, empty or with
+#                                  # the mark of scripts/run-folder.sh (its
+#                                  # routes and settings are deleted)
 #   READONLY=1 scripts/run-test.sh # the data folder cannot be written (own
 #                                  # run folder run-readonly, data folder
 #                                  # mode 555): the game must keep running,
@@ -357,22 +360,11 @@
 #                                  # folder and Proton prefix of its own
 #                                  # ($CODEX_SCRATCH/win-steam): me3's official
 #                                  # Windows installer (me3_installer.exe /S),
-#                                  # then install.exe from the Windows release
-#                                  # zip, then the game started by the Windows
-#                                  # me3.exe with the profile install.exe put
-#                                  # into me3's profile folder; a copy of the
-#                                  # test save is the prefix's ER0000.sl2
-#                                  # (checks in win.out); WIN_DIR='C:\...'
-#                                  # installs there (install.exe --dir)
-#                                  # instead of the default folder (ASCII:
-#                                  # Proton here cannot make non-ASCII file
-#                                  # names; install-test-windows.sh checks
-#                                  # those under plain Wine)
-#   WIN_ME3=1 WIN_MANUAL=1 scripts/run-test.sh  # the same without
-#                                  # install.exe: the Windows zip is unpacked
-#                                  # into C:\Games and the profile there is
-#                                  # opened by me3 with the command me3's
-#                                  # installer registered for a double-click
+#                                  # then the Windows release zip unpacked into
+#                                  # C:\Games (no installer of ours), and the
+#                                  # profile there opened by me3 with the
+#                                  # command me3's installer registered for a
+#                                  # double-click (WIN_ZIP=<zip> picks a zip)
 #   scripts/game-slot.sh scripts/run-test.sh  # in a game slot: several runs
 #                                  # at once, each with its own scratch
 #                                  # folder, port and Wine prefix (with a
@@ -391,6 +383,8 @@ S=${CODEX_SCRATCH:-$HOME/dev-scratch/wayfarers-codex}
 . "$ROOT/scripts/slot.sh"
 . "$ROOT/scripts/browser-sweep.sh"
 . "$ROOT/scripts/page-browser.sh"
+. "$ROOT/scripts/run-folder.sh"
+RUN_GIVEN=${RUN:+1}
 # The mark of a test game: inherited by everything this run starts, so the
 # player's own game is told apart from it (scripts/slot.sh).
 export CODEX_TEST_GAME=1
@@ -399,7 +393,6 @@ ERSC=${ERSC:-0}
 READONLY=${READONLY:-0}
 PORT_BUSY=${PORT_BUSY:-0}
 WIN_ME3=${WIN_ME3:-0}
-WIN_MANUAL=${WIN_MANUAL:-0}
 GUIDE=${GUIDE:-0}
 FRAME=${FRAME:-0}
 # The quest tracker's run: the frame run with steps of its own.
@@ -447,12 +440,19 @@ elif [[ -n $MODS ]]; then
   [[ ${FOLLOW_MODS:-1} == 0 ]] && MODS_NAME=${MODS_NAME:-off}
   RUN=${RUN:-$S/run-mods${MODS_NAME:+-$MODS_NAME}}
 elif [[ $WIN_ME3 == 1 ]]; then
-  # Set below, once install.exe has installed the mod in the test prefix.
+  # Set below, once the zip is unpacked in the test prefix.
   RUN=""
   STAGE_DLL=0
 else
   RUN=${RUN:-$S/run-test}
 fi
+# A run deletes routes, markers and settings in RUN: only in a folder of the
+# test's own, links followed. Asked before anything is written or deleted.
+run_folder_check() {
+  local why
+  why=$(own_run_folder "$RUN" "$S" "${RUN_GIVEN:-0}") || { echo "run-test: refused, nothing was changed: $why" >&2; exit 1; }
+}
+[[ -z $RUN ]] || run_folder_check
 # A copy of Seamless Co-op's SeamlessCoop folder (ersc.dll and its
 # settings; read only: copied into the run folder, never changed, never
 # shipped): the scratch's SeamlessCoop (a folder or a link), or ERSC_SRC.
@@ -634,6 +634,9 @@ TOUR_GRACES=${TOUR_GRACES:-$TOUR_DEFAULT}
 # Stage 23c: from a grace on the land through the door to the boss of a
 # catacomb, a tunnel and a cave (the waypoint's height is the boss's
 # floor), and from the grace inside Stormfoot Catacombs out to the church.
+# To a place on another map past a shut door: from the Schoolhouse Classroom,
+# with its boss alive, to the underground. The path is to end at the boss's
+# fog and say so, before any connection between the maps.
 WALK_CASES=${WALK_CASES:-"elleh-north 61423600 overworld 3732 6950
 elleh-mistwood 61423600 overworld 4028 7316
 stormveil-approach 61423600 overworld 3303 6829
@@ -664,7 +667,8 @@ stormfoot-boss 61423600 overworld 3558 6967 94.7
 limgrave-tunnels-boss 61433700 overworld 3740 7041 -30.4
 tombsward-catacombs-boss 61423300 overworld 3970 7998 46.7
 groveside-cave-boss 61423700 overworld 3591 6959 88.2
-stormfoot-out 300200 overworld 3671 7217 91"}
+stormfoot-out 300200 overworld 3671 7217 91
+classroom-fog 140003 underground 2262.3 4418.6 44.7 flags=-14000850 closed=14001850 via=none"}
 if [[ $WALK == 1 ]]; then
   TIMEOUT_S=${WALK_TIMEOUT_S:-4000}
 fi
@@ -765,7 +769,7 @@ own_steam() {  # <folder> <log file>
     [[ -d $TEST_PFX/drive_c/users/steamuser/AppData/Roaming ]] || die "Proton did not make the test prefix (see $2)"
   fi
   # Proton's steam.exe writes Steam's library list into the prefix, and the
-  # setup runs without it: Windows programs (install.exe) find Steam and the
+  # setup runs without it: Windows programs find Steam and the
   # game through this one until a game start writes Proton's.
   local apps="$TEST_PFX/drive_c/Program Files (x86)/Steam/steamapps" lib
   if [[ ! -f $apps/libraryfolders.vdf ]]; then
@@ -847,14 +851,13 @@ PY
   echo "test graphics: $want" >> "$RUN/prefix-setup.out"
 }
 
-# The Windows player's way: me3's own installer, then ours, in the own
-# prefix. Outputs in $WIN_OUT; the run folder is where install.exe put the
-# mod.
+# The Windows player's way: me3's own installer, then the zip unpacked, in
+# the own prefix. Outputs in $WIN_OUT; the run folder is the unpacked one.
 if [[ $WIN_ME3 == 1 ]]; then
   WIN_OUT=$S/win-flow
-  ME3_SETUP=$S/dl/me3-windows-0.13.0/me3_installer.exe
+  ME3_SETUP=$S/dl/me3-windows-0.14.0/me3_installer.exe
   WIN_ZIP=${WIN_ZIP:-$(ls -t "$S"/dist/wayfarers-codex-*[0-9].zip 2> /dev/null | head -1)}
-  [[ -f $ME3_SETUP ]] || die "me3_installer.exe not found at $ME3_SETUP (scripts/install-test-windows.sh downloads it)"
+  [[ -f $ME3_SETUP ]] || die "me3_installer.exe not found at $ME3_SETUP (download it from https://github.com/garyttierney/me3/releases/download/v0.14.0/me3_installer.exe)"
   [[ -f $WIN_ZIP ]] || die "no Windows release zip (run scripts/package.sh)"
   rm -rf "$WIN_OUT"
   mkdir -p "$WIN_OUT"
@@ -865,48 +868,25 @@ if [[ $WIN_ME3 == 1 ]]; then
     guard "me3_installer.exe"
   fi
   [[ -f $LOCALAPP/Programs/garyttierney/me3/bin/me3.exe ]] || die "me3's installer did not install me3 (see $WIN_OUT/me3-setup.out)"
-  if [[ $WIN_MANUAL == 1 ]]; then
-    # No installer: the zip unpacked into a folder of the player's own, a
-    # fresh one every run (in the test prefix only).
-    [[ $TEST_PFX == "$OWN_STEAM"/* ]] || die "the test prefix is not the run's own"
-    rm -rf "${TEST_PFX:?}/drive_c/Games"
-    python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$WIN_ZIP" "$TEST_PFX/drive_c/Games"
-    RUN=$TEST_PFX/drive_c/Games/wayfarers-codex
-    WIN_DIR='C:\Games\wayfarers-codex'
-    [[ -f $RUN/wayfarers_codex.dll && ! -e $RUN/wayfarers_codex ]] || die "the zip did not unpack into a wayfarers-codex folder"
-    # me3's profile folder must hold nothing of ours from an earlier run.
-    rm -f "$LOCALAPP"/garyttierney/me3/config/profiles/wayfarers-codex*.me3
-  else
-    python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$WIN_ZIP" "$WIN_OUT/zip"
-    WIN_DIR=${WIN_DIR:-}
-    WIN_ARGS=(--no-pause)
-    if [[ -n $WIN_DIR ]]; then
-      # C:\a\b -> <prefix>/drive_c/a/b
-      [[ $WIN_DIR == [Cc]:\\* ]] || die "WIN_DIR must be on C:"
-      RUN=$TEST_PFX/drive_c/$(printf '%s' "${WIN_DIR:3}" | tr '\\' /)
-      WIN_ARGS+=(--dir "$WIN_DIR")
-    else
-      RUN=$LOCALAPP/WayfarersCodex
-      WIN_DIR='C:\users\steamuser\AppData\Local\WayfarersCodex'
-    fi
-    # Proton gives a Windows program's console output no pipe: install.exe
-    # runs from a batch file that sends it to install.out. The folder goes in
-    # CODEX_DIR (Wine reads the environment as UTF-8; a batch file's codepage
-    # would be a guess).
-    printf '@"%s" %s > "%s" 2>&1\r\n@echo exit %%ERRORLEVEL%% >> "%s"\r\n' \
-      "$(winpath "$WIN_OUT/zip/wayfarers-codex/install.exe")" \
-      "$([[ ${#WIN_ARGS[@]} -gt 1 ]] && echo '--no-pause --dir "%CODEX_DIR%"' || echo --no-pause)" \
-      "$(winpath "$WIN_OUT/install.out")" "$(winpath "$WIN_OUT/install.out")" > "$WIN_OUT/install.bat"
-    CODEX_DIR=${WIN_ARGS[2]:-} PT=300 proton_prefix cmd.exe /c "$(winpath "$WIN_OUT/install.bat")" > "$WIN_OUT/install-proton.out" 2>&1 || true
-    guard "install.exe"
-    [[ -f $RUN/wayfarers_codex.dll ]] || die "install.exe did not install the mod (see $WIN_OUT/install.out)"
-  fi
+  # No installer: the zip unpacked into a folder of the player's own, a
+  # fresh one every run (in the test prefix only).
+  [[ $TEST_PFX == "$OWN_STEAM"/* ]] || die "the test prefix is not the run's own"
+  rm -rf "${TEST_PFX:?}/drive_c/Games"
+  python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$WIN_ZIP" "$TEST_PFX/drive_c/Games"
+  RUN=$TEST_PFX/drive_c/Games/wayfarers-codex
+  WIN_DIR='C:\Games\wayfarers-codex'
+  [[ -f $RUN/wayfarers_codex.dll && ! -e $RUN/wayfarers_codex ]] || die "the zip did not unpack into a wayfarers-codex folder"
+  # me3's profile folder must hold nothing of ours from an earlier run.
+  rm -f "$LOCALAPP"/garyttierney/me3/config/profiles/wayfarers-codex*.me3
   ME3_WIN=$LOCALAPP/Programs/garyttierney/me3/bin/me3.exe
 fi
 
 # 1. Build and stage the DLL with the test flags.
+[[ $WIN_ME3 == 1 ]] && RUN_GIVEN=0  # unpacked just now, by this script
+run_folder_check
 mkdir -p "$RUN"
-rm -f "$RUN"/wayfarers_codex_autoload.hold "$RUN"/wayfarers_codex.log "$RUN"/wayfarers_codex_selftest.json "$RUN"/wayfarers_codex_tour.json \
+: > "$RUN/$RUN_MARK"
+rm -f "$RUN"/wayfarers_codex_autoload.hold "$RUN"/wayfarers_codex.log "$RUN"/wayfarers_codex.old.log "$RUN"/wayfarers_codex_selftest.json "$RUN"/wayfarers_codex_tour.json \
   "$RUN"/*.out "$RUN"/wayfarers_codex_warp.txt "$RUN"/wayfarers_codex_tour.txt \
   "$RUN"/wayfarers_codex_selftest.enable "$RUN"/tour_*.png "$RUN"/page.png "$RUN"/page.txt \
   "$RUN"/wayfarers_codex_fake_version.txt "$RUN"/wayfarers_codex_map_source.txt \
@@ -1352,12 +1332,11 @@ launch_game() {  # <me3 log file>: starts the game in gamescope (hidden unless S
     && shown=(env "WAYLAND_DISPLAY=$CODEX_DESKTOP_WAYLAND" "DISPLAY=$CODEX_DESKTOP_DISPLAY")
   if [[ $WIN_ME3 == 1 ]]; then
     # The Windows me3.exe in the test prefix, the profile by its name in
-    # me3's profile folder, as a Windows player would. Without the
-    # installer: the unpacked .me3 file, with the command me3's installer
-    # registered for a double-click (me3.exe launch -p "%1"; checked below).
-    # Explorer itself is not there to click.
-    local open=("$(winpath "$ME3_WIN")" launch --auto-detect -p wayfarers-codex)
-    [[ $WIN_MANUAL == 1 ]] && open=("$(winpath "$ME3_WIN")" launch -p "$WIN_DIR\wayfarers-codex.me3")
+    # me3's profile folder, as a Windows player would. The unpacked .me3
+    # file, with the command me3's installer registered for a double-click
+    # (me3.exe launch -p "%1"; checked below). Explorer itself is not there
+    # to click.
+    local open=("$(winpath "$ME3_WIN")" launch -p "$WIN_DIR\wayfarers-codex.me3")
     open+=("${KEYS_ARGS[@]}")
     "${GENTLE[@]}" "${shown[@]}" gamescope --backend "$GS_BACKEND" -W 1280 -H 720 "${GS_RATE[@]}" -- \
       bash -c "$(declare -f proton_run); $(declare -p OWN_STEAM proton_dir slr_dir); proton_run \"\$@\"" _ \
@@ -2225,20 +2204,12 @@ fi
 
 if [[ $WIN_ME3 == 1 ]]; then
   check_file "$RUN/win.out"
-  if [[ $WIN_MANUAL == 1 ]]; then
-    # The command me3's installer registered for .me3 files.
-    opens=$(sed -n '/^\[Software\\\\Classes\\\\me3.mod-profile\\\\shell\\\\open\\\\command\]/,/^$/s/^@="\(.*\)"$/\1/p' "$TEST_PFX/user.reg" | head -1)
-    say "no installer: $(basename "$WIN_ZIP") unpacked into C:\\Games; a .me3 file opens with: ${opens:-(not registered)}"
-    check "$([[ $opens == *me3.exe* && $opens == *'launch -p'* ]] && echo 1)" "me3's installer registered .me3 files"
-    check "$([[ -d $RUN/wayfarers_codex/map && ! -e $LOCALAPP/WayfarersCodex/wayfarers_codex.log ]] && echo 1)" "the data folder was made beside the DLL, in the unpacked folder"
-    check "$([[ ! -e $OWN_STEAM/steamapps/common/ELDEN\ RING/Game/wayfarers_codex ]] && echo 1)" "nothing of the mod's in the game folder"
-  else
-    say "install.exe in the test prefix ($(sed -n 's/^  OK       \(me3 [0-9.]*\):.*/Windows \1/p' "$WIN_OUT/install.out"), $(grep '^exit' "$WIN_OUT/install.out")):"
-    sed -n 's/^  \(OK\|NOTE\|MISSING\) /    \1 /p' "$WIN_OUT/install.out" | cut -c1-150 >> "$CHECK_OUT"
-    check "$(grep -q '^Ready\.' "$WIN_OUT/install.out" && echo 1)" "install.exe: Ready"
-    prof=$TEST_PFX/drive_c/users/steamuser/AppData/Local/garyttierney/me3/config/profiles/wayfarers-codex.me3
-    check "$(head -1 "$prof" 2> /dev/null | grep -q "Wayfarer's Codex installer" && echo 1)" "install.exe put wayfarers-codex.me3 into me3's profile folder"
-  fi
+  # The command me3's installer registered for .me3 files.
+  opens=$(sed -n '/^\[Software\\\\Classes\\\\me3.mod-profile\\\\shell\\\\open\\\\command\]/,/^$/s/^@="\(.*\)"$/\1/p' "$TEST_PFX/user.reg" | head -1)
+  say "no installer: $(basename "$WIN_ZIP") unpacked into C:\\Games; a .me3 file opens with: ${opens:-(not registered)}"
+  check "$([[ $opens == *me3.exe* && $opens == *'launch -p'* ]] && echo 1)" "me3's installer registered .me3 files"
+  check "$([[ -d $RUN/wayfarers_codex/map && ! -e $LOCALAPP/WayfarersCodex/wayfarers_codex.log ]] && echo 1)" "the data folder was made beside the DLL, in the unpacked folder"
+  check "$([[ ! -e $OWN_STEAM/steamapps/common/ELDEN\ RING/Game/wayfarers_codex ]] && echo 1)" "nothing of the mod's in the game folder"
   # The Windows me3 logs into its own folder in the prefix.
   plain=$RUN/me3-windows.log
   sed 's/\x1b\[[0-9;]*m//g' "$(ls -t "$TEST_PFX"/drive_c/users/steamuser/AppData/Local/garyttierney/me3/data/logs/wayfarers-codex/*.log | head -1)" > "$plain"
@@ -2764,7 +2735,7 @@ check(stats.get("goods_not_in_game") == [17000] and stats.get("treasures_without
       and not any(i["name"].startswith("Item ") and i["t"] == 1 for e in f.get("entries") or [] for i in e["items"]),
       f"goods without a param row and a name are left out: {stats.get('goods_not_in_game')}")
 areas = {a["id"]: a["name"] for a in f.get("areas") or []}
-check(f.get("format") == 22 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
+check(f.get("format") == 23 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
       f"areas: {len(areas)} blocks with a layout of their own and a name (m10_00: {areas.get('m10_00')})")
 ms = f.get("merchants") or []
 shops = {s["id"]: s for s in f.get("shops") or []}
@@ -3686,8 +3657,19 @@ fi
 # Travel to a grace from the page (TRAVEL=1, stage 55).
 if [[ $TRAVEL == 1 && $UNSUPPORTED != 1 && $result == "self-test finished" ]]; then
   check_file "$RUN/travel.out"
-  python3 -I "$ROOT/scripts/travel-test.py" "$PORT" "$RUN" "$DLL_LOG" >> "$RUN/travel.out" 2>&1 \
-    || say "FAIL  the travel test stopped with an error"
+  rm -f "$RUN"/travel_*.png "$RUN/travel-shot.req"
+  python3 -I "$ROOT/scripts/travel-test.py" "$PORT" "$RUN" "$DLL_LOG" >> "$RUN/travel.out" 2>&1 &
+  travel_test=$!
+  # The pictures the test asks for (travel_<step>.png).
+  while kill -0 "$travel_test" 2> /dev/null; do
+    if [[ -s $RUN/travel-shot.req ]]; then
+      shot=$(< "$RUN/travel-shot.req")
+      [[ $shot =~ ^travel_[a-z-]+\.png$ ]] && game_shot "$RUN/$shot"
+      rm -f "$RUN/travel-shot.req"
+    fi
+    sleep 0.3
+  done
+  wait "$travel_test" || say "FAIL  the travel test stopped with an error"
   api /api/traveltest > "$RUN/traveltest.out"
   check "$(no_crash)" "me3 log: no panic, crash or exception"
   check "$(alive)" "game still running at the end"

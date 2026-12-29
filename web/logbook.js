@@ -433,7 +433,12 @@ function setOverview(ov) {
   // The same character's next overview is a live update.
   logbookView.all(!!before && !reset);
   syncLayersRows();
-  enqueueEvents(reset ? "all" : "new");
+  // Asked only when the count or the newest time differ from what the
+  // page has (an overview without them: always, as before).
+  const have = logbook.events;
+  const known = !reset && ov.events_count !== undefined && have.length === ov.events_count
+    && (have.length ? have[0].t : null) === (ov.events_newest ?? null);
+  if (!known) enqueueEvents(reset ? "all" : "new");
   loadTrail();
 }
 
@@ -509,21 +514,26 @@ async function loadTrail(force) {
   if (lbTrailBusy[name]) { lbTrailBusy[name].again = true; return; }
   lbTrailBusy[name] = { again: false };
   lbTrailAt = Date.now();
+  // A trail forgotten or another character's meanwhile is another object:
+  // an answer for the old one is dropped.
+  const mine = logbook.trail;
   try {
     const q = `/api/logbook/trail?map=${encodeURIComponent(name)}${have && have.last != null ? `&since=${have.last}` : ""}`;
     const r = await lbGet(q);
-    const t = logbook.trail[name] || { pieces: [], last: null };
-    for (const piece of r.pieces || []) {
-      if (!piece.length) continue;
-      // The first new point continues the last piece when it is close.
-      const lastPiece = t.pieces[t.pieces.length - 1];
-      const end = lastPiece && lastPiece[lastPiece.length - 1];
-      const [t0, x0, y0] = piece[0];
-      if (end && t0 - end[0] < 60000 && Math.hypot(x0 - end[1], y0 - end[2]) < 50) lastPiece.push(...piece);
-      else t.pieces.push(piece.slice());
-      t.last = Math.max(t.last ?? 0, piece[piece.length - 1][0]);
+    if (mine === logbook.trail) {
+      const t = logbook.trail[name] || { pieces: [], last: null };
+      for (const piece of r.pieces || []) {
+        if (!piece.length) continue;
+        // The first new point continues the last piece when it is close.
+        const lastPiece = t.pieces[t.pieces.length - 1];
+        const end = lastPiece && lastPiece[lastPiece.length - 1];
+        const [t0, x0, y0] = piece[0];
+        if (end && t0 - end[0] < 60000 && Math.hypot(x0 - end[1], y0 - end[2]) < 50) lastPiece.push(...piece);
+        else t.pieces.push(piece.slice());
+        t.last = Math.max(t.last ?? 0, piece[piece.length - 1][0]);
+      }
+      logbook.trail[name] = t;
     }
-    logbook.trail[name] = t;
   } catch (e) {
     if (e.status !== 404) console.warn("logbook trail:", e.message);
   }
@@ -695,6 +705,8 @@ function setLbMode(mode) {
   if (before) lbScroll[before] = lbView.scrollTop;
   logbook.mode = mode;
   logbook.open = !!mode;
+  // Closed, the rows an event opened from the map asked for go.
+  if (!mode) logbook.shown = 50;
   lbView.hidden = !mode;
   lbView.dataset.mode = mode || "";
   document.body.classList.toggle("lb-viewing", mode === "full");

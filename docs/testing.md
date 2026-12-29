@@ -7,8 +7,7 @@ the change; the full set runs once, for a release.
 
 - **Always:** `QUICK=1 scripts/verify.sh` (format, clippy for Linux and
   Windows, unit tests, the Windows build, script syntax, the page test).
-  Skips the tests under Wine, the release zips, the reproducible build and
-  the installer tests.
+  Skips the tests under Wine, the release zip and the reproducible build.
 - **Page test, browser and size:** every tab is 1280 x 800, whatever the
   browser's window leaves it; `PAGE_SIZE=1280x657` looks at another size
   (checks that click a fixed map point under the bar then fail).
@@ -69,7 +68,7 @@ the change; the full set runs once, for a release.
 | where texts and files are read from (the game's memory, mods' files) | `ITEMS=1 FRESH_ITEMS=1 TEXT_DIFF=1` (every text from the game's memory against the text files: none may differ) and `MODS=<package>` (below) |
 | guide, grace light, effects | `GUIDE=1` (`ERSC=1 GUIDE=1` when it touches co-op) |
 | walking paths | the path page phase; `WALK=1` when the graph changes (a case's words: `flags=+id,-id` sets or clears event flags before its warp, `items=+id,-id` counts key items as held or not for the paths, `expect=<min>-<max>` the path's metres, `closed=<gate id>\|none` the closed way it must end at, `via=<kind>\|none` the connection it must take; checked in `gates.out`); `DEPTH=1` for waypoint heights and the connections between the maps |
-| the calculated network (`exact_*.bin`), the gates or their table | `scripts/stock-tests.sh` (needs the stock paths; its first question is whether each table fits them) and `scripts/routes/run.sh <old commit>` (places reached, ways changed, doors; a check without its data says SKIPPED). A table is made for the points of one build of the map's path file: after a change to how that file is built, make the tables anew and put the new digests into `STOCK` in `paths.rs` |
+| the calculated network (`exact_*.bin`), the gates or their table | `scripts/stock-tests.sh` (needs the stock paths; its first question is whether each table fits them) and `scripts/routes/run.sh <old commit>` (places reached, ways changed, doors; a check without its data says SKIPPED). A table is made for the points of one build of the map's path file: after a change to how that file is built, make the tables anew and put the new digests into `STOCK` in `paths.rs`, and put the drop survey's answer that ships with the mod together anew: `codex-paths-build <game folder> <data folder> <rows.json> cuts`, then the three `<map>.survey.bin` one after the other into `codex-map/src/collision/known_drops.bin` (an answer that does not fit costs a player the survey's minutes, never a wrong way) |
 | the ways inside dungeons and castles (`dungeon_ways.rs`, `legacy_areas.rs`, ladders, lifts, the gap joins) | offline, `codex-paths-build check-inside <paths folder> <places.json> <items.json> [out.json]` plans from each small dungeon's mark, each legacy area's entrances and each open-world castle's or ruin's graces to every grace, boss and item inside and lists the misses (compare before and after: no dungeon or area may get worse; the last lines are the floors, `grep FAIL`); `INSIDE_ONLY=small\|legacy` runs one part; `INSIDE_PIECES=<ids>` adds the graph's pieces, `INSIDE_BOX=x0,y0,x1,y1` the nodes and edges there; `check-path <paths folder> <map> <x,y,h> <x,y,h> [dungeon]` runs the guide's search (with the entrance fallback; `CHECK_POINTS=1` prints its points); `check-near <paths folder> <map> <x,y,h> [r] [dh]` lists the nodes there with their edges. In the game, `WALK=1` with a case to a grace inside |
 | the best order and the cheapest slot for a new waypoint (`crates/codex-core/src/order.rs`, `/api/path/order`, `web/select.js`) | the order unit tests and the bestorder page phase; offline, `codex-paths-build check-order <paths folder> <places.json> <items.json> <dungeon id or area name> [x,y,h]` orders everything in a dungeon or a legacy dungeon's area and prints the lengths in the list's order, a straight-line order and the best order (`ORDER_LIST=1` lists the legs); that it counts the guide's metres on the stock maps, leg by leg: the ignored test `best_order_counts_the_guides_metres_on_the_stock_maps` with `CODEX_ORDER_CASE` |
 | spiritsprings | the springs page phase; `DEPTH=1` (routes to Saintsbridge and the Ninth Mt. Gelmir Campsite must take a spring); offline, `codex-paths-build check-links <paths folder> <places.json>` lists every spring, its ledges and what a route makes of it |
@@ -81,8 +80,8 @@ the change; the full set runs once, for a release.
 | the death waypoint (`crates/codex-core/src/death.rs`, `crates/codex-dll/src/death.rs`), hiding of passed waypoints and walked routes | the store tests, the waypoints page phase; `DEATH=1` in a slot (the character dies with runes: the bloodstain becomes the next waypoint and the guide's target; then waypoints moved under the live player are reached and hidden); `DEATH=1 DEATH_IN="<grace flag> <x> <y> <h> [dungeon] [warp=<grace row>]"` for a death inside a dungeon or castle (stage 50c: the respawn at the grace travelled to, or outside with `warp=`; the path back to the bloodstain, the guide, the dungeon plan; `scripts/death-in.py`) |
 | the logbook's kill count (the kill watch) | `KILLS=1` in a slot (enemies die at Gatefront case by case: the player's projectile near and past 85 m, their spirit summon's, another character's, a summon marked as a partner's, no killer near and further off; the counts, the rule in the data, the overview, the file, the watch's frame cost) |
 | page only | the page phases it touches; no game run |
-| installer, packaging | the full `scripts/verify.sh` |
-| the zip's layout or profiles, anything that could need the installer | `scripts/check-release.py` on the zip (part of `package.sh`), then `MANUAL=1 scripts/fresh-install-test.sh`, and the same with `WINDOWS=1` |
+| packaging, the Steam setup script (`dist/steam-setup.sh`, `steam-launch.sh`) | the full `scripts/verify.sh`; for the script alone `scripts/steam-setup-test.sh` |
+| the zip's layout or profiles | `scripts/check-release.py` on the zip (part of `package.sh`), then `scripts/fresh-install-test.sh`, and the same with `WINDOWS=1` |
 | whose game is running, the save gate (`slot.sh`, `save-gate.py`) | `scripts/harness-test.sh` (part of `verify.sh`, made-up process lists and folders); for a real run, `CODEX_SAVES_DIR=<copy of the save folder>` points the watch at a copy to write into |
 
 Screenshots of the details with a game's own data (never in the repo):
@@ -112,6 +111,6 @@ stage changed, each once, green.
 ## For a release
 
 The full `scripts/verify.sh` (with the tests under Wine, the zip built
-twice, the installers), every game run (self-test, `TOUR`, `ITEMS`,
-`PLACES`, `GUIDE`, `UNSUPPORTED`, `LAN`, `ERSC`), the fresh install from
-the zip (`MANUAL=1`), and the same the Windows way (`MANUAL=1 WINDOWS=1`).
+twice, the Steam setup test), every game run (self-test, `TOUR`, `ITEMS`,
+`PLACES`, `GUIDE`, `UNSUPPORTED`, `LAN`, `ERSC`), the fresh unpack from
+the zip (`scripts/fresh-install-test.sh`), and the same the Windows way (`WINDOWS=1`).

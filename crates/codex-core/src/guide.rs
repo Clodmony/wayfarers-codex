@@ -9,7 +9,6 @@
 //! thread only `try_lock`s it and never waits.
 
 pub mod notice;
-pub mod ribbon;
 
 use std::path::Path;
 
@@ -213,12 +212,6 @@ pub struct GuideSettings {
     /// as the line).
     #[serde(default)]
     pub shape: GraceShape,
-    /// Optional floor strip in Grace / Flow previews.
-    #[serde(default)]
-    pub ground_ribbon: bool,
-    /// Percentage of the ribbon's normal opacity, including its fades.
-    #[serde(default = "full_opacity")]
-    pub ribbon_opacity: u8,
     /// The place of the last death becomes the next waypoint (stage 51;
     /// about the routes, not the guide: it holds with the guide off).
     #[serde(default = "yes")]
@@ -232,10 +225,6 @@ pub struct GuideSettings {
     /// The page asks `/api/path/order` where; about the routes too.
     #[serde(default = "yes")]
     pub insert_best: bool,
-}
-
-fn full_opacity() -> u8 {
-    100
 }
 
 fn yes() -> bool {
@@ -268,8 +257,6 @@ impl Default for GuideSettings {
             brightness: GraceBrightness::Day,
             height_m: default_height(),
             shape: GraceShape::Flow,
-            ground_ribbon: false,
-            ribbon_opacity: full_opacity(),
             death_waypoint: true,
             hide_passed: true,
             insert_best: true,
@@ -282,13 +269,6 @@ fn valid_color(c: &str) -> bool {
 }
 
 impl GuideSettings {
-    pub fn show_ribbon(&self) -> bool {
-        self.enabled
-            && self.ground_ribbon
-            && self.style == GuideStyle::Grace
-            && self.shape == GraceShape::Flow
-    }
-
     /// What these settings say about the routes.
     pub fn route_options(&self) -> RouteOptions {
         RouteOptions {
@@ -347,9 +327,6 @@ impl GuideSettings {
         if !valid_height(self.height_m) {
             return Err("choose a grace light height of 0.2, 0.5, 0.8 or 1.2 m".into());
         }
-        if !matches!(self.ribbon_opacity, 25 | 50 | 75 | 100) {
-            return Err("choose a ribbon opacity of 25, 50, 75 or 100%".into());
-        }
         if !matches!(
             self.path_ahead_m,
             0 | 5 | 10 | 20 | 30 | 40 | 60 | 80 | 150 | 300 | 500
@@ -389,13 +366,12 @@ impl GuideSettings {
             let bad = |what: &str| format!("config.toml line {line}: [guide] {key} must be {what}");
             match key.as_str() {
                 "enabled" | "arrow" | "trail" | "mist_trail" | "death_waypoint" | "hide_passed"
-                | "insert_best" | "ground_ribbon" | "notices" => match flag(&value) {
+                | "insert_best" | "notices" => match flag(&value) {
                     Some(on) => match key.as_str() {
                         "enabled" => s.enabled = on,
                         "notices" => s.notices = on,
                         "arrow" => s.arrow = on,
                         "trail" => s.trail = on,
-                        "ground_ribbon" => s.ground_ribbon = on,
                         "death_waypoint" => s.death_waypoint = on,
                         "hide_passed" => s.hide_passed = on,
                         "insert_best" => s.insert_best = on,
@@ -423,10 +399,6 @@ impl GuideSettings {
                     Some(v) => s.shape = v,
                     None => problems.push(bad("\"line\" or \"rays\"")),
                 },
-                "ribbon_opacity" => match value.parse::<u8>() {
-                    Ok(n @ (25 | 50 | 75 | 100)) => s.ribbon_opacity = n,
-                    _ => problems.push(bad("25, 50, 75 or 100")),
-                },
                 "path_ahead_m" => match value.parse::<u16>() {
                     Ok(m @ (0 | 5 | 10 | 20 | 30 | 40 | 60 | 80 | 150 | 300 | 500)) => {
                         s.path_ahead_m = m
@@ -447,6 +419,9 @@ impl GuideSettings {
                         "a number from {MIN_FAST_TRAVEL_M} to {MAX_FAST_TRAVEL_M}"
                     ))),
                 },
+                // `ground_ribbon` and `ribbon_opacity` (a preview of 0.5.7 and
+                // before that no release showed) are no longer read; the
+                // lines stay in the file, and so do the other settings.
                 _ => {}
             }
         }
@@ -488,8 +463,6 @@ impl GuideSettings {
             ("notices", self.notices.to_string()),
             ("arrow", self.arrow.to_string()),
             ("trail", self.trail.to_string()),
-            ("ground_ribbon", self.ground_ribbon.to_string()),
-            ("ribbon_opacity", self.ribbon_opacity.to_string()),
             ("color", format!("\"{}\"", self.color)),
             ("path_ahead_m", self.path_ahead_m.to_string()),
             ("fast_travel_from_m", format!("{}", self.fast_travel_m)),
@@ -1218,6 +1191,9 @@ pub(crate) struct TravelDistances {
     /// Something is still shut on the way from that grace
     /// ([`crate::order::FromGraces`]).
     pub best_shut: bool,
+    /// The map has ways, and none is known from any lit grace: nothing is
+    /// proposed, a grace near in a straight line may stand behind a cliff.
+    pub no_grace: bool,
     /// The search over all maps has answered: what the way from the player
     /// costs by its measure, infinite when `best` saves more than the
     /// travel's price or no way is known from here.
@@ -1228,9 +1204,9 @@ impl TravelDistances {
     /// The grace to travel to, on whichever map it stands, by Best order's
     /// rule ([`travel_shortens`]): the travel and the way from it are
     /// shorter than the way from here, and not only by a riskier way. A way
-    /// shut on both sides is weighed the same. Without a known way from any
-    /// grace: the nearest in a straight line, when it saves much. Never for
-    /// a walk up to `far_m`. `here`: the player's map and place on it.
+    /// shut on both sides is weighed the same. On a map without ways: the
+    /// nearest in a straight line, when it saves much. Never for a walk up
+    /// to `far_m`. `here`: the player's map and place on it.
     pub(crate) fn suggest(
         self,
         graces: &[Grace],
@@ -1267,6 +1243,7 @@ impl TravelDistances {
                 };
                 saves.then_some((g, best.m))?
             }
+            None if self.no_grace => return None,
             None => {
                 let (g, d) = lit
                     .filter(|g| g.map == map)
@@ -2322,17 +2299,6 @@ pub(crate) mod tests {
                 }
             }
             assert!(!upper.is_empty());
-            let strip = ribbon::triangles(&t, from, &settings, |p| Some(p[1]));
-            assert!(
-                strip
-                    .iter()
-                    .any(|s| matches!(s,Shape::Triangle{a,..} if a[1]<6.))
-            );
-            for shape in strip {
-                if let Shape::Triangle { a, b, c, .. } = shape {
-                    assert_eq!([a[1], b[1]], [c[1]; 2]);
-                }
-            }
         }
     }
 
@@ -2595,25 +2561,42 @@ pub(crate) mod tests {
         assert_eq!(errors.len(), 1);
     }
 
+    /// The ground ribbon (a preview no release showed) is gone: a
+    /// `config.toml` of 0.5.7 and before that still holds its two lines
+    /// loads without a word, keeps every other setting, and is saved with
+    /// those lines and the rest as they were.
     #[test]
-    fn ribbon_is_opt_in_and_independent_of_drawn_trail() {
-        let (mut s, errors) = GuideSettings::parse("[guide]\ntrail = false\n");
-        assert!(errors.is_empty());
-        assert!(!s.show_ribbon());
-        assert_eq!(s.ribbon_opacity, 100);
-        s.ground_ribbon = true;
-        assert!(s.show_ribbon());
-        s.enabled = false;
-        assert!(!s.show_ribbon());
-        s.enabled = true;
-        s.style = GuideStyle::Both;
-        assert!(!s.show_ribbon());
-        s.style = GuideStyle::Grace;
-        s.shape = GraceShape::Line;
-        assert!(!s.show_ribbon());
-        let (s, errors) = GuideSettings::parse("[guide]\nground_ribbon = yes\nribbon_opacity = 0");
-        assert_eq!(errors.len(), 2);
-        assert_eq!(s, GuideSettings::default());
+    fn a_config_with_the_old_ribbon_settings_still_loads_and_keeps_the_rest() {
+        let text = "[lan]\nenabled = true\n\n[guide]\nenabled = true\nground_ribbon = true\nribbon_opacity = 50\ncolor = \"#00ffaa\"\npath_ahead_m = 80\nstyle = \"both\"\nbrightness = \"clear\"\nheight_m = 0.5\nshape = \"rays\"\ntrail = false\narrow = false\n";
+        let (s, problems) = GuideSettings::parse(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(s.color, "#00ffaa");
+        assert_eq!(s.path_ahead_m, 80);
+        assert_eq!(s.style, GuideStyle::Both);
+        assert_eq!(s.brightness, GraceBrightness::Clear);
+        assert_eq!(s.height_m, 0.5);
+        assert_eq!(s.shape, GraceShape::Rays);
+        assert!(s.enabled && !s.trail && !s.arrow);
+        // The old values, even ones the preview never accepted, are no problem.
+        let (odd, problems) = GuideSettings::parse(
+            "[guide]\nground_ribbon = yes\nribbon_opacity = 0\ntrail = false\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(!odd.trail);
+        // Saved again, the file keeps its other sections and the old lines,
+        // and reads back as the same settings.
+        let saved = s.write_into(text);
+        assert!(saved.contains("[lan]\nenabled = true\n"));
+        assert!(saved.contains("ground_ribbon = true") && saved.contains("ribbon_opacity = 50"));
+        let (again, problems) = GuideSettings::parse(&saved);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(again, s);
+        // A page left open from 0.5.7 still sends the two fields.
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["ground_ribbon"] = true.into();
+        json["ribbon_opacity"] = 75.into();
+        let sent: GuideSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(sent, s);
     }
 
     #[test]
@@ -3266,14 +3249,20 @@ pub(crate) mod tests {
             ..walks(0.0, 350.0)
         };
         assert!(suggested(no_way, 0.0, None).is_some_and(|f| !f.pauses));
-        // No walk from a grace is known: a line may cross a wall, so only
-        // for a big saving (300 m in a line here).
+        // A map without ways: a line may cross a wall, so only for a big
+        // saving (300 m in a line here).
         let line = |player| TravelDistances {
             best: None,
             ..walks(player, 0.0)
         };
         assert!(suggested(line(590.0), 0.0, None).is_none());
         assert!(suggested(line(650.0), 0.0, None).is_some());
+        // With ways and none from any grace: no guess.
+        let none = TravelDistances {
+            no_grace: true,
+            ..line(650.0)
+        };
+        assert!(suggested(none, 0.0, None).is_none());
     }
 
     #[test]
@@ -3529,6 +3518,57 @@ pub(crate) mod tests {
         );
         assert!((l[1] - 76.34).abs() < 0.01, "at the player's height: {l:?}");
         assert!(t.distance_m.unwrap() < 25.0);
+    }
+
+    /// In the Chapel of Anticipation, which the game's rows only lead to:
+    /// the light goes along a way in there, and nowhere without one. A new
+    /// character with a route on sees nothing new.
+    #[test]
+    fn in_a_place_apart_only_a_way_in_there_is_lit() {
+        let row = |src, src_pos, dst, dst_pos| LegacyConv {
+            src,
+            src_pos,
+            dst,
+            dst_pos,
+        };
+        let m = WorldMapper::new(vec![
+            row((10, 0, 0), [0.0; 3], (60, 34, 40), [-28.0, 80.0, 28.0]),
+            row((10, 0, 0), [-514.0, 28.0, 200.0], (10, 1, 0), [0.0; 3]),
+        ]);
+        let start = RawSample {
+            unix_ms: 1,
+            player_ptr: 1,
+            block: BlockId::from_parts(10, 1, 0, 0).0,
+            previous_block: -1,
+            havok: [-33.0, 39.0, -179.0],
+            ..Default::default()
+        };
+        let p = Tracker::new().update(&start, &m);
+        let at = p.walking().expect("placed");
+        let h = p.global.unwrap().y;
+        let to = |dx: f32, way: Option<Vec<MapPoint>>, heights: &[f32]| {
+            target(
+                &next(MapName::Overworld, at.x + dx, at.y),
+                &p,
+                Some(&m),
+                &[],
+                &GuideSettings::default(),
+                way,
+                heights,
+                TravelWalk::default(),
+            )
+        };
+        let t = to(900.0, None, &[]);
+        assert!(!t.on_player_map && t.local.is_none() && t.fast_travel.is_none());
+        assert!(t.path_local.is_empty());
+        let pt = |dx: f32| MapPoint { x: at.x + dx, ..at };
+        let t = to(20.0, Some(vec![pt(0.0), pt(20.0)]), &[h, h + 2.0]);
+        assert!(t.on_player_map);
+        assert_eq!(t.frame, "m10_01_00_00");
+        // 20 m east and 2 m up, in the frame the player stands in.
+        let end = t.path_local[1];
+        let want = [-13.0, 41.0, -179.0];
+        assert!((0..3).all(|i| (end[i] - want[i]).abs() < 0.01), "{end:?}");
     }
 
     #[test]

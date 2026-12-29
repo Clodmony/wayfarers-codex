@@ -48,6 +48,7 @@ fn dungeon_of(layer: Layer, block: BlockId) -> Option<String> {
 impl Spot {
     /// Where the player stands, if the position is known.
     pub fn at(position: &Position) -> Option<Spot> {
+        let position = position.for_records();
         if position.status != Status::Tracking {
             return None;
         }
@@ -164,7 +165,7 @@ impl Watch {
             return None;
         }
         if self.died.is_some() {
-            if r.position.status != Status::Tracking || r.position.settling {
+            if r.position.for_records().status != Status::Tracking || r.position.settling {
                 self.settled = 0;
                 return None;
             }
@@ -350,6 +351,24 @@ mod tests {
         g.ms += GIVE_UP_MS;
         for _ in 0..SETTLE_FRAMES + 5 {
             assert_eq!(g.frame(true, &place), None);
+        }
+    }
+
+    #[test]
+    fn a_death_in_a_place_apart_leaves_no_mark() {
+        // The Grafted Scion kills most new characters.
+        let mut chapel = at(2840.0, 6608.0);
+        chapel.block = "m10_01_00_00".into();
+        (chapel.inside, chapel.map, chapel.apart) = (chapel.map, None, true);
+        assert!(chapel.walking().is_some());
+        assert_eq!(Spot::at(&chapel), None);
+        let mut g = Game::new();
+        for alive in [true, false, false] {
+            assert_eq!(g.frame(alive, &chapel), None);
+        }
+        g.player += 1;
+        for _ in 0..SETTLE_FRAMES + 20 {
+            assert_eq!(g.frame(true, &at(900.0, 900.0)), None);
         }
     }
 

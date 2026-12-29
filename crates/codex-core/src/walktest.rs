@@ -1193,7 +1193,9 @@ impl WalkTest {
                         }
                         self.next();
                     } else {
-                        self.skip_case(p, "warp did not land in the grace's block");
+                        let note =
+                            format!("warp did not land in the grace's block, but in {}", p.frame);
+                        self.skip_case(p, &note);
                     }
                 }
             }

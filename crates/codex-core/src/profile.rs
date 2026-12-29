@@ -4,7 +4,7 @@
 //! `wayfarers-codex-coop.me3`, so a first unpack is ready to start. Unpacking
 //! a newer zip over the folder replaces them, and with them the mods a
 //! player added (`[[packages]]`, other `[[natives]]`). So whoever sees a
-//! profile (the DLL on every start, the installers when they write one)
+//! profile (the DLL on every start)
 //! keeps a copy of the player's entries in the data folder
 //! (`wayfarers_codex/profile-mods/<profile>.txt`), which no zip holds. When
 //! a profile comes back without any entries of the player's and the copy
@@ -19,8 +19,9 @@
 //! follows. One who removes all of them changes the file after the copy
 //! was made, so nothing comes back, and the copy is dropped.
 //!
-//! The entry rules are those of `install.sh` (its `player_entries`); both
-//! are tested against the cases in `crates/codex-install/testdata/profiles`.
+//! The entry rules are tested against the cases in
+//! `crates/codex-core/testdata/profiles`. (The installers of releases up to
+//! 0.5.6 wrote profiles by the same rules; they are gone since 0.5.7.)
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -475,6 +476,13 @@ pub fn keep_track(profile: &Path, data_dir: &Path, version: &str) -> io::Result<
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
+    // A copy that is there but cannot be read is no missing one: the
+    // profile and the copy stay as they are this start.
+    let record = record_path(data_dir, &name);
+    if let crate::kept::Kept::Held(why) = crate::kept::read_kept(&record) {
+        let shown = format!("the copy of {name} in {RECORD_DIR}");
+        return Err(io::Error::other(crate::kept::held_sentence(&shown, &why)));
+    }
     let mut restored = Vec::new();
     if let Some(e) = due(data_dir, &name, &bytes, modified(profile), version) {
         append(&mut bytes, &e.carried);
@@ -491,6 +499,7 @@ pub fn keep_track(profile: &Path, data_dir: &Path, version: &str) -> io::Result<
 /// page's notice) and the lines to log.
 pub fn on_start(dir: &Path, data: &Path, version: &str) -> (String, Vec<String>) {
     let mut restored = Vec::new();
+    let mut problems = Vec::new();
     let mut log = Vec::new();
     for name in PROFILES {
         match keep_track(&dir.join(name), data, version) {
@@ -502,10 +511,16 @@ pub fn on_start(dir: &Path, data: &Path, version: &str) -> (String, Vec<String>)
                 restored.push(serde_json::json!({ "profile": name, "entries": kept }));
             }
             Ok(_) => {}
-            Err(e) => log.push(format!("profiles: {name}: {e}")),
+            Err(e) => {
+                log.push(format!("profiles: {name}: {e}"));
+                problems.push(format!("{name}: {e}"));
+            }
         }
     }
-    (serde_json::json!({ "restored": restored }).to_string(), log)
+    (
+        serde_json::json!({ "restored": restored, "problems": problems }).to_string(),
+        log,
+    )
 }
 
 /// Appends entries to a profile's bytes, on a line of their own.
@@ -523,9 +538,14 @@ pub fn append(profile: &mut Vec<u8>, carried: &str) {
 /// Writes a file through a temporary one and a rename, so a failed write
 /// never leaves half a file.
 pub fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".new");
-    std::fs::write(&tmp, bytes)?;
+    // On the disk before the rename: a power cut never leaves it empty.
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -577,6 +597,53 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The cases the installers of releases up to 0.5.6 were tested with:
+    /// what is carried over, and what is reported as not carried.
+    #[test]
+    fn reads_the_shared_cases() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profiles");
+        let mut cases = 0;
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "me3") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let coop = name.starts_with("coop-") || name == "plain-ersc";
+            let got = player_entries(&std::fs::read(&path).unwrap(), coop);
+            let want = |ext: &str| std::fs::read_to_string(path.with_extension(ext)).unwrap();
+            assert_eq!(got.carried, want("add"), "{name}: carried");
+            let report: String = got.not_carried.iter().map(|t| format!("{t}\n")).collect();
+            assert_eq!(report, want("report"), "{name}: not carried");
+            cases += 1;
+        }
+        assert!(cases >= 10, "{cases} cases");
+    }
+
+    /// The profiles of the zip hold nothing of the player's, so a fresh unpack
+    /// has nothing to keep or put back.
+    #[test]
+    fn the_shipped_profiles_hold_nothing_of_the_players() {
+        for (text, coop) in [(SHIPPED, false), (SHIPPED_COOP, true)] {
+            assert_eq!(player_entries(text.as_bytes(), coop), Entries::default());
+        }
+    }
+
+    #[test]
+    fn names_the_kept_entries() {
+        let p = b"[[packages]]\nid = 'a'\n\n[[packages]]\npath = 'm'\n\n[[natives]]\npath = \"C:\\\\x\\\\y.dll\"\n";
+        assert_eq!(
+            player_entries(p, false).kept,
+            ["[[packages]]", "m", "C:/x/y.dll"]
+        );
+        assert_eq!(player_entries(b"\xff\xfe[\0", false), {
+            Entries {
+                not_carried: vec![UNREADABLE.into()],
+                ..Entries::default()
+            }
+        });
     }
 
     #[test]
@@ -675,6 +742,31 @@ mod tests {
         // The same zip unpacked again: its date is older than the copy.
         unzip(&profile, &format!("# newer\n{SHIPPED}"));
         assert_eq!(keep_track(&profile, &data, "1.1.0").unwrap().len(), 2);
+    }
+
+    /// A copy that is there but cannot be read is not taken for none: the
+    /// profile and the copy stay, and the next start puts the mods back.
+    #[test]
+    fn a_held_copy_is_left_as_it_is() {
+        let dir = temp_dir("held");
+        let data = dir.join("wayfarers_codex");
+        let profile = dir.join("wayfarers-codex.me3");
+        let copy = record_path(&data, "wayfarers-codex.me3");
+        edit(&profile, &format!("{SHIPPED}{UI_MOD}"));
+        keep_track(&profile, &data, "1.0.0").unwrap();
+        let kept = read(&copy);
+        unzip(&profile, &format!("# newer\n{SHIPPED}"));
+        if !crate::kept::hold_for_test(&copy) {
+            crate::kept::release_for_test(&copy);
+            eprintln!("skipped: files cannot be made unreadable here");
+            return;
+        }
+        let e = keep_track(&profile, &data, "1.1.0").unwrap_err();
+        crate::kept::release_for_test(&copy);
+        assert!(e.to_string().contains("could not be read"), "{e}");
+        assert_eq!(read(&copy), kept);
+        assert_eq!(read(&profile), format!("# newer\n{SHIPPED}"));
+        assert_eq!(keep_track(&profile, &data, "1.1.0").unwrap(), ["mods/ui"]);
     }
 
     #[test]

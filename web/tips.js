@@ -147,8 +147,6 @@
     ["#guide-style-drawn", "Arrows and a trail in your colour"],
     ["#guide-style-grace", "A golden line of the game's own light along the way"],
     ["#guide-style-both", "The drawn guide with the golden line"],
-    ["#guide-ribbon-on", "Add a ribbon under Flow with Grace light alone"],
-    ["#guide-ribbon-opacity", "How much of the ground shows through the ribbon"],
     ["#guide-shape-line", "The grace light as a line on the ground"],
     ["#guide-shape-rays", "The grace light as rays into the sky, seen from further away"],
     ["#guide-shape-flow", "The grace light as light that runs along the way, like a grace's guidance"],

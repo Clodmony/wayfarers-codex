@@ -138,13 +138,6 @@ function renderGuide(force = false) {
     if (box !== focused) box.checked = x === shape;
     box.disabled = !s.enabled || shown === "drawn";
   }
-  // Older servers and builds without the renderer offer no ribbon controls.
-  $("guide-ribbon").hidden = !v.ribbon_supported;
-  const ribbon = v.ribbon_supported && s.enabled && shown === "grace" && shape === "flow";
-  set("guide-ribbon-on", "checked", s.ground_ribbon === true);
-  set("guide-ribbon-opacity", "value", String(s.ribbon_opacity || 100));
-  $("guide-ribbon-on").disabled = !ribbon;
-  $("guide-ribbon-opacity").disabled = !ribbon || !s.ground_ribbon;
   // The drawn guide's own switches count when it is part of the style.
   for (const id of ["guide-arrow", "guide-trail", "guide-color"]) $(id).disabled = !s.enabled || shown === "grace";
   $("guide-graces").textContent = v.graces.known
@@ -199,10 +192,6 @@ function saveGuide() {
     height_m: Number($("guide-height").value),
     shape: GUIDE_SHAPES.find((x) => $(`guide-shape-${x}`).checked) || guide.view.settings.shape || "flow",
   };
-  if (guide.view.ribbon_supported) {
-    settings.ground_ribbon = $("guide-ribbon-on").checked;
-    settings.ribbon_opacity = Number($("guide-ribbon-opacity").value);
-  }
   enqueue(async () => {
     try {
       guide.view = await api("PUT", "/api/guide", settings);
@@ -215,7 +204,7 @@ function saveGuide() {
 }
 
 for (const id of ["guide-on", "guide-notices", "guide-arrow", "guide-trail", "guide-color", "guide-ahead", "guide-far", "guide-death", "guide-hide", "guide-insert",
-  "guide-height", "guide-ribbon-on", "guide-ribbon-opacity",
+  "guide-height",
   ...GUIDE_STYLES.map((style) => `guide-style-${style}`), ...GUIDE_BRIGHT.map((b) => `guide-bright-${b}`),
   ...GUIDE_SHAPES.map((x) => `guide-shape-${x}`)]) {
   $(id).addEventListener("change", saveGuide);
@@ -268,9 +257,9 @@ function changeWall(button, id) {
   button.disabled = true;
   enqueue(async () => {
     try {
-      const { wall, saved } = await api("POST", "/api/walls", id ? { reopen: id } : { here: true });
+      const { wall, saved, problem } = await api("POST", "/api/walls", id ? { reopen: id } : { here: true });
       const answer = (id ? "Way reopened." : "Way closed. Looking for a way round.")
-        + (saved ? "" : " This change could not be saved.");
+        + (saved ? "" : ` ${problem || "This change could not be saved."}`);
       if (!id || id === undoWall || !$("wall-dialog").open) wallAnswer(answer, id ? null : wall.id);
       if ($("wall-dialog").open) await showWalls(answer);
     } catch (err) {

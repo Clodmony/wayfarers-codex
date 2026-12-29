@@ -154,7 +154,9 @@ pub fn parse(b: &[u8]) -> Result<Emevd> {
         let at = events_at + e * 0x30;
         let id = u64_at(b, at)?;
         let n = count_at(b, at + 8, n_instr, "instruction")?;
-        let first = offset(b, at + 0x10)?;
+        // An event without instructions may have -1 there (modding tools
+        // write it so).
+        let first = if n == 0 { 0 } else { offset(b, at + 0x10)? };
         let np = count_at(b, at + 0x18, n_params, "parameter")?;
         // An event without parameters has -1 there.
         let first_param = if np == 0 { 0 } else { offset(b, at + 0x20)? };
@@ -344,6 +346,28 @@ pub mod tests {
         // Too few arguments read as 0.
         assert_eq!(arg_i32(&ev.args_of(1, &[]), 0), 0);
         assert!(e.get(5).is_none());
+    }
+
+    /// An event a mod emptied costs only itself, not the whole script.
+    #[test]
+    fn an_event_without_instructions_may_start_nowhere() {
+        let mut b = build(&[
+            (1, vec![]),
+            (2, vec![i(2000, 0, &[0, 7], &[])]),
+            (3, vec![]),
+        ]);
+        let heads = u64_at(&b, 0x18).unwrap() as usize;
+        let start = |e: usize| heads + e * 0x30 + 0x10;
+        for e in [0, 2] {
+            b[start(e)..start(e) + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        let read = parse(&b).unwrap();
+        assert_eq!(read.events.len(), 3);
+        assert!(read.get(1).unwrap().instructions.is_empty());
+        assert_eq!(read.get(2).unwrap().instructions.len(), 1);
+        // With instructions the start must lie in the file.
+        b[start(1)..start(1) + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse(&b).is_err());
     }
 
     #[test]

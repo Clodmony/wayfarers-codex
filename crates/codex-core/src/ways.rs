@@ -163,7 +163,7 @@ pub struct Gate {
 impl Gate {
     /// Whether one of [`Self::unless`] is on.
     pub fn shut_for_good(&self, state: &WorldState) -> bool {
-        self.unless.iter().any(|f| state.flags.contains(f))
+        (self.unless.iter()).any(|f| state.flags.contains(f) && !state.opens_only.contains(f))
     }
 
     /// Only completion flags open a crossing. A remote control or a
@@ -580,6 +580,10 @@ pub struct WorldState {
     /// flag of the game: the path's own memory puts it in.
     #[serde(skip)]
     pub met: Vec<u32>,
+    /// Flags a plan turned on only for what they open: they shut nothing
+    /// ([`Gate::unless`]), so what is open now stays open beside it.
+    #[serde(skip)]
+    pub opens_only: Vec<u32>,
 }
 
 impl WorldState {
@@ -619,6 +623,7 @@ impl WorldState {
             mounted: None,
             proven_falls: false,
             met: Vec::new(),
+            opens_only: Vec::new(),
         }
     }
 

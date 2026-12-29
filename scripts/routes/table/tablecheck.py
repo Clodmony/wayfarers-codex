@@ -4,14 +4,14 @@
 3 jumps (--judge): every step that is a jump in the new table and was not a jump in the old one is asked at the judge; one that passes as a plain walk (letters S or E, both walking speeds) fails.
 4 doubt (--judge): a step that was sure and is doubtful now fails when the judge passes it at every speed.
 5 falls (--judge): a plain walk that goes down more than 4 m, steeper than 60 degrees, is traced with the judge's body; one that falls 1 m or more fails.
-6 trust (--judge): a step that is sure now and was not in the old table fails when the judge refuses it at every speed (only the first group: the burnt city and the dungeons have worlds of their own).
+6 trust (--judge): a step that is sure now and was not in the old table fails when the judge refuses it at every speed (only the first group: the burnt city and the dungeons have worlds of their own). Not counted: a step through a gate of judge-old.tsv that is refused for one of the things named there; the judge stands in the place as it was before the gate opened.
 The judge walks on the shapes of the game and is not in the repository: $ROUTE_DATA/judge (pairs.py, rawf.py, bin/jfall).
 The old folder is the last accepted build, whose jumps are taken as checked."""
 import sys,os,json,math,subprocess,collections,zlib,numpy as np
 new,old=map(os.path.abspath,sys.argv[1:3]);T=os.path.dirname(os.path.abspath(__file__));sys.path.insert(0,T);H=os.environ['ROUTE_DATA']+'/judge';JP=H+'/pairs.py';os.chdir(os.environ['ROUTE_WORK']);os.makedirs('out',exist_ok=True);W0=os.getcwd();MAPS={'overworld':0,'underground':1,'dlc':2};bad=0
 from tab import load
 PL=json.load(open(os.environ['ROUTE_POINTS']))
-def ends(f):
+def ends(f,gates=False):
     B=zlib.decompress(open(f,'rb').read()[48:],-15);at=0
     def num():
         nonlocal at
@@ -31,7 +31,9 @@ def ends(f):
             num();m=B[at];at+=2
             if m&7 in(2,3):num()
             if m&16:num()
-    for _ in range(nm):num();num();k=num();at+=k
+    names=[]
+    for _ in range(nm):names.append(num());num();k=num();at+=k
+    if gates:return names
     c=num();return dict(zip(zip(arr(c),arr(c),arr(c)),zip(arr(c),arr(c),arr(c))))
 def first(f):
     """the points of the first group"""
@@ -89,10 +91,13 @@ for m,k in MAPS.items():
             for l in q[:10]:print('FAIL  a fall without a word',m,l)
         print(f'{m}: {len(W)} steep walks of more than 4 m traced')
         # 6: a step sure now that was doubtful or not there, refused by the judge at all four speeds
+        was_there={l.split('\t')[0]:l.split('\t')[1].split('|') for l in open(T+'/judge-old.tsv') if l[0]!='#'};gate=ends(f,True);gone={(p[a],p[b]):was_there[str(gate[th])] for a,b,th in L[:,[0,1,5]].tolist() if th>=0 and str(gate[th]) in was_there}
         J=[(p[a],p[b]) for a,b,mk in L[:,:3].tolist() if not mk&8 and mk&7!=4 and a<G and b<G and (p[a],p[b]) not in sure]
         if J:
             t=f'out/tc-{m}.pts';open(t,'w').write(''.join(' '.join('%.2f'%(v/100) for v in(*a,*b))+'\n' for a,b in J));r=[l for l in subprocess.run(['python3',JP,W0+'/'+t,str(k)],capture_output=True,text=True,cwd=H).stdout.splitlines() if l[:1]!='{'];w=[l for l in r if set(l.split()[6])<=set('NX')]
             if len(r)!=len(J):print('FAIL  the judge answered',len(r),'of',len(J));bad+=1
+            n=len(w);w=[l for l in w if not any(' '.join(l.split()[8:]).removeprefix('0.00 ').startswith(t) for t in gone.get((tuple(cm(l.split()[:3])),tuple(cm(l.split()[3:6]))),()))]
+            if n>len(w):print(f'  known {n-len(w)} steps refused for what is gone behind their gate (judge-old.tsv)')
             for l in w[:10]:print('FAIL  sure, but the judge refuses it',m,l[:110])
             bad+=len(w)
         print(f'{m}: {len(J)} newly sure steps asked')

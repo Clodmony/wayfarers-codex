@@ -1,2 +1,0 @@
-# Profile cases: bytes as they are (CRLF, BOM).
-crates/codex-install/testdata/profiles/* -text

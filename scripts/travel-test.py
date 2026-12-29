@@ -19,6 +19,9 @@ character standing in the world. Asks the server as the page does
   (the DLL's test step presses the interact key) and travels from there:
   it must arrive standing with the normal HUD (`TRAVEL_SUBMENU=1`: with
   the grace menu's first entry open);
+- with the game's map open (the map key): the map is known as such, the
+  travel starts from it and nothing of it is left after the arrival;
+  with the pause menu open the travel is still refused;
 - another map: a grace of the underground and one of the DLC are lit in
   this run's copy of the test save (the DLL's test step sets the flag),
   then travelled to.
@@ -329,6 +332,15 @@ def command(text):
     wait_for(lambda: not os.path.exists(CMD), 5, 0.1)
 
 
+def shot(name):
+    """A picture of the game (run-test.sh takes it): travel_<name>.png."""
+    ask = os.path.join(run, "travel-shot.req")
+    with open(ask + ".new", "w") as f:
+        f.write(f"travel_{name}.png")
+    os.replace(ask + ".new", ask)
+    wait_for(lambda: not os.path.exists(ask), 8, 0.2)
+
+
 def seen():
     return (call("GET", "/api/traveltest")[1] or {}).get("seen") or {}
 
@@ -371,6 +383,57 @@ if done and sg and elleh:
             info(f"with the grace menu's first entry open: resting {b.get('resting')}, HUD state {b.get('hud')}, a menu window {b.get('popup')}")
         if travel(elleh, "from a rest"):
             after("from a rest")
+    # The game's map open (its key M), then the pause menu (Escape).
+    time.sleep(3)
+    shot("before")
+    info(f"map: the game's flag for showing its map: {seen().get('map_allowed')}")
+
+    def open_map(tries):
+        """Opens the map; the way (keys, set a flag first) that worked."""
+        for name, before, keys in tries:
+            for c in before + keys:
+                command(c)
+                time.sleep(1.5)
+            up = wait_for(lambda: seen().get("map"), 6, 0.25)
+            time.sleep(2)
+            shot("open-" + name)
+            info(f"map: way '{name}': {seen()}")
+            if up:
+                return (name, [], keys)
+            # Out of whatever opened instead.
+            for _ in range(3):
+                if seen().get("hud") == 3:
+                    break
+                command("escape")
+                time.sleep(1.5)
+        return None
+
+    # M is the map key of the test save; the flag first if that fails.
+    way = open_map([("key", [], ["hold 77 200"]), ("flag", ["light 62000", "light 62001"], ["hold 77 200"])])
+    opened = way is not None
+    s, v = seen(), call("GET", "/api/travel")[1] or {}
+    check(bool(opened) and s.get("map") is True and s.get("hud") != 3, f"map: the game's map is open (map {s.get('map')}, HUD state {s.get('hud')}, a menu window {s.get('popup')})")
+    check(opened and v.get("can") is True, f"map: travel is possible with the map open (can {v.get('can')} {v.get('code')})")
+    if opened:
+        command("escape")
+        closed = wait_for(lambda: seen().get("map") is False and seen().get("hud") == 3, 10, 0.25)
+        check(closed, f"map: closed by hand it counts as closed (map {seen().get('map')}, HUD state {seen().get('hud')})")
+        time.sleep(1)
+        check(open_map([way]), "map: opened a second time")
+        if travel(sg, "from the open map"):
+            after("from the open map")
+            shot("after")
+            check(seen().get("map") is False, f"from the open map: no map is left (map {seen().get('map')})")
+    command("escape")
+    wait_for(lambda: seen().get("hud") != 3, 10, 0.25)
+    time.sleep(1)
+    s, v = seen(), call("GET", "/api/travel")[1] or {}
+    r, a = call("POST", "/api/travel", {"grace": 76100})
+    check(s.get("map") is False and s.get("hud") != 3 and v.get("code") == "menu" and r == 409 and (a or {}).get("code") == "menu",
+          f"pause menu: no map (map {s.get('map')}, HUD state {s.get('hud')}), travel refused: {r} {(a or {}).get('code')}")
+    command("escape")
+    back = wait_for(lambda: seen().get("hud") == 3 and (call("GET", "/api/travel")[1] or {}).get("can"), 10, 0.5)
+    check(back, f"pause menu closed: travel is possible again (HUD state {seen().get('hud')})")
     # Another map: an unlit grace there is lit in this run's copy of the
     # test save only.
     for m in ("underground", "dlc"):

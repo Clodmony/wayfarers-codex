@@ -14,9 +14,9 @@
 //!   the character where travel is forbidden, in multiplayer and while
 //!   enemies fight it);
 //! - and the mod's own, stricter than the game: a character in the
-//!   world, alive, the game's normal HUD or a rest at a grace (no other
-//!   menu, no cutscene), nobody
-//!   else in the world or the session.
+//!   world, alive, the game's normal HUD, a rest at a grace or the
+//!   game's map open (no other menu, no cutscene), nobody else in the
+//!   world or the session.
 //!
 //! The function is found by its code bytes once at the start, behind
 //! the version gate; if it is not there exactly once, nothing is ever
@@ -35,7 +35,7 @@ use codex_core::travel::{
     Facts, GameBlock, GraceFacts, Now, Refusal, Started, Traveller, decide, grace_entity,
 };
 use eldenring::cs::{
-    BonfireWarpParam, CSEventFlagMan, CSFeManImp, CSLuaEventManImp, CSSessionManager,
+    BonfireWarpParam, CSEventFlagMan, CSFeManImp, CSLuaEventManImp, CSMenuManImp, CSSessionManager,
     EventWorldType, GameMan, LobbyState, PlayerIns, SoloParamRepository, SpEffectParam,
 };
 use fromsoftware_shared::FromStatic;
@@ -238,6 +238,10 @@ struct Seen {
     lua_flags: u32,
     /// A menu window is open.
     popup: bool,
+    /// The game's map is open.
+    map: bool,
+    /// The game's flag "the map may be shown".
+    map_allowed: bool,
 }
 
 #[cfg(feature = "game-tests")]
@@ -308,6 +312,11 @@ impl Travel {
         self.face.take()
     }
 
+    #[cfg(feature = "walk-trial-guard")]
+    pub fn set_face(&mut self, yaw: f32) {
+        self.face = Some(yaw);
+    }
+
     fn take_job(&self) -> Option<Job> {
         self.port.job.try_lock().ok()?.take()
     }
@@ -358,6 +367,7 @@ impl Travel {
             travelling: self.under.is_some(),
             normal_play,
             resting: resting(),
+            map_open: !normal_play && map_open(),
             multiplayer: multiplayer(),
             fighting: fighting(),
             grace: None,
@@ -503,6 +513,8 @@ impl Travel {
             }),
             popup: unsafe { eldenring::cs::CSMenuManImp::instance() }
                 .is_ok_and(|m| m.popup_menu.is_some()),
+            map: map_open(),
+            map_allowed: lit(62000),
         };
         self.report.seen = Some(seen);
         self.publish(hub);
@@ -594,6 +606,57 @@ fn resting() -> bool {
     })
 }
 
+/// Where the menus keep the map's data, and where that data names the
+/// open map screen: the screen enters itself there when it is made and
+/// takes itself out when it is closed (game version 2.7.2).
+const MENU_MAP_DATA: usize = 0x250;
+const MAP_DATA_SCREEN: usize = 0x8;
+/// The map screen's class, as the game's type information names it.
+const MAP_SCREEN: &[u8] = b".?AVWorldMapDialog@CS@@\0";
+
+/// The game's own map is open. Travel is asked for as from the normal
+/// HUD: the map's confirmation makes the same call while the map is
+/// still open. False when anything is not as expected, so another menu
+/// is never taken for the map.
+fn map_open() -> bool {
+    let menu = unsafe { CSMenuManImp::instance() }
+        .ok()
+        .and_then(|m| m.popup_menu);
+    menu.is_some_and(|m| {
+        pointer(m.as_ptr() as usize + MENU_MAP_DATA)
+            .and_then(|data| pointer(data + MAP_DATA_SCREEN))
+            .is_some_and(|screen| is_class(screen, MAP_SCREEN))
+    })
+}
+
+/// The pointer at `at`; `None` when it cannot be read or is null.
+fn pointer(at: usize) -> Option<usize> {
+    // SAFETY: just found readable.
+    (at.is_multiple_of(8) && crate::texts::readable(at, 8))
+        .then(|| unsafe { (at as *const usize).read() })
+        .filter(|&p| p != 0)
+}
+
+/// Whether the object at `at` is of the class `name`, by the type
+/// information the compiler leaves in front of a class's function table.
+fn is_class(at: usize, name: &[u8]) -> bool {
+    let u32_at = |p: usize| {
+        // SAFETY: just found readable.
+        crate::texts::readable(p, 4).then(|| unsafe { (p as *const u32).read_unaligned() } as usize)
+    };
+    let found = || {
+        let info = pointer(pointer(at)?.checked_sub(8)?)?;
+        // The record knows its own place in the program, and so the
+        // program's start.
+        let base = info.checked_sub(u32_at(info + 0x14)?)?;
+        let text = base + u32_at(info + 0xc)? + 0x10;
+        // SAFETY: just found readable.
+        crate::texts::readable(text, name.len())
+            .then(|| unsafe { std::slice::from_raw_parts(text as *const u8, name.len()) } == name)
+    };
+    found().unwrap_or(false)
+}
+
 /// An enemy's or a boss's health bar is on the screen (the HUD's own
 /// values; a bar shows for a while after a hit, and on a locked-on
 /// target). Stands in for the game's "enemies fight you", which closes
@@ -609,30 +672,35 @@ fn fighting() -> bool {
         .any(|t| t.is_visible && !t.field_ins_handle.is_empty())
 }
 
-/// The character's special effects that forbid travel: the game's own
-/// walk (`has an effect with state 278`), with the effects' ids.
+/// The character's special effects that forbid travel, by their ids.
 fn blocking(player: &PlayerIns) -> Vec<i32> {
-    let mut out = Vec::new();
-    for e in player.chr_ins.special_effect.entries().take(4096) {
-        // SAFETY: the entry is the game's, 0x78 bytes long.
-        let flags = unsafe {
-            (e as *const _ as *const u8)
-                .add(ENTRY_FLAGS)
-                .cast::<u32>()
-                .read_unaligned()
-        };
-        if flags & ENTRY_SKIP != 0 {
-            continue;
-        }
-        let state = e
-            .param_data
+    effects(player, STATE_NO_TRAVEL).collect()
+}
+
+/// The character's special effects that give `state`, by their ids: the
+/// game's own walk over the list (`has an effect with state`), which leaves
+/// out those on their way in or out.
+pub(crate) fn effects(player: &PlayerIns, state: u16) -> impl Iterator<Item = i32> {
+    let entries = player.chr_ins.special_effect.entries().take(4096);
+    entries
+        .filter(move |&e| {
+            // SAFETY: the entry is the game's, 0x78 bytes long.
+            let flags = unsafe {
+                (e as *const _ as *const u8)
+                    .add(ENTRY_FLAGS)
+                    .cast::<u32>()
+                    .read_unaligned()
+            };
             // SAFETY: the game's param row, kept while the params are.
-            .map_or(0, |p| unsafe { p.as_ref() }.state_info());
-        if state == STATE_NO_TRAVEL {
-            out.push(e.param_id);
-        }
-    }
-    out
+            let info = (e.param_data).map_or(0, |p| unsafe { p.as_ref() }.state_info());
+            counts(flags, info, state)
+        })
+        .map(|e| e.param_id)
+}
+
+/// Whether an entry with these flags and this state gives `wanted`.
+fn counts(flags: u32, state: u16, wanted: u16) -> bool {
+    flags & ENTRY_SKIP == 0 && state == wanted
 }
 
 /// Asks the game for the travel, as its map does.
@@ -689,4 +757,47 @@ fn log_tables() {
             "travel: special effects that forbid travel (state {STATE_NO_TRAVEL}): {effects:?}"
         ));
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_class_is_known_by_its_type_information() {
+        // A made-up program: the type's name at 0x40 + 0x10, the record at
+        // 0x80, the function table at 0xc0 with the record in front of it.
+        let mut image = vec![0u64; 0x40];
+        let base = image.as_mut_ptr() as usize;
+        let put = |at: usize, bytes: &[u8]| {
+            assert!(at + bytes.len() <= 0x200);
+            // SAFETY: inside `image`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + at) as *mut u8, bytes.len())
+            };
+        };
+        put(0x50, MAP_SCREEN);
+        put(0x80 + 0xc, &0x40u32.to_le_bytes());
+        put(0x80 + 0x14, &0x80u32.to_le_bytes());
+        put(0xb8, &(base + 0x80).to_le_bytes());
+        // The object: its first field is the function table.
+        put(0x100, &(base + 0xc0).to_le_bytes());
+        assert!(is_class(base + 0x100, MAP_SCREEN));
+        assert!(!is_class(base + 0x100, b".?AVWorldMapFeatureDialog@CS@@\0"));
+        // Nothing there, or nothing that can be read.
+        assert!(!is_class(base + 0x140, MAP_SCREEN));
+        assert!(!is_class(0x10, MAP_SCREEN));
+        put(0xb8, &0x10usize.to_le_bytes());
+        assert!(!is_class(base + 0x100, MAP_SCREEN));
+        std::hint::black_box(&image);
+    }
+
+    #[test]
+    fn an_effect_on_its_way_in_or_out_does_not_count() {
+        assert!(counts(0, STATE_NO_TRAVEL, STATE_NO_TRAVEL));
+        assert!(!counts(0, 0, STATE_NO_TRAVEL));
+        for bit in [1, 2, 0x4_0000, 0x8_0000, 0x8000_0000] {
+            assert!(!counts(bit, STATE_NO_TRAVEL, STATE_NO_TRAVEL));
+        }
+    }
 }

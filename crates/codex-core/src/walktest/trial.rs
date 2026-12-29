@@ -4,10 +4,22 @@
 use super::*;
 use std::collections::HashMap;
 
+/// A leg that ends this far below its start is walked off an edge.
+const STEP_OFF_M: f32 = 0.6;
+/// Frames after which a start without ground is set up once more: a far
+/// object can load after the placement, and the character falls through.
+const LATE_GROUND: usize = 90;
+/// How far behind the aim a jump may land and still walk back to it.
+const JUMP_PAST_M: f32 = 2.5;
+
 #[derive(Default, Debug)]
 pub struct Trials {
     routes: HashMap<String, (Vec<Leg>, bool)>,
     independent: std::collections::HashSet<String>,
+    /// Cases that sprint (`sprint`), and that turn the character and the
+    /// camera this many degrees from north first (`face=D`).
+    sprint: std::collections::HashSet<String>,
+    face: HashMap<String, f32>,
     active: Option<Run>,
     require_guard: bool,
     guarded: bool,
@@ -22,11 +34,15 @@ struct Run {
     stalled: usize,
     rest: usize,
     driving: bool,
+    /// The start was set up a second time.
+    again: bool,
     taps: Option<usize>,
     braking: bool,
     airborne: usize,
     jump_start: Option<(usize, f32)>,
     jump_seen: bool,
+    /// Keep the direction pressed in the air, as a player does.
+    hold: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -146,6 +162,10 @@ fn needs_guard(legs: &[Leg]) -> bool {
 }
 
 impl Run {
+    fn late_ground(&self) -> bool {
+        !self.driving && !self.again && self.rest == 0 && self.trial.samples.len() == LATE_GROUND
+    }
+
     fn frame(&mut self, s: &mut Sample, camera: Option<[f32; 2]>) -> Option<&'static str> {
         s.camera = camera;
         self.trial.hp_lost = self.trial.hp_lost.max(self.hp.saturating_sub(s.hp));
@@ -173,7 +193,6 @@ impl Run {
         if let Some(prev) = t.samples.last() {
             if prev.contacts.frame_number + 1 != contacts.frame_number
                 || prev.frame != s.frame
-                || prev.block != s.block
                 || prev.contacts.state != contacts.state
             {
                 return Some("changed frame or world");
@@ -205,7 +224,14 @@ impl Run {
             if t.samples.len() > 180 {
                 return Some("no stable start");
             }
-            if supported && dist2(&s.at, &leg.from) < 0.35 && (s.at[2] - leg.from[2]).abs() < 0.5 {
+            // A sloping beam meets the feet beside the centre ray.
+            let stands = grounded
+                && contacts
+                    .heights
+                    .iter()
+                    .flatten()
+                    .any(|h| (h - s.at[2]).abs() < 0.22);
+            if stands && dist2(&s.at, &leg.from) < 0.35 && (s.at[2] - leg.from[2]).abs() < 0.5 {
                 self.rest += 1;
             } else {
                 self.rest = 0;
@@ -223,11 +249,14 @@ impl Run {
             // Let the game's own fall finish. No position writes and
             // no active input in the air. Record a bad landing separately.
             self.airborne += 1;
-            if (leg.from[2] - leg.to[2] >= 3. || self.jump_start.is_some())
+            if (leg.from[2] - leg.to[2] >= STEP_OFF_M || self.jump_start.is_some())
                 && !self.braking
                 && self.airborne <= 120
-                && s.at[2] >= leg.to[2] - 1.
+                && s.at[2] >= leg.from[2].min(leg.to[2]) - 1.
             {
+                if self.hold && left > 1. {
+                    s.keys = t.samples.last().map_or([0, 0], |p| p.keys);
+                }
                 return None;
             }
             return Some("lost support");
@@ -239,7 +268,13 @@ impl Run {
         let x = s.at[0] - leg.from[0];
         let y = s.at[1] - leg.from[1];
         let along = (x * dx + y * dy) / run;
-        if (x * dy - y * dx).abs() > run * 1.2 || along < -1. || along > run + 1.2 {
+        // A jump carries 4 m at a run: one that lands further on walks back.
+        let past = if self.jump_start.is_some() {
+            JUMP_PAST_M
+        } else {
+            1.2
+        };
+        if (x * dy - y * dx).abs() > run * 1.2 || along < -1. || along > run + past {
             return Some("off course");
         }
         // Nearly vertical scan candidates can start inside the horizontal
@@ -367,6 +402,16 @@ impl WalkTest {
                 if line.split_whitespace().any(|t| t == "drive=only") {
                     self.trials.independent.insert(label.to_owned());
                 }
+                if line.split_whitespace().any(|t| t == "sprint") {
+                    self.trials.sprint.insert(label.to_owned());
+                }
+                if let Some(d) = line
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("face=")?.parse::<f32>().ok())
+                    .filter(|d| d.is_finite())
+                {
+                    self.trials.face.insert(label.to_owned(), d.to_radians());
+                }
                 self.trials.routes.insert(
                     label.to_owned(),
                     (pair, line.split_whitespace().any(|t| t == "steer=align")),
@@ -391,6 +436,28 @@ impl WalkTest {
             .as_ref()
             .and_then(|r| r.trial.samples.last())
             .is_some_and(|s| s.jump)
+    }
+
+    /// Hold the sprint key: while the trial moves, and in its jump.
+    pub fn trial_sprint(&self) -> bool {
+        self.report
+            .cases
+            .last()
+            .is_some_and(|c| self.trials.sprint.contains(&c.label))
+            && self.trials.active.as_ref().is_some_and(|r| {
+                r.driving
+                    && !r.braking
+                    && r.trial
+                        .samples
+                        .last()
+                        .is_some_and(|s| s.jump || s.keys != [0, 0])
+            })
+    }
+
+    /// Where this case's character looks at its start, clockwise from north.
+    pub fn trial_face(&self) -> Option<f32> {
+        let case = self.report.cases.last()?;
+        self.trials.face.get(&case.label).copied()
     }
 
     pub fn trial_step(
@@ -437,10 +504,12 @@ impl WalkTest {
                 rest: 0,
                 taps: align.then_some(0),
                 driving: false,
+                again: false,
                 braking: false,
                 airborne: 0,
                 jump_start: None,
                 jump_seen: false,
+                hold: self.trials.sprint.contains(&case.label),
             });
             if hp <= 1 || max_hp <= 1 {
                 self.end_trial("no live character");
@@ -486,6 +555,18 @@ impl WalkTest {
         let end = run.frame(&mut s, camera());
         let keys = s.keys;
         run.trial.samples.push(s);
+        if end.is_none()
+            && run.late_ground()
+            && let Some(g) = p.global
+        {
+            run.again = true;
+            run.trial.samples.clear();
+            let t = global_of(&run.trial.from);
+            return Some((
+                Action::MoveBy([t[0] - g.x, t[1] + LIFT_M - g.y, t[2] - g.z]),
+                [0, 0],
+            ));
+        }
         if let Some(reason) = end {
             self.end_trial(reason);
         }
@@ -512,13 +593,13 @@ mod tests {
         assert_eq!(steer([-2., 0.], [1., 0.]), [-1, 0]);
         assert_eq!(steer([0., -2.], [1., 0.]), [0, -1]);
     }
-    #[test]
-    fn a_centre_ray_over_the_lip_does_not_release_movement_on_ground() {
-        let mut run = Run {
+    fn standing(trial: &str, at: Point) -> (Run, Sample) {
+        let legs = route(trial.split_whitespace()).unwrap();
+        let run = Run {
             trial: Trial {
-                from: [0., 0., 10.],
-                to: [4., 0., 5.],
-                legs: route("trial=0,0,10,4,0,5".split_whitespace()).unwrap(),
+                from: legs[0].from,
+                to: legs.last().unwrap().to,
+                legs,
                 checkpoints: vec![],
                 outcome: "pending",
                 protected: false,
@@ -534,13 +615,15 @@ mod tests {
             stalled: 0,
             rest: 0,
             driving: false,
+            again: false,
             braking: false,
             airborne: 0,
             jump_start: None,
             jump_seen: false,
+            hold: false,
         };
-        let mut s = Sample {
-            at: [0., 0., 10.],
+        let s = Sample {
+            at,
             ms: 1,
             block: String::new(),
             frame: String::new(),
@@ -561,6 +644,77 @@ mod tests {
                 ..Default::default()
             },
         };
+        (run, s)
+    }
+    #[test]
+    fn a_start_without_ground_is_set_up_once_more() {
+        let (mut run, s) = standing("trial=0,0,10,4,0,5", [0., 0., 7.]);
+        for _ in 0..LATE_GROUND {
+            assert!(!run.late_ground());
+            run.trial.samples.push(s.clone());
+        }
+        assert!(run.late_ground());
+        run.rest = 1;
+        assert!(!run.late_ground());
+        run.rest = 0;
+        run.again = true;
+        assert!(!run.late_ground());
+    }
+    #[test]
+    fn a_beam_beside_the_centre_ray_is_a_start_and_a_metre_down_is_no_lost_support() {
+        let camera = Some([1., 0.]);
+        let (mut run, mut s) = standing("trial=0,0,10,4,0,9", [0., 0., 10.]);
+        s.contacts.heights = [Some(9.7), Some(10.05), None, None, None];
+        for _ in 0..30 {
+            assert_eq!(run.frame(&mut s, camera), None);
+        }
+        assert!(run.driving);
+        s.at = [1., 0., 9.6];
+        s.contacts.controller.as_mut().unwrap().falling = true;
+        assert_eq!(run.frame(&mut s, camera), None);
+        // On level ground, or below the landing, it still is.
+        s.at[2] = 7.9;
+        assert_eq!(run.frame(&mut s, camera), Some("lost support"));
+        let (mut run, mut s) = standing("trial=0,0,10,4,0,9.7", [0., 0., 10.]);
+        s.contacts.heights = [Some(10.); 5];
+        for _ in 0..30 {
+            assert_eq!(run.frame(&mut s, camera), None);
+        }
+        s.at = [1., 0., 9.9];
+        s.contacts.controller.as_mut().unwrap().falling = true;
+        assert_eq!(run.frame(&mut s, camera), Some("lost support"));
+    }
+    #[test]
+    fn a_jump_may_go_up_cross_a_tile_border_and_walk_back_from_further_on() {
+        let camera = Some([1., 0.]);
+        let (mut run, mut s) = standing("trial=0,0,10,3,0,11.5 jump=0.5", [0., 0., 10.]);
+        s.contacts.heights = [Some(10.); 5];
+        for _ in 0..30 {
+            assert_eq!(run.frame(&mut s, camera), None);
+        }
+        s.at = [0.6, 0., 10.];
+        assert_eq!(run.frame(&mut s, camera), None);
+        assert!(s.jump);
+        run.trial.samples.push(s.clone());
+        s.block = "the next tile".into();
+        s.contacts.frame_number += 1;
+        s.contacts.controller.as_mut().unwrap().falling = true;
+        assert_eq!(run.frame(&mut s, camera), None);
+        run.trial.samples.clear();
+        s.at = [2., 0., 11.];
+        assert_eq!(run.frame(&mut s, camera), None);
+        assert!(run.jump_seen);
+        s.contacts.controller.as_mut().unwrap().falling = false;
+        s.at = [5., 0., 11.5];
+        s.contacts.heights = [Some(11.5); 5];
+        assert_eq!(run.frame(&mut s, camera), None);
+        assert_eq!(s.keys, [-1, 0]);
+        s.at = [5.6, 0., 11.5];
+        assert_eq!(run.frame(&mut s, camera), Some("off course"));
+    }
+    #[test]
+    fn a_centre_ray_over_the_lip_does_not_release_movement_on_ground() {
+        let (mut run, mut s) = standing("trial=0,0,10,4,0,5", [0., 0., 10.]);
         let camera = Some([1., 0.]);
         for _ in 0..32 {
             assert_eq!(run.frame(&mut s, camera), None);

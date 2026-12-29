@@ -1,26 +1,23 @@
 """Checks a release zip: exactly the expected files, nothing from the game.
 
     python3 -I scripts/check-release.py <wayfarers-codex-<version>.zip>
-    python3 -I scripts/check-release.py <wayfarers-codex-<version>-linux.zip>    # the installer
-    python3 -I scripts/check-release.py <wayfarers-codex-<version>-windows.zip>  # tests' zips
     python3 -I scripts/check-release.py --dll <wayfarers_codex.dll>   # its test code only
 
 - The zip holds exactly the files on the allow-list below (anything else,
   such as game art, an extracted map, Seamless Co-op files or files from the
   game folder, fails the check).
 - The release zip has one program, the DLL: no script and no .exe, whatever
-  its name says (only the installer tests' zips have one).
+  its name says.
 - No file starts like a FromSoftware or image file (DCX, BND4/BHF4/BDF4,
   TPF, BHD5, DDS, JPEG, PNG, a save file).
 - No local paths: nothing names a home folder.
-- Unpacked, the mod starts without the installer: both profiles load our DLL
+- Unpacked, the mod starts as it is: both profiles load our DLL
   and everything else by paths relative to themselves, files the zip holds
   (Seamless Co-op's ersc.dll is the player's own).
 - No test code: no name of a test flag file, no mark of a test build, and no
   function that presses keys or moves the mouse (the `game-tests` feature of
   codex-dll, which only scripts/run-test.sh turns on).
-- The DLL is a 64-bit Windows DLL, install.exe a 64-bit Windows console
-  program, and the scripts and profiles are text.
+- The DLL is a 64-bit Windows DLL, and the profiles are text.
 Prints the file list with sizes; exit 1 on any problem.
 """
 
@@ -41,7 +38,6 @@ COMMON = {
     "wayfarers-codex/LICENSE-APACHE",
     "wayfarers-codex/THIRD-PARTY-NOTICES.txt",
 }
-INSTALLER = {"linux": "wayfarers-codex/install.sh", "windows": "wayfarers-codex/install.exe"}
 # File starts of game archives, textures, images and saves.
 FORBIDDEN_MAGIC = {
     b"DCX\0": "DCX archive",
@@ -55,7 +51,7 @@ FORBIDDEN_MAGIC = {
     b"\x89PNG": "PNG image",
 }
 # The DLL carries the calculated route network of the whole world: about 22 MB with the south, about 15 MB more with the rest.
-MAX_SIZE = {"wayfarers-codex/wayfarers_codex.dll": 48 << 20, "wayfarers-codex/install.exe": 4 << 20}
+MAX_SIZE = {"wayfarers-codex/wayfarers_codex.dll": 48 << 20}
 DEFAULT_MAX = 1 << 20
 
 # What only the scripted tests' code holds: its flag and report files all
@@ -82,9 +78,7 @@ if sys.argv[1] == "--dll":
     sys.exit(0)
 
 zpath = sys.argv[1]
-kind = next((k for k in INSTALLER if zpath.endswith(f"-{k}.zip")), "release")
-# Linux also has the Steam launch script (install.sh --steam).
-ALLOWED = COMMON | ({INSTALLER[kind]} if kind in INSTALLER else set()) | ({"wayfarers-codex/steam-launch.sh"} if kind == "linux" else set())
+ALLOWED = COMMON
 problems = []
 with zipfile.ZipFile(zpath) as z:
     names = z.namelist()
@@ -103,7 +97,7 @@ with zipfile.ZipFile(zpath) as z:
         if name.endswith("/"):
             continue
         data = z.read(name)
-        if kind == "release" and name != "wayfarers-codex/wayfarers_codex.dll" and data[:2] in (b"MZ", b"#!"):
+        if name != "wayfarers-codex/wayfarers_codex.dll" and data[:2] in (b"MZ", b"#!"):
             problems.append(f"{name} is a program or a script")
         for magic, what in FORBIDDEN_MAGIC.items():
             if data.startswith(magic):
@@ -115,26 +109,20 @@ with zipfile.ZipFile(zpath) as z:
             if len(needle) > 1 and needle in data:
                 problems.append(f"{name} contains a local path ({needle.decode(errors='replace')[:6]}...)")
                 break
-        if name.endswith((".dll", ".exe")):
+        if name.endswith(".dll"):
             if found := test_code(data):
                 problems.append(f"{name} has test code: {', '.join(found)}")
             pe = int.from_bytes(data[0x3C:0x40], "little") if data[:2] == b"MZ" else 0
             if data[pe:pe + 6] != b"PE\0\0\x64\x86":
                 problems.append(f"{name} is not a 64-bit Windows program")
-            # Characteristics: 0x2000 = DLL. Optional header subsystem: 3 = console.
-            is_dll = bool(int.from_bytes(data[pe + 22:pe + 24], "little") & 0x2000)
-            subsystem = int.from_bytes(data[pe + 24 + 68:pe + 24 + 70], "little")
-            if name.endswith(".dll") != is_dll:
-                problems.append(f"{name} is {'a DLL' if is_dll else 'not a DLL'}")
-            if name.endswith(".exe") and subsystem != 3:
-                problems.append(f"{name} is not a console program (subsystem {subsystem})")
+            # Characteristics: 0x2000 = DLL.
+            if not int.from_bytes(data[pe + 22:pe + 24], "little") & 0x2000:
+                problems.append(f"{name} is not a DLL")
         else:
             try:
                 data.decode("utf-8")
             except UnicodeDecodeError:
                 problems.append(f"{name} is not UTF-8 text")
-        if name.endswith(".sh") and (info.external_attr >> 16) & 0o111 == 0:
-            problems.append(f"{name} is not executable")
 
 # Unpack and open: what each profile loads.
 with zipfile.ZipFile(zpath) as z:
@@ -154,4 +142,4 @@ if problems:
     for p in problems:
         print(f"check-release: FAIL {p}")
     sys.exit(1)
-print(f"check-release: PASS {kind}: {len(names)} entries, all on the allow-list, no game or image files, no local paths, no test code")
+print(f"check-release: PASS {len(names)} entries, all on the allow-list, no game or image files, no local paths, no test code")

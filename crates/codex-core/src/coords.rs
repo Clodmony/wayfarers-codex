@@ -272,11 +272,26 @@ pub struct Global {
 #[derive(Default, Clone, Debug)]
 pub struct WorldMapper {
     convs: Vec<LegacyConv>,
+    /// Rows read backwards, for blocks that are only led to
+    /// ([`WorldMapper::to_global_or_back`]).
+    back: Vec<LegacyConv>,
 }
 
 impl WorldMapper {
     pub fn new(convs: Vec<LegacyConv>) -> Self {
-        Self { convs }
+        let mut back: Vec<LegacyConv> = Vec::new();
+        for c in &convs {
+            let led_from = |k| convs.iter().chain(&back).any(|c| c.src == k);
+            if !matches!(c.dst.0, 60 | 61) && !led_from(c.dst) {
+                back.push(LegacyConv {
+                    src: c.dst,
+                    src_pos: c.dst_pos,
+                    dst: c.src,
+                    dst_pos: c.src_pos,
+                });
+            }
+        }
+        Self { convs, back }
     }
 
     pub fn conv_count(&self) -> usize {
@@ -327,13 +342,29 @@ impl WorldMapper {
         None
     }
 
-    /// The inverse of [`to_global`](Self::to_global): `global` in the
-    /// coordinate frame of block `frame`, or `None` if the frame has no
+    /// As [`to_global`](Self::to_global), and for a block the game ties to
+    /// the world only from the other side, along that row backwards: a row of
+    /// Stormveil Castle leads to the Chapel of Anticipation, one of the Ashen
+    /// Capital to the arenas of the last fight, two of Nokron to the Ancestor
+    /// Spirits' grounds, and none leads from them. The game's own map shows
+    /// nobody in there, so this is for the ways and the light alone.
+    pub fn to_global_or_back(&self, frame: BlockId, local: [f32; 3]) -> Option<Global> {
+        self.to_global(frame, local).or_else(|| {
+            let key = (frame.area(), frame.block(), frame.region());
+            let row = self.back.iter().find(|c| c.src == key)?;
+            let (a, b, c) = row.dst;
+            let at = |i: usize| local[i] - row.src_pos[i] + row.dst_pos[i];
+            self.to_global(BlockId::from_parts(a, b, c, 0), [at(0), at(1), at(2)])
+        })
+    }
+
+    /// The inverse of [`to_global_or_back`](Self::to_global_or_back): `global`
+    /// in the coordinate frame of block `frame`, or `None` if the frame has no
     /// conversion or lies on the other grid (a DLC position seen from an
     /// overworld frame). Every conversion is a translation, so the frame's
     /// origin is all it takes: `local = global - to_global(frame, 0)`.
     pub fn to_local(&self, frame: BlockId, global: &Global) -> Option<[f32; 3]> {
-        let origin = self.to_global(frame, [0.0; 3])?;
+        let origin = self.to_global_or_back(frame, [0.0; 3])?;
         (origin.grid_area == global.grid_area).then_some([
             global.x - origin.x,
             global.y - origin.y,
@@ -401,7 +432,7 @@ mod tests {
     /// log had it, against the graces' own places on the map.
     #[test]
     fn a_tiles_second_name_has_the_same_origin() {
-        let table = WorldMapper { convs: vec![] };
+        let table = WorldMapper::default();
         for (name, local, grace) in [
             ("m61_45_46_16", [79.362, 292.71, -119.041], [4560.1, 4852.8]),
             ("m61_47_45_16", [5.733, 398.80, -59.587], [4996.0, 5051.7]),
@@ -497,6 +528,43 @@ mod tests {
             m.to_global(BlockId::from_parts(60, 22, 19, 1), [0.0; 3])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_block_only_led_to_follows_its_row_backwards() {
+        let row = |src, src_pos, dst, dst_pos| LegacyConv {
+            src,
+            src_pos,
+            dst,
+            dst_pos,
+        };
+        let m = WorldMapper::new(vec![
+            row(
+                (10, 0, 0),
+                [1.0, 2.0, 3.0],
+                (60, 34, 40),
+                [11.0, 22.0, 33.0],
+            ),
+            row((10, 0, 0), [-514.0, 28.0, 200.0], (10, 1, 0), [0.0; 3]),
+            row((38, 11, 0), [0.0; 3], (38, 12, 0), [0.0; 3]),
+        ]);
+        let (castle, chapel) = (
+            BlockId::from_parts(10, 0, 0, 0),
+            BlockId::from_parts(10, 1, 0, 0),
+        );
+        // The strict way knows no such block, nor do the rows handed on.
+        assert_eq!(m.to_global(chapel, [0.0; 3]), None);
+        assert_eq!(m.conv_count(), 3);
+        let g = m.to_global_or_back(chapel, [5.0, 6.0, 7.0]).unwrap();
+        assert_eq!(Some(g), m.to_global(castle, [-509.0, 34.0, 207.0]));
+        let back = m.to_local(chapel, &g).unwrap();
+        assert!((0..3).all(|i| (back[i] - [5.0, 6.0, 7.0][i]).abs() < 0.01));
+        // A block of the strict way goes the same way as before, and one
+        // whose neighbour is on no map stays on none.
+        let at = [1.5, -4.0, 9.0];
+        assert_eq!(m.to_global_or_back(castle, at), m.to_global(castle, at));
+        let nowhere = BlockId::from_parts(38, 12, 0, 0);
+        assert_eq!(m.to_global_or_back(nowhere, at), None);
     }
 
     #[test]

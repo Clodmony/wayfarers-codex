@@ -201,7 +201,7 @@ impl Report {
 pub struct Catalog<'a> {
     archives: Vec<Archive>,
     index: HashMap<u64, (usize, usize)>,
-    decoder: &'a dyn Decompress,
+    pub(super) decoder: &'a dyn Decompress,
 }
 impl<'a> Catalog<'a> {
     pub fn open(dir: &Path, decoder: &'a dyn Decompress) -> Result<Self> {
@@ -248,7 +248,10 @@ impl<'a> Catalog<'a> {
         let e = archive.entries[i].clone();
         Ok((archive, e))
     }
-    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+    pub(super) fn has(&self, path: &str) -> bool {
+        self.index.contains_key(&path_hash(path))
+    }
+    pub(super) fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let (a, e) = self.entry(path)?;
         let bytes = a.read_entry(&e)?;
         if path.ends_with(".dcx") {
@@ -259,6 +262,23 @@ impl<'a> Catalog<'a> {
     }
     pub fn parts(&mut self, id: BlockId) -> Result<Vec<Part>> {
         parts(&self.read(&format!("/map/mapstudio/{}.msb.dcx", id.name()))?)
+    }
+    /// The sizes of a block's layout and terrain files. An update that changes
+    /// the block changes one of them.
+    pub(super) fn sizes(&self, id: BlockId) -> [u64; 5] {
+        let name = id.name();
+        let terrain = |k, ext| format!("/map/m{:02}/{name}/{k}{}.{ext}", id.area(), &name[1..]);
+        [
+            format!("/map/mapstudio/{name}.msb.dcx"),
+            terrain('l', "hkxbhd"),
+            terrain('l', "hkxbdt"),
+            terrain('h', "hkxbhd"),
+            terrain('h', "hkxbdt"),
+        ]
+        .map(|path| {
+            (self.index.get(&path_hash(&path)))
+                .map_or(0, |&(a, i)| self.archives[a].entries[i].size)
+        })
     }
     pub fn nav(&mut self, id: BlockId) -> Result<Vec<(String, NavMesh)>> {
         let name = id.name();
@@ -342,7 +362,7 @@ impl<'a> Catalog<'a> {
             for (model, instances) in by_model {
                 let group = model.get(..6).ok_or("short asset model")?;
                 let path = format!("/asset/aeg/{group}/{model}_{k}.geomhkxbnd.dcx");
-                if !self.index.contains_key(&path_hash(&path)) {
+                if !self.has(&path) {
                     no_binder += 1;
                     continue;
                 }

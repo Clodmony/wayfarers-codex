@@ -5,8 +5,7 @@
 // NPC's characters (one per place it can stand) with the flags that show
 // each one, read from the game's layouts and event scripts, and the
 // questlines: ordered steps, each with the flags that mark it done. The
-// flags that are set come with the items' (`/api/items/picked` and the
-// event stream), so the tab and the NPC markers follow the game as it is
+// flags that are set come with the items' (the event stream), so the tab and the NPC markers follow the game as it is
 // played. The rules here are the ones of `QuestLine::state` in
 // crates/codex-items/src/quests.rs:
 //
@@ -175,13 +174,6 @@
       clearTimeout(pollTimer);
       pollTimer = setTimeout(fetchQuests, 5000);
     }
-  }
-
-  async function fetchFound() {
-    try {
-      const picked = await fetch("/api/items/picked", { cache: "no-store" }).then((r) => r.json());
-      if (picked.known) onPicked({ all: picked.flags });
-    } catch { /* the event stream brings it */ }
   }
 
   function onPicked(msg) {
@@ -741,12 +733,11 @@
   hooks.shown.push(redraw);
   hooks.items.push(fetchQuests);
   hooks.picked.push(onPicked);
-  hooks.open.push(() => { fetchQuests(); fetchFound(); });
+  hooks.open.push(fetchQuests);
   if (options.get("tab") === "quests") showTab("quests");
   if (options.get("quest")) quests.open = options.get("quest");
   renderPanel();
   fetchQuests();
-  fetchFound();
 
   // A waypoint on an NPC (its Go here or Add to route) opens the NPC;
   // before the places, items and dungeons.

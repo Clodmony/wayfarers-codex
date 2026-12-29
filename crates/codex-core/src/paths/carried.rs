@@ -174,8 +174,13 @@ impl Graph {
             // for a door that is shut for a while only: the old links lie on
             // the stairs before it, and those are walked while it is shut.
             let whole = (gate.kind == Wall || !gate.during.is_empty()) && !known.is_empty();
-            let mut lines = if !whole && (1..GROUND).contains(&links.len()) && through.is_empty() {
-                doorway(id, &gate.at, links)
+            // Between two measured doorways lies no third: the line is that of
+            // the links which go through neither.
+            let rest: Vec<_> = (links.iter().copied())
+                .filter(|(p, q)| known.len() < 2 || !known.iter().any(|d| d.binds(p, q)))
+                .collect();
+            let mut lines = if !whole && (1..GROUND).contains(&rest.len()) && through.is_empty() {
+                doorway(id, &gate.at, &rest)
             } else {
                 None
             };

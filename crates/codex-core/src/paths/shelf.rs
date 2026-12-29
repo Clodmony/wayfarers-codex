@@ -382,8 +382,8 @@ mod tests {
     const LOST: &str = include_str!("shelf-lost.txt");
 
     /// Everything measured in the game is found again in the stock
-    /// graphs, by the place of its two ends, and is switched on. Where the
-    /// world network stands in for plan 35 its points are others: there a
+    /// graphs, by the place of its two ends, and is switched on. The points of
+    /// the calculated network and of the world network are others: there a
     /// step may also be a way between the same two places ([`detour`]).
     #[test]
     #[ignore = "set CODEX_ACADEMY_PATHS to a stock paths directory of this plan"]
@@ -429,7 +429,7 @@ mod tests {
                     links += 1;
                     continue;
                 }
-                let new = [p, q].iter().any(inner);
+                let new = [p, q].iter().any(inner) || g.exact_points() > 0;
                 let why = if new {
                     match detour(&g, [p, q]) {
                         Ok(more) => {

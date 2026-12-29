@@ -18,6 +18,11 @@ const plan = {
   dragging: false,
   player: null, // last player map point {name, x, y, live}
   queue: Promise.resolve(),
+  // How long a request may take before the queue goes on (ms).
+  apiMs: 15000,
+  // The best order of so many stops: 500 take 40 s on a free computer, and
+  // several times that beside the game.
+  orderMs: (stops) => 60000 + 500 * stops,
   // The guide bar of a walked route: the route walked while this page
   // looked, the one whose bar is gone (dismissed, or its time was up),
   // and the timer that takes it away.
@@ -31,15 +36,22 @@ const DONE_BAR_MS = 6000;
 
 // --- server calls ----------------------------------------------------------------
 
-async function api(method, path, body) {
-  const init = { method, cache: "no-store" };
+async function api(method, path, body, ms = plan.apiMs) {
+  const init = { method, cache: "no-store", signal: AbortSignal.timeout(ms) };
   if (body !== undefined) {
     init.headers = { "Content-Type": "application/json" };
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(path, init);
-  let json = null;
-  try { json = await res.json(); } catch { /* empty body */ }
+  let res, json = null;
+  try {
+    res = await fetch(path, init);
+    try { json = await res.json(); } catch (e) { if (e.name === "TimeoutError") throw e; /* empty body */ }
+  } catch (e) {
+    if (e.name !== "TimeoutError") throw e;
+    const err = new Error("The server did not answer in time.");
+    err.timeout = true;
+    throw err;
+  }
   if (!res.ok) {
     const err = new Error((json && json.error) || `${res.status} ${res.statusText}`);
     err.status = res.status;
@@ -50,7 +62,11 @@ async function api(method, path, body) {
 
 // Runs server changes one after another, so each sees the previous result.
 function enqueue(job) {
-  plan.queue = plan.queue.then(job).catch((e) => toast(e.message));
+  plan.queue = plan.queue.then(job).catch((e) => {
+    toast(e.message);
+    // The lost request may have been done: show what the server has.
+    if (e.timeout) return fetchData().catch(() => {});
+  });
   return plan.queue;
 }
 
@@ -399,7 +415,7 @@ async function bestSlot(r, point) {
       // The Route setting "Use travel between Sites of Grace" (select.js):
       // on unless switched off.
       travel: localStorage.getItem("wayfarers-codex.travel") !== "0",
-    });
+    }, plan.orderMs(ahead.length));
   } catch (e) {
     return { at: null, moved: false, reason: e.status === 400 ? "too_many" : "no_graph" };
   }
@@ -690,6 +706,17 @@ const NO_PATH = "no walking path: find your own way";
 const NO_WAY_IN = "no way in is known";
 const NO_WAY_IN_TITLE = "No way onto the waypoint's floor is known from here: the path only leads to the nearest ground beside, over or under it.";
 const NO_WAY_IN_DOOR = "No way in is known from here: the way goes through a door that opens only from its other side, and no way round to that side is known.";
+// What hangs over its ground (scarabs, hands under a ledge), by map and place:
+// the path ends on the ground below it.
+const HANGS = {
+  overworld: [[1925.6, 3755], [1918.7, 3796.2], [1934.1, 3804.3], [1940.4, 3845.5],
+    [5953.3, 2864.9], [6276.7, 2631.1], [6383.5, 2774.5], [2090, 5241.5],
+    [5210.7, 2467.5], [6237.9, 2438.5], [6493.5, 2099.1], [6377.9, 2060]],
+  dlc: [[5328.3, 5374], [5227.6, 4317.1], [5804.8, 5032.6]],
+};
+const HANGS_SAYS = "It hangs overhead. Shoot it down.";
+const hangs = (at, w) => !w.noWayIn && !w.short
+  && (HANGS[mapOf(at)] || []).some(([x, y]) => Math.hypot(at.x - x, at.y - y) < 1);
 const guideLine = L.polyline([], CROW).bindTooltip(CROW_TITLE, { sticky: true });
 
 function waypointIcon(r, w, i) {
@@ -1466,9 +1493,18 @@ $("route-file").addEventListener("change", (e) => {
 
 // --- live progress -------------------------------------------------------------------
 
+// Places the game's own map shows nobody in, though they are no dungeons.
+const APART_NAME = {
+  m10_01: "the Chapel of Anticipation",
+  m12_08: "the Hallowhorn Grounds",
+  m12_09: "the Hallowhorn Grounds",
+  m19_00: "the last fight",
+};
+
 // A small dungeon's name by its id (`m30_02`): the item list's, else its
 // mark's on the map.
 function dungeonName(id) {
+  if (APART_NAME[id]) return APART_NAME[id];
   const I = window.codexItems;
   const dg = I && I.items && I.items.dungeonById ? I.items.dungeonById.get(id) : null;
   if (dg && dg.d.name && dg.d.name !== id) return dg.d.name;
@@ -1691,7 +1727,8 @@ function updateGuide() {
     walkText = ` · ${fmtDistance(w.rest)} ${w.descent ? "to the descent" : "on foot"}`;
     // The waypoint's own floor is not reached (no way known): the path
     // ends on the ground over or under it.
-    if (Math.abs(w.endsOff) > 0) {
+    if (hangs(next, w)) walkText += ` · ${HANGS_SAYS}`;
+    else if (Math.abs(w.endsOff) > 0) {
       walkText += ` (ends ${Math.round(Math.abs(w.endsOff))} m ${w.endsOff > 0 ? "above" : "below"} it)`;
       walkTitle = "No walking path is known to the waypoint's own floor from here: the path ends on the ground over or under it.";
     } else if (w.noWayIn) walkTitle = NO_WAY_IN_TITLE;

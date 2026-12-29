@@ -11,7 +11,7 @@ use crate::{
 use codex_core::{
     coords::{BlockId, WorldMapper},
     corridor::{Profile, Surface},
-    paths::{Graph, Point},
+    paths::{Graph, Point, altered::Altered},
     pull::{Edge, Mesh, P, Piece, Plan, Poly, Step, ordinary},
 };
 use sha2::{Digest, Sha256};
@@ -56,7 +56,6 @@ impl Tile {
                 .below(&format!("/map/m{:02}/{name}", id.area()))
                 .next()
                 .is_some()
-            || mods.below("/asset/aeg").any(|(s, _)| s.contains("geomhk"))
         {
             return None;
         }
@@ -277,22 +276,30 @@ fn survey_step(
 #[derive(Default)]
 pub struct Cache {
     graph: Option<[u8; 32]>,
+    /// Where a mod changed the shape of objects: beside them the original
+    /// line stays, checked by nothing.
+    altered: Altered,
     recent: VecDeque<Tile>,
     resident: usize,
 }
 
 pub struct Patch<'a> {
     pub mesh: Mesh,
+    altered: &'a Altered,
     tiles: Vec<&'a Tile>,
 }
 
 impl Patch<'_> {
     pub fn solve(&self, plan: &Plan, previous: Option<(&Plan, &[Piece])>) -> Vec<Piece> {
-        let clear = |id, a, b| {
-            self.tiles
-                .iter()
-                .find(|t| t.id == id)
-                .is_some_and(|t| t.clear(a, b))
+        let clear = |id, a: P, b: P| {
+            !self
+                .altered
+                .on_line(a.map(|x| x as f32), b.map(|x| x as f32))
+                && self
+                    .tiles
+                    .iter()
+                    .find(|t| t.id == id)
+                    .is_some_and(|t| t.clear(a, b))
         };
         plan.checked(&self.mesh, &clear, previous)
     }
@@ -358,7 +365,7 @@ impl Cache {
                         }
                         let [a, b] =
                             [local.points[i], local.points[i + 1]].map(|v| v.map(|x| x as f32));
-                        if !codex_core::guide::unsupported(a, b) {
+                        if !codex_core::guide::unsupported(a, b) || patch.altered.at_fall(a, b) {
                             continue;
                         }
                         // Only the original graph edge on its own tile.
@@ -428,6 +435,7 @@ impl Cache {
         if self.graph != Some(digest) {
             *self = Self {
                 graph: Some(digest),
+                altered: Altered::read(r.paths, map),
                 ..Self::default()
             };
         }
@@ -513,7 +521,11 @@ impl Cache {
         }
         let polys: Vec<_> = tiles.iter().map(|t| (t.id, t.polys.as_slice())).collect();
         let mesh = Mesh::build(&polys, |a, b| ordinary(g, a, b));
-        Some(Patch { mesh, tiles })
+        Some(Patch {
+            mesh,
+            altered: &self.altered,
+            tiles,
+        })
     }
 }
 
@@ -582,5 +594,48 @@ mod tests {
             assert!(approach.iter().all(|p| p[2] == 8.));
             assert!(landing.iter().all(|p| p[2] == 0.));
         }
+    }
+
+    /// Flat ground with a crooked line over it: straightened, but not where
+    /// a mod changed the object beside it.
+    #[test]
+    fn the_line_beside_a_changed_object_stays_the_original() {
+        use crate::{collision::Builder, navmesh::tests as nav};
+        let verts = [[0., 0., 0.], [20., 0., 0.], [20., 0., -20.], [0., 0., -20.]];
+        let face = nav::TestFace {
+            verts: vec![0, 1, 2, 3],
+            across: vec![None; 4],
+            user: Vec::new(),
+        };
+        let ground = crate::navmesh::NavMesh::read(&nav::navmesh_hkx(&verts, &[face])).unwrap();
+        let id = BlockId::from_parts(60, 40, 40, 0);
+        let mut floor = Builder::new(Frame::local(id));
+        floor.reference("ground", &ground).unwrap();
+        let square = vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.]];
+        let polys: Vec<Poly> = vec![(0, square, vec![0, 1, 2, 3])];
+        let tile = Tile {
+            id,
+            polys: polys.clone(),
+            terrain: floor.finish(),
+            assets: Builder::new(Frame::local(id)).finish(),
+            bytes: 0,
+        };
+        let plan = Plan {
+            points: vec![[5., 5., 0.], [8., 6., 0.], [12., 5., 0.]],
+            nodes: vec![None; 3],
+            locked: vec![false; 2],
+        };
+        let line = |x: f32| {
+            let altered = Altered::new(&[[[x, 5., 0.], [x + 1., 6., 2.]]]);
+            let patch = Patch {
+                mesh: Mesh::build(&[(id, polys.as_slice())], |_, _| true),
+                altered: &altered,
+                tiles: vec![&tile],
+            };
+            let pieces = patch.solve(&plan, None);
+            pieces.iter().map(|p| p.reason).collect::<Vec<_>>()
+        };
+        assert_eq!(line(17.), ["pull"], "a changed object further off");
+        assert!(line(8.).iter().all(|r| *r != "pull"));
     }
 }

@@ -31,8 +31,10 @@
 use crate::Result;
 use codex_core::coords::{BlockId, MapName, WorldMapper, map_px};
 
+pub mod altered;
 mod decode;
 pub mod drops;
+pub(crate) mod known;
 mod load;
 pub mod walking;
 pub mod walls;
@@ -58,7 +60,7 @@ impl Frame {
         }
     }
     pub fn mapped(id: BlockId, map: MapName, mapper: &WorldMapper) -> Option<Self> {
-        let g = mapper.to_global(id, [0.; 3])?;
+        let g = mapper.to_global_or_back(id, [0.; 3])?;
         let [x, y] = map_px(map, &g)?;
         Some(Self {
             id,
@@ -116,6 +118,18 @@ fn dot(a: Point, b: Point) -> f32 {
 }
 fn cross([x, y, z]: Point, [u, v, w]: Point) -> Point {
     [y * w - z * v, z * u - x * w, x * v - y * u]
+}
+/// The box around two boxes.
+fn join(a: [Point; 2], b: [Point; 2]) -> [Point; 2] {
+    std::array::from_fn(|k| {
+        std::array::from_fn(|i| {
+            if k == 0 {
+                a[0][i].min(b[0][i])
+            } else {
+                a[1][i].max(b[1][i])
+            }
+        })
+    })
 }
 fn valid(p: Point) -> bool {
     p.iter().all(|v| v.abs() < 1e6)

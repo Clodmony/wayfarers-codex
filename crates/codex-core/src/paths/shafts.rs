@@ -407,8 +407,10 @@ const ROWS: &[Row] = &[
     (MapName::Overworld, 11001510, false, [4454.5, 4459., 3539., 3544.], &[]),
     (MapName::Overworld, 11001510, true, [4454., 4459., 3539., 3544.], &[]),
     (MapName::Overworld, 11001525, false, [4294., 4296.5, 3679., 3682.], &[]),
+    (MapName::Overworld, 11001525, true, [4295., 4296.5, 3679., 3682.5], &[]),
     (MapName::Overworld, 11001610, true, [4447.5, 4450., 3293.5, 3296.], &[]),
     (MapName::Overworld, 11051525, false, [4294., 4296.5, 3679., 3682.], &[]),
+    (MapName::Overworld, 11051525, true, [4295., 4296.5, 3679., 3682.5], &[]),
     (MapName::Overworld, 11051610, true, [4447.5, 4450., 3293.5, 3296.], &[]),
     (MapName::Overworld, 16001530, true, [2149., 2154., 3057., 3059.], &[]),
     (MapName::Overworld, 30101515, false, [4397., 4400.5, 3335.5, 3338.5], &[]),
@@ -426,6 +428,7 @@ const ROWS: &[Row] = &[
     (MapName::Overworld, 32041510, false, [2752., 2756.5, 3040.5, 3044.5], &[[2753.75, 3043.75, 696.5]]),
     (MapName::Overworld, 32051510, false, [3401., 3406., 3173., 3178.], &[[3404.25, 3173.25, 778.]]),
     (MapName::Overworld, 32111510, true, [5035.5, 5040.5, 2453.5, 2458.], &[]),
+    (MapName::Overworld, 34111515, false, [2924.5, 2928., 5247., 5250.5], &[]),
     (MapName::Overworld, 35001510, false, [4431., 4434.5, 3480., 3484.], &[[4434.25, 3481.25, 809.25]]),
     (MapName::Overworld, 35001515, false, [4365., 4368., 3587., 3589.], &[]),
     (MapName::Overworld, 35001515, true, [4365., 4369., 3585.5, 3589.], &[]),
@@ -440,11 +443,14 @@ const ROWS: &[Row] = &[
     (MapName::Overworld, 1043311510, true, [4053., 4057.5, 8588., 8595.], &[[4052.3, 8590.1, 92.55], [4054.3, 8588.5, 92.65]]),
     (MapName::Overworld, 1051361510, false, [6071.5, 6078.5, 7166., 7173.], &[[6078.75, 7168.5, 15.25]]),
     (MapName::Overworld, 1051361510, true, [6071.5, 6078.5, 7166., 7173.], &[[6072.5, 7168.25, 100.5], [6074., 7166.25, 100.5]]),
+    (MapName::Overworld, 1051571510, false, [6095., 6101.5, 1762., 1768.5], &[]),
     (MapName::Overworld, 1051571510, true, [6095., 6101.5, 1762.5, 1768.5], &[[6095.5, 1762.75, 1626.]]),
     (MapName::Overworld, 1051581510, false, [6091., 6097.5, 1662., 1668.5], &[[6093.5, 1668.5, 1636.], [6095.3, 1668.3, 1636.05]]),
+    (MapName::Overworld, 1051581510, true, [6091., 6097.5, 1662., 1668.5], &[]),
     (MapName::Underground, 12071525, false, [4574., 4578., 7025.5, 7029.5], &[]),
     (MapName::Dlc, 20001510, false, [4246., 4249.5, 5382.5, 5386.], &[[4248.25, 5386.5, 476.75], [4250., 5383.5, 476.75]]),
     (MapName::Dlc, 20001510, true, [4246., 4249., 5382.5, 5386.], &[[4248., 5384.25, 501.75], [4248.5, 5386.75, 502.]]),
+    (MapName::Dlc, 20001520, false, [4215., 4225., 5323., 5334.], &[[4215.25, 5323.25, 567.59], [4212.75, 5326.75, 567.59], [4214.75, 5324.75, 567.59], [4214.75, 5326.75, 567.59], [4218.75, 5321.25, 567.59], [4218.75, 5322.75, 567.59], [4216.75, 5324.75, 567.59], [4216.75, 5326.75, 567.59], [4218.75, 5324.75, 567.59], [4218.75, 5326.75, 567.59], [4220.75, 5324.75, 567.59], [4222.75, 5326.75, 567.59], [4212.75, 5328.75, 567.59], [4214.75, 5329.25, 567.59], [4214.75, 5330.75, 567.59], [4214.75, 5332.75, 567.59], [4215.75, 5334.25, 567.59], [4216.75, 5328.75, 567.59], [4216.75, 5330.75, 567.59], [4218.75, 5328.75, 567.59], [4218.75, 5330.75, 567.59], [4216.75, 5332.75, 567.59], [4216.75, 5334.75, 567.59], [4218.75, 5332.75, 567.59], [4218.75, 5335.75, 567.59], [4220.75, 5328.75, 567.59], [4220.75, 5330.75, 567.59], [4222.75, 5328.75, 567.59], [4222.75, 5330.75, 567.59], [4220.75, 5332.75, 567.59], [4220.75, 5334.75, 567.59], [4222.75, 5332.75, 567.59], [4222.75, 5334.75, 567.59], [4223.25, 5336.25, 567.59], [4224.75, 5324.75, 567.59], [4224.75, 5326.75, 567.59], [4226.75, 5326.75, 567.59], [4224.25, 5328.75, 567.59], [4224.75, 5330.75, 567.59], [4226.75, 5328.75, 567.59], [4226.75, 5330.75, 567.59], [4224.75, 5332.75, 567.59], [4226.25, 5332.75, 567.59]]),
     (MapName::Dlc, 20011510, false, [4275.5, 4282.5, 5183.5, 5190.5], &[[4279.75, 5192.75, 627.5], [4281.75, 5188.75, 627.5]]),
     (MapName::Dlc, 20011510, true, [4275.5, 4282.5, 5184., 5190.5], &[[4277., 5188.5, 661.75], [4282.5, 5185.5, 662.]]),
     (MapName::Dlc, 20011515, false, [4053.5, 4058., 5143.5, 5148.], &[[4054.75, 5143., 735.5], [4055.25, 5147., 735.5], [4056.5, 5143.75, 735.5], [4057.5, 5146.5, 735.5]]),
@@ -469,6 +475,7 @@ const ROWS: &[Row] = &[
     (MapName::Dlc, 2044451515, false, [4275., 4283., 4965.5, 4974.], &[]),
     (MapName::Dlc, 2044461510, false, [4220.5, 4229., 4690., 4698.], &[[4221.75, 4693., 584.]]),
     (MapName::Dlc, 2044461510, true, [4220.5, 4229., 4690., 4698.], &[[4220., 4692., 604.], [4228.75, 4690.25, 604.]]),
+    (MapName::Dlc, 2044471510, false, [4236., 4244., 4588.5, 4597.], &[]),
     (MapName::Dlc, 2047471510, false, [4944., 4952., 4558.5, 4566.5], &[]),
     (MapName::Dlc, 2047471510, true, [4944., 4952., 4558.5, 4566.5], &[]),
 ];
@@ -484,7 +491,7 @@ mod tests {
         for &(map, platform, _, hole, _) in ROWS {
             // These outlines were not read in full.
             let Some(deck) = Deck::of(map, platform) else {
-                assert!([11051525, 11051610, 12071525, 16001530].contains(&platform));
+                assert!([11051525, 11051610, 12071525, 16001530, 20001520].contains(&platform));
                 continue;
             };
             assert!(deck.carries(&[hole[0], hole[2], 0.]), "{platform}");
@@ -657,6 +664,95 @@ mod tests {
             let own = g.with_state(&s);
             let shut = own.is_some_and(|g| !g.edges(west).contains(&east));
             assert_eq!(shut, open.is_some(), "{flags:?}");
+        }
+    }
+
+    /// Stops whose shaft a step still crossed with the platform away. With it
+    /// there the same step is open.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn more_stops_are_shut_while_their_platform_is_away() {
+        const STEPS: [(MapName, u32, bool, Point, Point); 7] = [
+            (
+                MapName::Overworld,
+                34111515,
+                false,
+                [2928.8, 5247.8, 276.8],
+                [2924.8, 5248.8, 276.8],
+            ),
+            (
+                MapName::Overworld,
+                1051571510,
+                false,
+                [6090.8, 1767.2, 1608.4],
+                [6096.2, 1767.8, 1608.8],
+            ),
+            (
+                MapName::Overworld,
+                1051581510,
+                true,
+                [6096.8, 1668.8, 1658.5],
+                [6095.2, 1667.8, 1658.5],
+            ),
+            (
+                MapName::Dlc,
+                2044471510,
+                false,
+                [4240.8, 4586.8, 532.9],
+                [4240.8, 4596.8, 532.9],
+            ),
+            // Belurat's large lift, from the rim to its middle.
+            (
+                MapName::Dlc,
+                20001520,
+                false,
+                [4226.75, 5335.75, 566.7],
+                [4222.75, 5326.75, 567.59],
+            ),
+            // Leyndell, before and after the fire.
+            (
+                MapName::Overworld,
+                11001525,
+                true,
+                [4289.75, 3685.75, 1108.53],
+                [4297.75, 3681.25, 1108.07],
+            ),
+            (
+                MapName::Overworld,
+                11051525,
+                true,
+                [4289.75, 3685.75, 1108.53],
+                [4297.75, 3681.25, 1108.07],
+            ),
+        ];
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for (map, platform, upper, p, q) in STEPS {
+            let g = graphs.raw(map, &|_| {}).unwrap();
+            let g = &*g;
+            // Two of the network's points can lie at one spot.
+            let nodes = |p: Point| {
+                (g.near(p[0], p[1], 1.))
+                    .filter(move |&n| g.exact_node(n) && same(&g.position(n), &p))
+            };
+            let (a, b) = nodes(p)
+                .flat_map(|a| nodes(q).map(move |b| (a, b)))
+                .find(|&(a, b)| g.edges(a).any(|x| x == b))
+                .unwrap_or_else(|| panic!("{platform}: no step"));
+            let mut lifts = g.shafts.lifts.iter().filter_map(|l| l.lift.as_ref());
+            let lift = lifts.find(|l| l.platform == platform).unwrap();
+            for there in [true, false] {
+                let mut s = WorldState::observed();
+                if platform / 10_000 == 1105 {
+                    s.flags.insert(ERDTREE_BURNT);
+                }
+                // The flag is on while the platform stands at the upper stop.
+                if upper == there {
+                    s.flags.insert(lift.position);
+                }
+                let shut = g.open_steps(&s).any(|e| (e.0, e.1) == (a, b));
+                assert_eq!(shut, !there, "{platform}, platform there: {there}");
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wayfarer’s Codex: start Elden Ring with the mod from Steam's Play button,
 # so that Steam Input (controllers), the overlay and Proton work as for any
-# game. Set up by `./install.sh --steam`, which also prints this line:
+# game. Set up by `bash steam-setup.sh`, which also prints this line:
 #   Steam > Elden Ring > Properties > General > Launch Options:
 #     "/path/to/steam-launch.sh" %command%
 # Steam then starts the game as it always does, and this script only swaps

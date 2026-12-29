@@ -115,7 +115,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -148,6 +148,20 @@ pub const PAIRING_ASSETS: &[&str] = &["/pair.html", "/pair.js", "/style.css"];
 const CUT_OFF_GRACE: Duration = Duration::from_secs(2);
 /// How often the cut-off looks whether the streams are gone.
 const CUT_OFF_POLL: Duration = Duration::from_millis(20);
+/// Connections served at once, open event streams among them; each has a
+/// thread in the game's process. A browser opens at most six to one address,
+/// so a phone, a second page and the Steam overlay together need 18.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Connections above that which are told so at the same time (a moment
+/// each); any more only get the answer, without waiting for them to take it.
+const MAX_REFUSALS: usize = 8;
+/// The most a request may take to arrive, and how long nothing of it may
+/// come.
+const REQUEST_TIME: Duration = Duration::from_secs(60);
+const REQUEST_PAUSE: Duration = Duration::from_secs(5);
+/// How long a client may take for each [`WRITE_PART`] bytes of an answer.
+const WRITE_TIME: Duration = Duration::from_secs(10);
+const WRITE_PART: usize = 64 * 1024;
 /// How often an idle accept thread looks whether it should stop.
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 
@@ -514,7 +528,6 @@ struct MapsView {
 /// `try_lock`s it.
 #[derive(Default)]
 struct GuideState {
-    ribbon_supported: bool,
     settings: Arc<GuideSettings>,
     target: Option<Arc<GuideTarget>>,
     walk: Option<Arc<WalkWatch>>,
@@ -546,7 +559,6 @@ struct TravelSearch {
     stop: crate::order::Stop,
     generation: Option<u64>,
     graces: Arc<Vec<Grace>>,
-    best: Option<crate::order::GraceWalk>,
     /// Where the player was, the walk from there and its risk.
     last: Option<(On, Left)>,
     planned: Option<Planned>,
@@ -619,30 +631,25 @@ impl TravelSearch {
             .or_else(|| from.map(|p| (p[0] - w.x).hypot(p[1] - w.y)));
         // No travel can save anything on so short a walk.
         let short = |m: f32| m + guide::TRAVEL_HOLD_M <= far_m.max(crate::order::WARP_M);
-        if graces.is_empty() || !no_way && walk.is_some_and(short) {
+        let there = crate::order::in_there(here, &self.stop);
+        if there || graces.is_empty() || !no_way && walk.is_some_and(short) {
             return known;
         }
         let (graph, generation) = hub.graph(w.map);
         let same = self.generation == Some(generation) && Arc::ptr_eq(&self.graces, graces);
         self.plan(hub, graces, here, same, known.player.is_none());
-        if let Some(f) = self.planned.as_ref().and_then(|p| p.found) {
-            (self.generation, self.graces) = (Some(generation), graces.clone());
-            self.best = None;
-            return guide::TravelDistances {
+        (self.generation, self.graces) = (Some(generation), graces.clone());
+        match self.planned.as_ref().and_then(|p| p.found) {
+            Some(f) => guide::TravelDistances {
                 best: Some(f.best),
                 best_shut: f.shut,
                 here_cost: Some(f.here.unwrap_or(f32::INFINITY)),
                 ..known
-            };
-        }
-        if !same {
-            self.best = graph.and_then(|g| crate::order::nearest_walk(&g, &self.stop, graces));
-            self.generation = Some(generation);
-            self.graces = graces.clone();
-        }
-        guide::TravelDistances {
-            best: self.best,
-            ..known
+            },
+            None => guide::TravelDistances {
+                no_grace: graph.is_some(),
+                ..known
+            },
         }
     }
 }
@@ -770,7 +777,6 @@ pub struct GuideFrame {
 /// `/api/guide`.
 #[derive(Serialize)]
 struct GuideView {
-    ribbon_supported: bool,
     settings: GuideSettings,
     grace: GraceLight,
     target: Option<GuideTarget>,
@@ -876,6 +882,11 @@ pub struct Hub {
     listening: Mutex<Option<Listening>>,
     platform: Mutex<Platform>,
     conns: Mutex<Vec<OpenConn>>,
+    /// Connections being served, and being turned away ([`Slot`]).
+    served: Arc<AtomicUsize>,
+    refusing: Arc<AtomicUsize>,
+    /// When the log last said that there are too many (Unix ms).
+    busy_logged: AtomicU64,
     guide: Mutex<GuideState>,
     next_conn: AtomicU64,
     log: OnceLock<fn(&str)>,
@@ -977,8 +988,8 @@ pub trait ItemLookup: Send + Sync {
 #[derive(Default)]
 struct LogbookLive {
     recorder: Option<Recorder>,
-    /// The overview changed since the pages were told.
-    pending: bool,
+    /// How the overview changed since the pages were told.
+    pending: logbook::Change,
     told_at: Option<Instant>,
     /// The cells with walkable ground of each map (from the path graphs,
     /// of this generation), for the explored share.
@@ -988,10 +999,12 @@ struct LogbookLive {
 }
 
 /// Each map's cells with walkable ground.
-type Land = Arc<std::collections::BTreeMap<MapName, Vec<u32>>>;
+type Land = Arc<std::collections::BTreeMap<MapName, logbook::LandCells>>;
 
 /// How often the logbook tells the pages its overview changed, at most.
 const LOGBOOK_TELL_EVERY: Duration = Duration::from_secs(1);
+/// ... and for a change of only play time, metres or the trail.
+const LOGBOOK_TELL_SLOW: Duration = Duration::from_secs(10);
 /// The progress thread looks at least this often, with no new position
 /// (the logbook's pushes and saves).
 const PROGRESS_TICK: Duration = Duration::from_secs(1);
@@ -1015,6 +1028,9 @@ struct ExploredLive {
     dirty: bool,
     saved_at: Option<Instant>,
     problem: Option<String>,
+    /// The character's file is there but could not be read: never saved
+    /// over, read again every 10 s and then merged with what came since.
+    held: bool,
 }
 
 /// How often a growing explored map is written to disk.
@@ -1697,6 +1713,44 @@ impl Hub {
         self.data_changed();
     }
 
+    /// Tries the store's held files again (the progress thread; the
+    /// store itself keeps it to every 10 s) and tells the pages when one
+    /// came back.
+    fn retry_held_store(&self) {
+        if self.with_store(|s| s.retry_held()) == Some(true) {
+            self.data_changed();
+        }
+    }
+
+    /// After a crash caught on a thread of the hub: the locks it held are
+    /// usable again (what they guard may be half changed, which is better
+    /// than every later use failing for the rest of the session).
+    fn clear_poison(&self) {
+        self.state.clear_poison();
+        self.store.clear_poison();
+        self.lan.clear_poison();
+        self.listening.clear_poison();
+        self.platform.clear_poison();
+        self.conns.clear_poison();
+        self.guide.clear_poison();
+        self.reported.clear_poison();
+        self.graphs.clear_poison();
+        self.walls.clear_poison();
+        self.planner.clear_poison();
+        self.item_stops.clear_poison();
+        self.place_stops.clear_poison();
+        self.item_gates.clear_poison();
+        self.observations.clear_poison();
+        self.conversions.clear_poison();
+        self.character.clear_poison();
+        self.explored.clear_poison();
+        self.logbook.clear_poison();
+        self.live.clear_poison();
+        self.death.clear_poison();
+        self.item_lookup.clear_poison();
+        self.travel.clear_poison();
+    }
+
     /// Runs `f` on the store. `None` when there is no store.
     pub fn with_store<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
         let mut guard = self.store.lock().ok()?;
@@ -1731,18 +1785,12 @@ impl Hub {
     /// Reads the guide's settings from `dir/config.toml` (the data folder)
     /// and saves changes there.
     pub fn attach_guide(&self, dir: &std::path::Path) {
-        self.attach_guide_with_ribbon(dir, false);
-    }
-
-    /// The DLL supplies its build capability. Standalone servers default to off.
-    pub fn attach_guide_with_ribbon(&self, dir: &std::path::Path, ribbon_supported: bool) {
         self.load_items_settings(dir);
         let (settings, problems) = GuideSettings::load(dir);
         for p in &problems {
             self.log(&format!("guide: {p}"));
         }
         if let Ok(mut g) = self.guide.lock() {
-            g.ribbon_supported = ribbon_supported;
             g.settings = Arc::new(settings);
             g.dir = Some(dir.to_path_buf());
             g.problems = problems;
@@ -1903,12 +1951,6 @@ impl Hub {
         settings.check()?;
         let dir = {
             let g = self.guide.lock().map_err(|_| "settings unavailable")?;
-            if !g.ribbon_supported
-                && (settings.ground_ribbon != g.settings.ground_ribbon
-                    || settings.ribbon_opacity != g.settings.ribbon_opacity)
-            {
-                return Err("this build does not support the ground ribbon".into());
-            }
             g.dir.clone()
         };
         if let Some(dir) = dir {
@@ -2425,7 +2467,6 @@ impl Hub {
     fn guide_view(&self) -> Option<GuideView> {
         let g = self.guide.lock().ok()?;
         Some(GuideView {
-            ribbon_supported: g.ribbon_supported,
             settings: (*g.settings).clone(),
             grace: g.grace.clone(),
             target: self.visible_target(&g).as_deref().cloned(),
@@ -2713,17 +2754,23 @@ impl Hub {
             let e = &mut *e;
             if let Some(store) = e.store.as_ref() {
                 if let Some(who) = character.filter(|c| e.character.as_ref() != Some(c)) {
-                    if let Some(old) = e.character.as_ref().filter(|_| e.dirty) {
+                    if let Some(old) = e.character.as_ref().filter(|_| e.dirty && !e.held) {
                         e.problem = store.save(old, &e.data).err();
                     }
-                    let (data, problem) = store.load(&who.key);
+                    let l = store.read(&who.key, true);
                     self.log(&format!(
-                        "explored map: character {} ({} cells)",
+                        "explored map: character {} ({} cells){}",
                         who.key,
-                        MapName::ALL.iter().map(|&m| data.count(m)).sum::<usize>()
+                        MapName::ALL.iter().map(|&m| l.data.count(m)).sum::<usize>(),
+                        l.problem
+                            .as_deref()
+                            .map(|p| format!(": {p}"))
+                            .unwrap_or_default()
                     ));
-                    e.data = data;
-                    e.problem = problem;
+                    e.data = l.data;
+                    e.problem = l.problem;
+                    e.held = l.held;
+                    e.saved_at = None;
                     e.character = Some(who);
                     e.generation += 1;
                     e.added.clear();
@@ -2746,7 +2793,27 @@ impl Hub {
                     }
                     _ => {}
                 }
+                if e.held
+                    && e.saved_at
+                        .is_none_or(|t| t.elapsed() >= EXPLORED_SAVE_EVERY)
+                    && let Some(who) = e.character.as_ref()
+                {
+                    e.saved_at = Some(Instant::now());
+                    let l = store.read(&who.key, false);
+                    if !l.held {
+                        self.log(&format!("explored map: {} can be read again", who.key));
+                        e.data.merge(&l.data);
+                        e.held = false;
+                        e.problem = l.problem;
+                        e.generation += 1;
+                        e.added.clear();
+                        e.dirty = true;
+                        e.saved_at = None;
+                        changed = true;
+                    }
+                }
                 if e.dirty
+                    && !e.held
                     && e.saved_at
                         .is_none_or(|t| t.elapsed() >= EXPLORED_SAVE_EVERY)
                     && let Some(who) = e.character.as_ref()
@@ -2766,7 +2833,7 @@ impl Hub {
     pub fn save_explored(&self) {
         if let Ok(mut e) = self.explored.lock() {
             let e = &mut *e;
-            if let (Some(store), Some(who), true) = (&e.store, &e.character, e.dirty) {
+            if let (Some(store), Some(who), true) = (&e.store, &e.character, e.dirty && !e.held) {
                 e.problem = store.save(who, &e.data).err();
                 e.dirty = false;
                 e.saved_at = Some(Instant::now());
@@ -2791,6 +2858,7 @@ impl Hub {
             e.added.clear();
             e.dirty = false;
             e.problem = None;
+            e.held = false;
         }
         self.explored_changed();
         Ok(())
@@ -2958,7 +3026,7 @@ impl Hub {
                 && rec.character() != Some(who)
             {
                 rec.switch(who, now);
-                l.pending = true;
+                l.pending = logbook::Change::Now;
             }
             let changed = match p {
                 Some(p) => rec.step(&logbook::Reading {
@@ -2969,16 +3037,21 @@ impl Hub {
                 }),
                 None => {
                     rec.flush(now, false);
-                    false
+                    logbook::Change::None
                 }
             };
             self.logbook_off.store(!rec.recording(), Ordering::Relaxed);
             self.kills_off
                 .store(!rec.settings().kills, Ordering::Relaxed);
             notes.extend(rec.take_log());
-            l.pending |= changed;
-            if l.pending && l.told_at.is_none_or(|t| t.elapsed() >= LOGBOOK_TELL_EVERY) {
-                l.pending = false;
+            l.pending = l.pending.max(changed);
+            let wait = match l.pending {
+                logbook::Change::None => None,
+                logbook::Change::Slow => Some(LOGBOOK_TELL_SLOW),
+                logbook::Change::Now => Some(LOGBOOK_TELL_EVERY),
+            };
+            if wait.is_some_and(|w| l.told_at.is_none_or(|t| t.elapsed() >= w)) {
+                l.pending = logbook::Change::None;
                 l.told_at = Some(Instant::now());
                 tell = true;
             }
@@ -3052,7 +3125,7 @@ impl Hub {
                 if let Ok(mut l) = hub.logbook.lock() {
                     l.land = Some((generation, Arc::new(land)));
                     l.land_reading = None;
-                    l.pending = true;
+                    l.pending = logbook::Change::Now;
                 }
             });
     }
@@ -3775,41 +3848,103 @@ pub fn start_progress(hub: Arc<Hub>) -> std::io::Result<()> {
             let mut seq = 0;
             let mut watch = crate::store::GraceWatch::default();
             let mut stops = StopWatch::default();
+            let mut crashes = 0u64;
             loop {
-                let Some((new_seq, p, save)) = hub.wait_look(seq, PROGRESS_TICK) else {
-                    hub.observe_explored(None);
-                    hub.observe_death();
-                    hub.observe_logbook(None);
-                    hub.read_land();
-                    continue;
-                };
-                seq = new_seq;
-                hub.observe_explored(Some(&p));
-                // Inside a small dungeon the waypoints on the player's
-                // floor are reached too (those put on what lies in it).
-                let height = height_of(&p);
-                let mut changed = false;
-                if let Some(m) = p.walking().filter(|_| p.status == Status::Tracking) {
-                    changed =
-                        observe_stops(&hub, &mut stops, &save, &p, [m.x, m.y], m.name, height);
-                    // A waypoint put on a Site of Grace: reached when the
-                    // grace is lit while it is the next one.
-                    changed |=
-                        observe_grace(&hub, &mut watch, &save, [m.x, m.y], m.name, p.unix_ms);
+                // A crash in one step costs that step, not the session's
+                // progress, explored map, logbook and guide.
+                let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    progress_step(&hub, &mut seq, &mut watch, &mut stops)
+                }));
+                if step.is_err() {
+                    crashes += 1;
+                    // The locks it held go on working.
+                    hub.clear_poison();
+                    watch = crate::store::GraceWatch::default();
+                    stops = StopWatch::default();
+                    // Logged the first times, then rarely: no flood when it
+                    // crashes at every step.
+                    if crashes <= 3 || crashes.is_power_of_two() {
+                        hub.log(&format!(
+                            "progress: a step crashed (caught, {crashes} so far); \
+                             the progress, explored map, logbook and guide go on"
+                        ));
+                    }
+                    // Not at full speed when it crashes every time.
+                    std::thread::sleep(CRASH_PAUSE);
                 }
-                if changed {
-                    hub.data_changed();
-                }
-                // After the progress: a death is told from where the
-                // player is after the respawn.
-                hub.observe_death();
-                // After the progress: a waypoint reached now is in the
-                // journey at once.
-                hub.observe_logbook(Some(&p));
-                hub.update_guide(&p);
             }
         })?;
     Ok(())
+}
+
+/// The pause after a crash of the progress thread's step.
+const CRASH_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    PROGRESS_TICK
+};
+
+/// Tests: the hub (its address) whose progress steps crash, and how many
+/// times more, holding two of its locks.
+#[cfg(test)]
+static CRASH_PROGRESS: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn crash_for_test(hub: &Hub) {
+    let mut c = CRASH_PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, left)) = c.as_mut()
+        && *at == hub as *const Hub as usize
+        && *left > 0
+    {
+        *left -= 1;
+        drop(c);
+        let _explored = hub.explored.lock();
+        let _state = hub.state.lock();
+        panic!("a crash of the progress step, for the test");
+    }
+}
+
+/// One step of the progress thread: waits for a new position (at most
+/// [`PROGRESS_TICK`]), then ticks off waypoints and records the explored
+/// map, the logbook and the guide.
+fn progress_step(
+    hub: &Arc<Hub>,
+    seq: &mut u64,
+    watch: &mut crate::store::GraceWatch,
+    stops: &mut StopWatch,
+) {
+    #[cfg(test)]
+    crash_for_test(hub);
+    hub.retry_held_store();
+    let Some((new_seq, p, save)) = hub.wait_look(*seq, PROGRESS_TICK) else {
+        hub.observe_explored(None);
+        hub.observe_death();
+        hub.observe_logbook(None);
+        hub.read_land();
+        return;
+    };
+    *seq = new_seq;
+    hub.observe_explored(Some(&p));
+    // Inside a small dungeon the waypoints on the player's
+    // floor are reached too (those put on what lies in it).
+    let height = height_of(&p);
+    let mut changed = false;
+    if let Some(m) = p.walking().filter(|_| p.status == Status::Tracking) {
+        changed = observe_stops(hub, stops, &save, &p, [m.x, m.y], m.name, height);
+        // A waypoint put on a Site of Grace: reached when the
+        // grace is lit while it is the next one.
+        changed |= observe_grace(hub, watch, &save, [m.x, m.y], m.name, p.unix_ms);
+    }
+    if changed {
+        hub.data_changed();
+    }
+    // After the progress: a death is told from where the
+    // player is after the respawn.
+    hub.observe_death();
+    // After the progress: a waypoint reached now is in the
+    // journey at once.
+    hub.observe_logbook(Some(&p));
+    hub.update_guide(&p);
 }
 
 /// What the progress thread keeps between its looks at the route.
@@ -4106,6 +4241,7 @@ pub fn start_paths(hub: Arc<Hub>) -> std::io::Result<()> {
                     // Never again after a few: the page keeps the straight
                     // distance it has.
                     panics += 1;
+                    hub.clear_poison();
                     hub.log("paths: the path search crashed (caught)");
                     follower = Follower::default();
                     if panics >= 3 {
@@ -4620,9 +4756,14 @@ fn spawn_accept(
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
+                        let Some(slot) = Slot::take(&hub.served, MAX_CONNECTIONS) else {
+                            turn_away(stream, &hub);
+                            continue;
+                        };
                         let hub = hub.clone();
                         let _ = std::thread::Builder::new().name("codex-conn".into()).spawn(
                             move || {
+                                let _slot = slot;
                                 let _ = handle(stream, peer, &hub, assets, port);
                             },
                         );
@@ -4637,6 +4778,53 @@ fn spawn_accept(
             let _ = done_tx.send(());
         })?;
     Ok(Accept { stop, done })
+}
+
+/// One of a limited number of places, given back when it is dropped: at the
+/// end of its thread, when that panics, and when it could not be started.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Slot> {
+        let slot = Slot(taken.clone());
+        // Given back at once when there was none left.
+        (taken.fetch_add(1, Ordering::SeqCst) < most).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Answers a connection above [`MAX_CONNECTIONS`] with a 503 and closes it.
+/// Called by the accept thread, so it never waits for the client.
+fn turn_away(mut stream: TcpStream, hub: &Arc<Hub>) {
+    const STATUS: &str = "503 Service Unavailable";
+    const WHY: &str = "too many open connections; try again in a moment";
+    let (now, last) = (now_ms(), hub.busy_logged.load(Ordering::SeqCst));
+    if now.saturating_sub(last) > 60_000 {
+        hub.busy_logged.store(now, Ordering::SeqCst);
+        hub.log(&format!(
+            "{MAX_CONNECTIONS} connections are open: more are refused"
+        ));
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    match Slot::take(&hub.refusing, MAX_REFUSALS) {
+        Some(slot) => {
+            let _ = std::thread::Builder::new()
+                .name("codex-busy".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    let _ = refuse_and_close(stream, STATUS, WHY);
+                });
+        }
+        None => {
+            // A new connection's send buffer is empty: this does not wait.
+            let _ = respond_error(&mut stream, STATUS, WHY);
+        }
+    }
 }
 
 impl Accept {
@@ -4857,15 +5045,57 @@ enum ReadError {
     Io(std::io::Error),
     TooLarge,
     BadLength,
+    /// The request line and the headers are longer than [`MAX_HEAD`], or
+    /// more than 100 headers.
+    HeadTooLarge,
+    /// A request line or header that is no text.
+    Bad,
 }
 
-fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(ReadError::Io)?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(ReadError::Io)?);
+/// The most the request line and the headers may take together: they are
+/// read before the pairing check, so they must not fill the game's memory.
+const MAX_HEAD: u64 = 64 * 1024;
+
+/// Reads from a client that may hang or send a byte now and then: until
+/// `until`, and no longer than `pause` without anything.
+struct Patient<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+    pause: Duration,
+}
+
+impl Read for Patient<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left.min(self.pause)))?;
+        self.stream.read(buf)
+    }
+}
+
+fn read_request(stream: &TcpStream, time: Duration) -> Result<Request, ReadError> {
+    let mut reader = BufReader::new(Patient {
+        stream,
+        until: Instant::now() + time,
+        pause: REQUEST_PAUSE,
+    });
+    let mut left = MAX_HEAD;
+    let mut next_line = |reader: &mut BufReader<Patient>, out: &mut String| {
+        let n = match reader.by_ref().take(left).read_line(out) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(ReadError::Bad),
+            Err(e) => return Err(ReadError::Io(e)),
+        };
+        left -= n as u64;
+        if left == 0 {
+            return Err(ReadError::HeadTooLarge);
+        }
+        Ok(n)
+    };
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(ReadError::Io)?;
+    next_line(&mut reader, &mut line)?;
     let mut parts = line.split_whitespace();
     let mut req = Request {
         method: parts.next().unwrap_or("").to_string(),
@@ -4873,9 +5103,11 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
         ..Default::default()
     };
     let mut chunked = false;
+    let mut ended = false;
     for _ in 0..100 {
         let mut header = String::new();
-        if reader.read_line(&mut header).map_err(ReadError::Io)? == 0 || header.trim().is_empty() {
+        if next_line(&mut reader, &mut header)? == 0 || header.trim().is_empty() {
+            ended = true;
             break;
         }
         let Some((name, value)) = header.split_once(':') else {
@@ -4893,6 +5125,9 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
             "cookie" => req.cookies.push(value),
             _ => {}
         }
+    }
+    if !ended {
+        return Err(ReadError::HeadTooLarge);
     }
     if chunked {
         return Err(ReadError::BadLength);
@@ -4975,7 +5210,30 @@ fn respond_bytes(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     )?;
-    stream.write_all(body)
+    write_in_parts(stream, body, WRITE_TIME)
+}
+
+/// Writes `body`, giving the client `time` for each [`WRITE_PART`]: one that
+/// does not read must not keep the connection and its thread for good, and
+/// one on a slow line gets the whole of a large answer.
+fn write_in_parts(stream: &mut TcpStream, body: &[u8], time: Duration) -> std::io::Result<()> {
+    for mut part in body.chunks(WRITE_PART) {
+        let until = Instant::now() + time;
+        while !part.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            stream.set_write_timeout(Some(left))?;
+            match stream.write(part) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => part = &part[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn respond_json<T: Serialize>(stream: &mut TcpStream, status: &str, v: &T) -> std::io::Result<()> {
@@ -4985,6 +5243,22 @@ fn respond_json<T: Serialize>(stream: &mut TcpStream, status: &str, v: &T) -> st
 
 fn respond_error(stream: &mut TcpStream, status: &str, message: &str) -> std::io::Result<()> {
     respond_json(stream, status, &serde_json::json!({ "error": message }))
+}
+
+/// Answers a request that was not read to its end and closes the
+/// connection. What the sender still sends is read for a moment and
+/// dropped (at most 64 KiB and a second), so the answer is not lost to a
+/// reset.
+fn refuse_and_close(mut stream: TcpStream, status: &str, message: &str) -> std::io::Result<()> {
+    respond_error(&mut stream, status, message)?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let rest = Patient {
+        stream: &stream,
+        until: Instant::now() + Duration::from_secs(1),
+        pause: Duration::from_millis(200),
+    };
+    let _ = std::io::copy(&mut rest.take(64 * 1024), &mut std::io::sink());
+    Ok(())
 }
 
 fn device_cookie(token: &str) -> String {
@@ -5477,7 +5751,8 @@ fn handle(
     if !local && !hub.lan_enabled() {
         return Ok(());
     }
-    let req = match read_request(&stream) {
+    stream.set_write_timeout(Some(WRITE_TIME))?;
+    let req = match read_request(&stream, REQUEST_TIME) {
         Ok(req) => req,
         Err(ReadError::Io(e)) => return Err(e),
         Err(ReadError::TooLarge) => {
@@ -5485,6 +5760,16 @@ fn handle(
         }
         Err(ReadError::BadLength) => {
             return respond_error(&mut stream, "411 Length Required", "Content-Length needed");
+        }
+        Err(ReadError::HeadTooLarge) => {
+            return refuse_and_close(
+                stream,
+                "431 Request Header Fields Too Large",
+                "request line or headers too large",
+            );
+        }
+        Err(ReadError::Bad) => {
+            return refuse_and_close(stream, "400 Bad Request", "not an HTTP request");
         }
     };
     if local {
@@ -6451,12 +6736,6 @@ fn handle_guide(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Re
                         fields
                             .entry("path_ahead_m")
                             .or_insert(saved.path_ahead_m.into());
-                        fields
-                            .entry("ground_ribbon")
-                            .or_insert(saved.ground_ribbon.into());
-                        fields
-                            .entry("ribbon_opacity")
-                            .or_insert(saved.ribbon_opacity.into());
                     }
                     serde_json::from_value(body)
                 }) {
@@ -6739,7 +7018,9 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
                 }
             }
             None => {
-                stream.write_all(b": keepalive\n\n")?;
+                // A small event, not a comment: the page sees it and knows
+                // the stream is alive (an older page ignores it).
+                stream.write_all(b"event: ping\ndata: {}\n\n")?;
                 last_write = Instant::now();
             }
         }
@@ -7061,6 +7342,99 @@ mod tests {
         let (line, ground) = crate::grace::way_points(&t, player).expect("visible walk");
         assert!(ground && line.len() > 1);
         t
+    }
+
+    /// A place only a sending gate leads to: the light stands at the gate with
+    /// what it takes, travel goes to the grace beside it, and neither is said
+    /// to a player who is in there already.
+    #[test]
+    fn a_place_behind_a_gate_is_led_to_by_its_gate() {
+        let dir = path_graph_dir("beyond/paths");
+        let mut b = crate::paths::GraphBuilder::default();
+        let n: Vec<u32> = (0..=20)
+            .map(|i| b.add_node([1343.8 + 10. * i as f32, 4567.2, 359.]))
+            .collect();
+        n.windows(2).for_each(|w| b.add_two_way(w[0], w[1]));
+        let g = b.finish(MapName::Overworld);
+        std::fs::write(dir.join("overworld.bin"), g.to_bytes()).unwrap();
+        let hub = live_walk(
+            "beyond-store",
+            dir,
+            serde_json::json!([{"x":2775.6,"y":6649.8,"h":322.9}]),
+        );
+        // What "Add all" and the Best order ask, from the ground before it.
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let left_out = || {
+            let stops = serde_json::json!({
+                "from": {"map":"overworld","x":1443.8,"y":4567.2,"h":359.0},
+                "points": [{"x":2775.6,"y":6649.8,"h":322.9},
+                    {"x":1503.8,"y":4567.2,"h":359.0}, {"x":2847.1,"y":6600.3,"h":313.7}],
+            });
+            let (code, o) = call(addr, "POST", "/api/path/order", &stops.to_string());
+            assert_eq!(code, 200, "{o}");
+            o["unreachable"].as_array().unwrap().clone()
+        };
+        let mut f = Follower::default();
+        let mut step = |keys: u32, at| {
+            let watch = hub.gate_watch().unwrap();
+            let mut state = crate::ways::WorldState::observed();
+            state.count_item(8186, keys);
+            hub.observe_world(&watch, state);
+            hub.publish(walking_at(at));
+            path_step(&hub, &mut f, Instant::now());
+            hub.update_guide(&walking_at(at));
+            let target = hub.guide_frame().unwrap().target.unwrap();
+            let path = hub.state.lock().unwrap().path.path.clone().unwrap();
+            (target, path)
+        };
+        let gate = [1543.9, 4567.8];
+        let before = [1443.8, 4567.2, 359.];
+        let (t, p) = step(0, before);
+        assert_eq!((t.px, t.path.is_some()), (gate, true));
+        assert_eq!(p.blocked.unwrap().says, "Needs an Imbued Sword Key");
+        let shut = left_out();
+        assert_eq!(shut.len(), 2);
+        for u in &shut {
+            assert_eq!(u["reason"], "closed", "{u}");
+            assert_eq!(u["closed"]["says"], "Needs an Imbued Sword Key", "{u}");
+        }
+        let (t, p) = step(1, before);
+        assert!(left_out().is_empty());
+        assert!(t.via_connection && t.path.is_some() && p.blocked.is_none());
+        assert_eq!(t.px, gate);
+
+        let grace = |id, x| Grace {
+            id,
+            map: MapName::Overworld,
+            x,
+            y: 4567.2,
+            h: Some(359.),
+            name: None,
+            text_id: 0,
+            discovered: true,
+        };
+        let graces = Arc::new(vec![grace(1, 1343.8), grace(2, 1513.8)]);
+        let w = (hub
+            .with_store(|s| s.route(&p.target.route))
+            .flatten()
+            .unwrap())
+        .waypoints[0]
+            .clone();
+        let travel = |at| {
+            let here = Here {
+                map: MapName::Overworld,
+                at,
+                have_height: true,
+            };
+            let from = Some([at[0], at[1]]);
+            TravelSearch::default().distances(&hub, &w, &graces, 0., Some(here), from, None, true)
+        };
+        assert_eq!(travel(before).best.unwrap().grace, 2);
+        let inside = [2847.1, 6600.3, 313.7];
+        assert_eq!(travel(inside).best, None);
+        let (t, p) = step(1, inside);
+        assert!(!p.found && p.via.is_empty() && t.path.is_none());
+        assert_eq!(t.px, [2775.6, 6649.8]);
     }
 
     #[test]
@@ -9576,6 +9950,177 @@ mod tests {
         assert!(patch.starts_with("HTTP/1.1 405"));
     }
 
+    /// The request line and the headers are read before the pairing
+    /// check: they have a cap, and past it the answer is 431 and the
+    /// connection is closed. A line that is no text is a 400.
+    #[test]
+    fn request_heads_have_a_cap() {
+        let hub = Hub::new();
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let host = format!("localhost:{}", addr.port());
+        // Raw bytes; the answer as far as it came (the server may close
+        // before all was sent).
+        let raw = |bytes: Vec<u8>| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(HANGS)).unwrap();
+            let _ = s.write_all(&bytes);
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let long = "a".repeat(MAX_HEAD as usize + 10);
+        // A request line without its end.
+        let a = raw(format!("GET /{long}").into_bytes());
+        assert!(a.starts_with("HTTP/1.1 431"), "{a:.80}");
+        // Headers longer than the cap all together.
+        let mut h = format!("GET / HTTP/1.1\r\nHost: {host}\r\n");
+        while h.len() <= MAX_HEAD as usize {
+            h.push_str("X-Filler: 0123456789012345678901234567890123456789\r\n");
+        }
+        let b = raw(format!("{h}\r\n").into_bytes());
+        assert!(b.starts_with("HTTP/1.1 431"), "{b:.80}");
+        // More than 100 headers.
+        let many = "X-A: b\r\n".repeat(101);
+        let c = raw(format!("GET / HTTP/1.1\r\nHost: {host}\r\n{many}\r\n").into_bytes());
+        assert!(c.starts_with("HTTP/1.1 431"), "{c:.80}");
+        // No text.
+        let d = raw(b"GET /\xff\xfe HTTP/1.1\r\n\r\n".to_vec());
+        assert!(d.starts_with("HTTP/1.1 400"), "{d:.80}");
+        // An ordinary request still comes through, and the body limit
+        // is as it was.
+        assert!(get(addr, "/api/data", &host).starts_with("HTTP/1.1 "));
+        let big = send(
+            addr,
+            &format!(
+                "POST /api/routes HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY + 1
+            ),
+        );
+        assert!(big.starts_with("HTTP/1.1 413"), "{big}");
+    }
+
+    /// Waits until `n` connections are served.
+    fn wait_served(hub: &Hub, n: usize) {
+        let deadline = Instant::now() + HANGS;
+        while hub.served.load(Ordering::SeqCst) != n {
+            assert!(Instant::now() < deadline, "{:?}, not {n}", hub.served);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Above [`MAX_CONNECTIONS`], open event streams among them, a
+    /// connection gets a 503 and is closed; one that ends makes room.
+    #[test]
+    fn too_many_connections_are_refused_until_one_ends() {
+        let hub = Hub::new();
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let host = format!("localhost:{}", addr.port());
+        let mut open: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                write!(s, "GET /events HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+                s
+            })
+            .collect();
+        wait_served(&hub, MAX_CONNECTIONS);
+        // More than are told so at once, each answered and closed.
+        for _ in 0..MAX_REFUSALS + 4 {
+            let a = get(addr, "/", &host);
+            assert!(a.starts_with("HTTP/1.1 503"), "{a}");
+            assert!(a.contains("Connection: close"), "{a}");
+        }
+        assert_eq!(hub.served.load(Ordering::SeqCst), MAX_CONNECTIONS);
+        // The streams still run, and one page closed makes room.
+        drop(open.pop());
+        let deadline = Instant::now() + HANGS;
+        let mut x = 0.0;
+        while hub.served.load(Ordering::SeqCst) == MAX_CONNECTIONS {
+            assert!(Instant::now() < deadline, "the slot was not given back");
+            x += 1.0;
+            hub.publish(pos(x));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(get(addr, "/", &host).starts_with("HTTP/1.1 200"));
+        wait_served(&hub, MAX_CONNECTIONS - 1);
+    }
+
+    /// A slot comes back when the connection's thread panics, and when the
+    /// client sends nothing and goes.
+    #[test]
+    fn a_slot_is_given_back_after_a_panic_and_a_silent_client() {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let slot = Slot::take(&taken, 1).unwrap();
+        assert!(Slot::take(&taken, 1).is_none());
+        let crashed = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("a request that crashes (this test's own)");
+        });
+        assert!(crashed.join().is_err());
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+        assert!(Slot::take(&taken, 1).is_some());
+
+        let hub = Hub::new();
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let silent = TcpStream::connect(addr).unwrap();
+        wait_served(&hub, 1);
+        drop(silent);
+        wait_served(&hub, 0);
+    }
+
+    /// Two ends of a connection.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (client, l.accept().unwrap().0)
+    }
+
+    /// A client that sends a byte now and then does not keep its connection:
+    /// the whole request has a time.
+    #[test]
+    fn a_request_that_trickles_in_ends() {
+        let (mut client, server) = pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let trickle = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) && client.write_all(b"G").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let got = read_request(&server, Duration::from_millis(300));
+        assert!(matches!(got, Err(ReadError::Io(_))));
+        assert!(started.elapsed() < HANGS / 2);
+        stop.store(true, Ordering::SeqCst);
+        trickle.join().unwrap();
+    }
+
+    /// A client that asks for something large and does not take it is left
+    /// after a while; one that reads slowly gets all of it.
+    #[test]
+    fn an_answer_nobody_reads_ends_and_a_slow_reader_gets_all() {
+        let body = vec![7u8; 32 << 20];
+        let (client, mut server) = pair();
+        let got = write_in_parts(&mut server, &body, Duration::from_millis(200));
+        assert!(got.is_err());
+        drop(client);
+
+        let body = vec![7u8; 8 << 20];
+        let (mut client, mut server) = pair();
+        let reader = std::thread::spawn(move || {
+            let (mut n, mut buf) = (0, vec![0; 256 * 1024]);
+            loop {
+                match client.read(&mut buf).unwrap() {
+                    0 => return n,
+                    got => n += got,
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        write_in_parts(&mut server, &body, HANGS).unwrap();
+        drop(server);
+        assert_eq!(reader.join().unwrap(), body.len());
+    }
+
     #[test]
     fn event_stream_delivers_updates_and_data_changes() {
         let hub = Hub::new();
@@ -10365,10 +10910,20 @@ mod tests {
         assert_eq!(e["events"][0]["kind"], "death");
         assert_eq!(e["events"].as_array().unwrap().len(), 1);
         assert_eq!(e["more"], false);
+        // A part of one still holds the whole of its moment.
         let e = json("/api/logbook/events?kinds=death%2Clevel&limit=1");
-        assert_eq!(e["events"].as_array().unwrap().len(), 1);
-        assert_eq!(e["more"], true);
-        let t = e["events"][0]["t"].as_u64().unwrap();
+        let moment = e["events"].as_array().unwrap();
+        let t = moment[0]["t"].as_u64().unwrap();
+        assert!(moment.iter().all(|x| x["t"].as_u64().unwrap() == t));
+        assert_eq!(
+            moment.len(),
+            json("/api/logbook/events?kinds=death%2Clevel")["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x["t"].as_u64().unwrap() == t)
+                .count()
+        );
         let older = json(&format!("/api/logbook/events?from={t}"));
         assert!(
             older["events"]
@@ -10472,6 +11027,132 @@ mod tests {
                 .exists()
         );
         assert_eq!(status(&get(addr, "/api/logbook/other", &host)), 404);
+    }
+
+    /// The writers save under their own locks (store, explored map,
+    /// logbook, settings, guide, walls): the game's frame calls never wait
+    /// for them, however long a save takes.
+    #[test]
+    fn frame_calls_never_wait_for_the_writers() {
+        let hub = Hub::new();
+        hub.attach_store(Store::open(&test_dir("frame-locks")));
+        let held = Arc::new(std::sync::Barrier::new(2));
+        let writer = {
+            let (hub, held) = (hub.clone(), held.clone());
+            std::thread::spawn(move || {
+                let _store = hub.store.lock().unwrap();
+                let _explored = hub.explored.lock().unwrap();
+                let _logbook = hub.logbook.lock().unwrap();
+                let _lan = hub.lan.lock().unwrap();
+                let _guide = hub.guide.lock().unwrap();
+                let _graphs = hub.graphs.lock().unwrap();
+                held.wait();
+                // A slow save.
+                std::thread::sleep(Duration::from_millis(400));
+            })
+        };
+        held.wait();
+        let t = Instant::now();
+        hub.publish(at_px(MapName::Overworld, 1000.0, 1000.0));
+        hub.set_character(Character::new(0, "Tester"));
+        let _ = hub.try_set_live(crate::logbook::Live::default());
+        let _ = hub.guide_frame();
+        let took = t.elapsed();
+        writer.join().unwrap();
+        assert!(
+            took < Duration::from_millis(200),
+            "the frame waited {took:?}"
+        );
+    }
+
+    /// A crash in the progress thread's step costs that step: the thread
+    /// goes on, the locks it held work again, and the log is not flooded.
+    #[test]
+    fn progress_survives_crashes() {
+        use crate::explored::cell_of;
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn keep(m: &str) {
+            if m.starts_with("progress:") {
+                LOG.lock().unwrap().push(m.into());
+            }
+        }
+        let dir = test_dir("progress-crash");
+        let hub = Hub::new();
+        hub.set_log(keep);
+        hub.attach_explored(&dir);
+        *CRASH_PROGRESS.lock().unwrap() = Some((Arc::as_ptr(&hub) as usize, 20));
+        start_progress(hub.clone()).unwrap();
+        let end = Instant::now() + HANGS;
+        while CRASH_PROGRESS
+            .lock()
+            .unwrap()
+            .is_some_and(|(_, left)| left > 0)
+        {
+            assert!(Instant::now() < end, "the crashes did not come");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        hub.set_character(Character::new(0, "Tester"));
+        let cell = cell_of(1000.0, 1000.0).unwrap();
+        let mut x = 1000.0;
+        while !hub
+            .explored_view()
+            .0
+            .maps
+            .get(&MapName::Overworld)
+            .is_some_and(|c| c.contains(&cell))
+        {
+            assert!(Instant::now() < end, "the progress thread stopped");
+            // A new position each time (the same one is no news).
+            x += 0.01;
+            hub.publish(at_px(MapName::Overworld, x, 1000.0));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Told at the 1st, 2nd, 3rd, 4th, 8th and 16th crash.
+        assert_eq!(LOG.lock().unwrap().len(), 6, "{:?}", LOG.lock().unwrap());
+    }
+
+    #[test]
+    fn explored_map_held_is_never_saved_over() {
+        use crate::explored::{ExploredStore, cell_of};
+        let dir = test_dir("explored-held");
+        let who = Character::new(0, "Tester");
+        let file = dir.join("explored").join(format!("{}.json", who.key));
+        let mut old = Explored::default();
+        old.walk(MapName::Overworld, 1000.0, 1000.0);
+        ExploredStore::new(&dir).save(&who, &old).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        if !crate::kept::hold_for_test(&file) {
+            crate::kept::release_for_test(&file);
+            eprintln!("skipped: files cannot be made unreadable here");
+            return;
+        }
+        let hub = Hub::new();
+        hub.attach_explored(&dir);
+        hub.set_character(who.clone());
+        hub.observe_explored(Some(&at_px(MapName::Overworld, 3000.0, 3000.0)));
+        hub.save_explored();
+        let (v, ..) = hub.explored_view();
+        assert!(
+            v.problem
+                .as_deref()
+                .is_some_and(|p| p.contains("could not be read")),
+            "{:?}",
+            v.problem
+        );
+        crate::kept::release_for_test(&file);
+        assert_eq!(std::fs::read(&file).unwrap(), before, "saved over");
+        // Readable again (at the next try): merged with the walk meanwhile.
+        hub.explored.lock().unwrap().saved_at = None;
+        hub.observe_explored(None);
+        let (v, ..) = hub.explored_view();
+        assert!(v.problem.is_none(), "{:?}", v.problem);
+        let back = ExploredStore::new(&dir).load(&who.key).0;
+        for (x, y) in [(1000.0, 1000.0), (3000.0, 3000.0)] {
+            assert!(
+                back.has(MapName::Overworld, cell_of(x, y).unwrap()),
+                "{x},{y}"
+            );
+        }
     }
 
     #[test]
@@ -10624,6 +11305,32 @@ mod tests {
                 .join(format!("{}.json", b.key))
                 .exists()
         );
+    }
+
+    #[test]
+    fn an_idle_stream_sends_a_ping_the_page_can_see() {
+        let hub = Hub::new();
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "GET /events HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            addr.port()
+        )
+        .unwrap();
+        s.set_read_timeout(Some(KEEPALIVE + Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(s);
+        // Nothing changes: after the first events comes a named event (a
+        // comment line would be hidden from the page).
+        let mut seen = Vec::new();
+        let started = Instant::now();
+        let ev = read_events(&mut reader, |e, _| {
+            seen.push(e.to_string());
+            e == "ping"
+        });
+        assert_eq!(ev.last().map(|e| e.0.as_str()), Some("ping"), "{seen:?}");
+        assert!(started.elapsed() >= KEEPALIVE.saturating_sub(Duration::from_secs(1)));
     }
 
     #[test]
@@ -12452,6 +13159,16 @@ mod tests {
             from: end(MapName::Overworld, 3700.0, 7260.0, 12.0),
             to: end(MapName::Underground, 3700.0, 7260.0, -400.0),
         }];
+        // A gate no ground is known behind: the light stands at the gate.
+        let mut gate = down.clone();
+        gate.parts.truncate(1);
+        gate.via[0].kind = "portal";
+        gate.via[0].dir = "across";
+        hub.set_path(Some(gate));
+        hub.update_guide(&p);
+        let t = target(&hub);
+        assert!(t.via_connection && t.path.is_some());
+        assert_eq!((t.map, t.px), (MapName::Overworld, [3700.0, 7260.0]));
         hub.set_path(Some(down));
         hub.update_guide(&p);
         let t = target(&hub);
@@ -12464,7 +13181,7 @@ mod tests {
     }
 
     #[test]
-    fn ribbon_preview_settings_survive_old_pages_and_standard_builds() {
+    fn a_page_of_0_5_7_with_the_old_ribbon_fields_still_saves_the_guide() {
         let hub = Hub::new();
         let dir = std::env::current_exe()
             .unwrap()
@@ -12472,36 +13189,27 @@ mod tests {
             .unwrap()
             .join("codex-server-tests/ribbon");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.toml"), "[guide]\ntrail = false\n").unwrap();
-        hub.attach_guide_with_ribbon(&dir, true);
+        std::fs::write(
+            dir.join("config.toml"),
+            "[guide]\ntrail = false\nground_ribbon = true\nribbon_opacity = 50\n",
+        )
+        .unwrap();
+        hub.attach_guide(&dir);
         let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
         let (_, g) = call(addr, "GET", "/api/guide", "");
-        assert_eq!(g["ribbon_supported"], true);
+        assert!(g.get("ribbon_supported").is_none());
         let mut s = g["settings"].clone();
-        assert_eq!(s["ground_ribbon"], false);
-        assert_eq!(s["ribbon_opacity"], 100);
+        assert_eq!(s["trail"], false);
+        // A page left open across the update still sends the old fields.
         s["ground_ribbon"] = true.into();
-        s["ribbon_opacity"] = 101.into();
-        let put = |s: &serde_json::Value| call(addr, "PUT", "/api/guide", &s.to_string());
-        assert_eq!(put(&s).0, 400);
         s["ribbon_opacity"] = 75.into();
-        assert_eq!(put(&s).0, 200);
-        assert!(hub.guide_frame().unwrap().settings.show_ribbon());
-        hub.attach_guide(&dir);
-        assert_eq!(
-            call(addr, "GET", "/api/guide", "").1["ribbon_supported"],
-            false
-        );
-        s["ribbon_opacity"] = 50.into();
-        assert_eq!(put(&s).0, 400);
-        s.as_object_mut().unwrap().remove("ground_ribbon");
-        s.as_object_mut().unwrap().remove("ribbon_opacity");
         s["arrow"] = false.into();
+        let put = |s: &serde_json::Value| call(addr, "PUT", "/api/guide", &s.to_string());
         assert_eq!(put(&s).0, 200);
         let (saved, errors) = GuideSettings::load(&dir);
         assert!(errors.is_empty());
-        assert!(saved.show_ribbon() && !saved.trail && !saved.arrow);
-        assert_eq!(saved.ribbon_opacity, 75);
+        assert!(!saved.trail && !saved.arrow);
+        assert!(hub.guide_settings().enabled);
     }
 
     #[test]

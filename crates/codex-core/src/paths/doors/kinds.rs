@@ -39,6 +39,7 @@ fn rows() -> Vec<Row> {
             let (kind, goods) = match c[2].split_once(':') {
                 Some((_, goods)) => (GateKind::Key, goods.parse().ok()),
                 None if c[2] == "one_way" => (GateKind::OneWay, None),
+                None if c[2] == "event" => (GateKind::Event, None),
                 None => (GateKind::Door, None),
             };
             Row {
@@ -75,7 +76,8 @@ fn wrong(row: &Row, gate: &Gate) -> Vec<String> {
     if row.kind == GateKind::Key && gate.item != row.goods {
         out.push(format!("asks for {:?}, not {:?}", gate.item, row.goods));
     }
-    if let Some(yaw) = row.yaw {
+    // One a script locks opens from both sides once it lets go of it.
+    if let Some(yaw) = row.yaw.filter(|_| row.kind != GateKind::Event) {
         let side = door(0, row.at, yaw, 1.0, Way::Also).across();
         let same = front.map(|f| f[0] * side[0] + f[1] * side[1]);
         if same.is_none_or(|s| s < SAME_SIDE) {

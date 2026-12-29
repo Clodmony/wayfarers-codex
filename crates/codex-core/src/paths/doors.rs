@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::{Graph, Links, NewLinks, Point, dist2, dist3, point_to_segment};
 use crate::coords::MapName;
-use crate::ways::{Gate, GateKind};
+use crate::ways::{Gate, GateKind, STONESWORD_KEY};
 
 const FIRE_GIANT: Point = [6387.3, 3109.7, 1775.5];
 const GIANT_SOURCE: &str = "m60_52_52_00 event 1052522849: common_func 9005800, 9005811 (boss flag 1252520800, fog raised by 1252520804)";
@@ -59,7 +59,63 @@ const fn festival(id: u32) -> Rule {
     }
 }
 
+const SEAL_SOURCE: &str = "m11_10_00_00: common_func 90005620 (flag, statue) and 90005621 (flag, fog 11101573 and 11101578)";
+/// Seals that take two Stonesword Keys: their statue has a second hole.
+const TWO_KEYS: &[u32] = &[11101575];
+
+/// An imp statue's seal: the kind has its own words.
+const fn seal(id: u32, flags: &'static [u32]) -> Rule {
+    Rule {
+        id,
+        kind: GateKind::Seal,
+        flags,
+        item: None,
+        lever: None,
+        says: "",
+        source: SEAL_SOURCE,
+    }
+}
+
+const fn chapel_fog(id: u32) -> Rule {
+    Rule {
+        id,
+        kind: GateKind::Boss,
+        flags: &[10010800],
+        item: None,
+        lever: Some([2775.6, 6649.8, 322.9]),
+        says: "",
+        source: "m10_01_00_00 event 10012849: common_func 9005800, 9005801, 9005811 (boss flag 10010800, fogs 10011800 and 10011801)",
+    }
+}
+
 const RULES: &[Rule] = &[
+    // The two seals of the Roundtable, which the file does not have.
+    seal(11101570, &[11100570]),
+    seal(11101575, &[11100575]),
+    // The door behind the boss of Stormveil, on the way out to the cliffs.
+    Rule {
+        id: 10001540,
+        kind: GateKind::Event,
+        flags: &[10000800],
+        item: None,
+        lever: None,
+        says: "Locked until the lord of this castle is beaten.",
+        source: "m10_00_00_00 event 10002810: its action (row 219001) is off while 10000800 is; event 10002800 turns it on once the boss is dead",
+    },
+    // The Chapel of Anticipation: both fogs of its boss, who is there on a
+    // later visit too when he was not beaten at the start, and the door of
+    // the room a new character wakes in.
+    chapel_fog(10011800),
+    chapel_fog(10011801),
+    Rule {
+        id: 10011540,
+        kind: GateKind::Event,
+        flags: &[60210, 10018540],
+        item: None,
+        lever: None,
+        says: "Opens once you have taken the finger beside it.",
+        source: "m10_01_00_00 event 10012504: its action is off until 60210, the flag of item lot 10010000 in the same room",
+    },
     festival(FESTIVAL_DOORS[0]),
     festival(FESTIVAL_DOORS[1]),
     festival(FESTIVAL_DOORS[2]),
@@ -768,6 +824,7 @@ const SELUVIS_SOURCE: &str = "m60_34_50_00: 900055278 (flag 1034500739), set by 
 /// play spoiler-free.
 pub(crate) fn named(id: u32) -> Option<&'static str> {
     Some(match id {
+        10001540 => "Stormveil Castle: locked until Godrick the Grafted is beaten.",
         1034501739 | 1034501701 | 1034501702 => {
             "Seluvis's Rise: serve Ranni in Ranni's Rise, then talk to Blaidd, Iji and Seluvis below it."
         }
@@ -915,6 +972,9 @@ const DOORWAYS: &[Doorway] = &[
     door(10001570, [3096.66, 6692.75, 340.9], 63.9, 3.0, Way::Only),
     door(10001570, [3082.21, 6682.93, 337.73], 154.69, 3.0, Way::Only),
     door(10001575, [3137.66, 6746.06, 326.08], 154.52, 3.0, Way::Only),
+    door(10001575, [3121.81, 6715.15, 329.89], -26.82, 3.0, Way::Only),
+    door(11101570, [2877.72, 7608.46, 53.55], 62.12, 3.0, Way::Only),
+    door(11101575, [2878.07, 7616.89, 53.55], -27.78, 3.0, Way::Only),
     door(16001565, [2182.49, 2869.41, 1025.01], 89.92, 3.0, Way::Join),
     door(30051575, [2816.26, 4131.27, 406.51], -90.14, 3.0, Way::Only),
     door(30081575, [3220.16, 3231.06, 801.63], 4.61, 3.0, Way::Only),
@@ -940,6 +1000,14 @@ const DOORWAYS: &[Doorway] = &[
         Way::Only,
     ),
     door(16001575, [2013.84, 2987.14, 950.43], 111.86, 3.0, Way::Only),
+    // On the stairs down to a cellar.
+    door(
+        1035411570,
+        [1884.23, 5913.4, 345.98],
+        130.58,
+        3.0,
+        Way::Only,
+    ),
     door(30061570, [2897.15, 6061.22, 198.44], 86.22, 3.0, Way::Only),
     door(30071570, [2579.25, 3108.9, 775.82], 92.52, 3.0, Way::Only),
     // Two fogs with an event of their own: 18002569 (fog 18001573) and
@@ -985,6 +1053,7 @@ const DOORWAYS: &[Doorway] = &[
     // No fog: this statue lets the door beside it be opened.
     door(1036511570, [2136.53, 3353.69, 653.6], 10.0, 1.25, Way::Only),
     // The gates of `RULES`.
+    door(10001540, [3061.4, 6419.9, 354.7], -40.0, 3.0, Way::Only),
     door(
         11051800,
         [4502.03, 3694.74, 1152.48],
@@ -992,6 +1061,9 @@ const DOORWAYS: &[Doorway] = &[
         3.0,
         Way::Only,
     ),
+    door(10011800, [2782.96, 6693.49, 323.09], -9.5, 2.5, Way::Only),
+    door(10011801, [2794.71, 6646.94, 323.05], -99.0, 2.5, Way::Only),
+    door(10011540, [2801.04, 6780.09, 340.68], 60.3, 1.25, Way::Only),
     door(30091540, [2297.25, 2965.45, 666.2], 174.5, 1.25, Way::Join),
     door(32071560, [4716.88, 6406.06, 90.8], 70.0, 1.25, Way::Only),
     door(11001554, [4254.86, 3473.44, 1013.97], 225.0, 1.5, Way::Only),
@@ -1208,6 +1280,7 @@ const DOORWAYS: &[Doorway] = &[
     door(32051540, [3512.11, 3217.22, 778.15], 180.0, 2.0, Way::Also),
     door(32071800, [4722.52, 6396.82, 90.76], -19.77, 3.0, Way::Also),
     door(11001931, [4200.18, 3598.47, 1055.0], -26.87, 3.0, Way::Also),
+    door(11001932, [4230.4, 3610.6, 1055.0], 140.96, 3.0, Way::Only),
     door(31121800, [5734.46, 2080.21, 1194.25], 18.6, 3.0, Way::Also),
     // The Fire Giant's two fogs and the one of a dark room in Stormveil.
     door(
@@ -1270,6 +1343,9 @@ const DLC: &[Doorway] = &[
     door(21011540, [5430.1, 4302.72, 769.0], 120.0, 3.3, Way::Only),
     // The frame's breakable piece counts with it: a step passes there.
     door(21011542, [5394.82, 4312.88, 782.75], 165.0, 2.6, Way::Only),
+    // The boss's fog behind that door: once it is open, the way in leads
+    // through the opening beside the fog's middle.
+    door(21011800, [5394.7, 4311.3, 782.8], 165.0, 5.0, Way::Also),
     door(21001540, [5394.17, 4512.86, 588.0], 120.0, 2.3, Way::Only),
     door(28001500, [5383.91, 6148.81, -568.0], -83.0, 4.3, Way::Only),
     door(28001502, [5551.46, 6233.97, -568.5], 97.0, 2.2, Way::Only),
@@ -1329,10 +1405,9 @@ pub(super) fn doorways(map: MapName) -> &'static [Doorway] {
     }
 }
 
-/// Imp seals no link goes through: the ground beside the statue is open.
-/// One fog stands on cellar stairs the network has no floor behind
-/// (1035411570), and 1039501570 opens an evergaol, which no one walks into.
-const NO_WAY_YET: &[u32] = &[1035411570, 1039501570];
+/// Imp seals no link goes through: they open an evergaol, which no one walks
+/// into, and the ground beside the statue is open.
+const OPENS_EVERGAOL: &[u32] = &[1039501570, 1042331570];
 
 /// Barriers with a house behind them in which the network has no floor: no
 /// link goes through yet. With a floor there the gate is bound by itself.
@@ -1376,11 +1451,27 @@ const DOUBLES: &[u32] = &[35001501, 1051361690];
 /// where a wall fills each of the outer gates.
 const INNER_SEALS: &[u32] = &[1035461602, 1035461603];
 
+/// A chest with a key of its own (row 199630, goods 8199), not a door.
+const CHESTS: &[u32] = &[14001606];
+
+/// The door of the walking mausoleum in Deeproot Depths. No step leads in, and
+/// the ground beside it is open.
+const MAUSOLEUM: &[u32] = &[12031410];
+
 /// Gates that keep no link.
 pub(super) fn free(id: u32) -> bool {
-    [NO_WAY_YET, NO_BOSS, LEVERS, CHAIR, DOUBLES, INNER_SEALS]
-        .iter()
-        .any(|l| l.contains(&id))
+    [
+        OPENS_EVERGAOL,
+        NO_BOSS,
+        LEVERS,
+        CHAIR,
+        DOUBLES,
+        INNER_SEALS,
+        CHESTS,
+        MAUSOLEUM,
+    ]
+    .iter()
+    .any(|l| l.contains(&id))
 }
 
 /// How far beside the doorway a link still goes through it (a body's
@@ -1607,6 +1698,10 @@ impl Graph {
                     .into_iter()
                     .collect(),
                 item: r.item,
+                also: (TWO_KEYS.contains(&r.id))
+                    .then_some(STONESWORD_KEY)
+                    .into_iter()
+                    .collect(),
                 front: matches!(r.kind, GateKind::OneWay | GateKind::Key | GateKind::Boss)
                     .then(|| d.across()),
                 lever: r.lever.filter(|_| r.kind != GateKind::Boss),
@@ -1740,6 +1835,8 @@ struct Floors {
     /// The group of pieces that comes with the flag.
     id: u32,
     flag: u32,
+    /// The flag takes the floors away instead of bringing them.
+    gone: bool,
     /// Its foot.
     at: Point,
     /// Boxes round the floors, lowest and highest corner.
@@ -1747,6 +1844,9 @@ struct Floors {
     says: &'static str,
     source: &'static str,
 }
+
+/// What floated in the Church District, once it is drained.
+const DRAINED_WORDS: &str = "The water is gone, and the beams that floated on it.";
 
 const FLOORS: &[Floors] = &[
     // The tower between Belurat and Enir-Ilim: the stair, its upper rooms
@@ -1756,6 +1856,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Dlc,
         id: TREE_FLOORS,
         flag: TREE_BURNT,
+        gone: false,
         at: [4134.0, 5426.0, 465.8],
         boxes: &[
             [[4193.4, 5341.0, 544.3], [4239.0, 5417.0, 567.0]],
@@ -1771,6 +1872,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Overworld,
         id: MIRAGE_RISE,
         flag: 1039530510,
+        gone: false,
         at: [3048.1, 3014.1, 757.0],
         boxes: &[
             [[3046.5, 3013.5, 756.3], [3049.2, 3016.5, 758.5]],
@@ -1786,6 +1888,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Underground,
         id: 12011590,
         flag: 12010590,
+        gone: false,
         at: [2055.7, 4670.0, -47.9],
         boxes: &[],
         says: RUIN_WORDS,
@@ -1795,6 +1898,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Underground,
         id: 12011591,
         flag: 12010591,
+        gone: false,
         at: [2015.5, 4748.1, -47.9],
         boxes: &[],
         says: RUIN_WORDS,
@@ -1804,6 +1908,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Underground,
         id: 12011593,
         flag: 12010593,
+        gone: false,
         at: [2063.6, 4847.1, -47.8],
         boxes: &[],
         says: RUIN_WORDS,
@@ -1813,6 +1918,7 @@ const FLOORS: &[Floors] = &[
         map: MapName::Underground,
         id: 12011594,
         flag: 12010594,
+        gone: false,
         at: [2021.8, 4937.1, -48.2],
         boxes: &[],
         says: RUIN_WORDS,
@@ -1822,10 +1928,23 @@ const FLOORS: &[Floors] = &[
         map: MapName::Underground,
         id: 12011595,
         flag: 12010595,
+        gone: false,
         at: [2218.8, 4840.0, -47.9],
         boxes: &[],
         says: RUIN_WORDS,
         source: RUIN_SOURCE,
+    },
+    // The Church District while it stands under water: what floats there. The
+    // walls' own ledges stay as they are.
+    Floors {
+        map: MapName::Dlc,
+        id: 21007500,
+        flag: 21000500,
+        gone: true,
+        at: [5640.8, 4440.8, 473.0],
+        boxes: &[[[5604.0, 4437.5, 472.9], [5643.0, 4482.0, 473.2]]],
+        says: DRAINED_WORDS,
+        source: "m21_00_00_00 event 21002500: after the lever's ObjAct 21003500 flag 21000500 is set and the water with all that floats on it is gone",
     },
 ];
 
@@ -1837,7 +1956,7 @@ impl Floors {
 
 impl Graph {
     /// Binds every link on [`FLOORS`], and onto them, to the flag that
-    /// brings them. Runs after the last change to the links.
+    /// brings them or takes them away. Runs after the last change to the links.
     pub(crate) fn add_floors(&mut self) {
         if !self.stock_survey {
             return;
@@ -1856,11 +1975,23 @@ impl Graph {
                     .filter(|&(a, b, _)| on[a as usize] || on[b as usize]),
             );
             if there.is_none() {
-                table.gates.push(Gate {
-                    flags: vec![f.flag],
+                let gate = |kind| Gate {
                     text: f.says.into(),
                     hand: true,
-                    ..Gate::transition(GateKind::StateOn, f.id, f.at, f.source.into())
+                    ..Gate::transition(kind, f.id, f.at, f.source.into())
+                };
+                table.gates.push(match f.gone {
+                    // No state of its own: a plan never sets a state's flag,
+                    // and this one opens the basin below.
+                    true => Gate {
+                        free: true,
+                        unless: vec![f.flag],
+                        ..gate(GateKind::Event)
+                    },
+                    false => Gate {
+                        flags: vec![f.flag],
+                        ..gate(GateKind::StateOn)
+                    },
                 });
             }
             table.edges.sort_unstable();
@@ -2271,6 +2402,212 @@ mod tests {
         }
     }
 
+    /// Gates that can be walked round with all the others open: a seal that
+    /// only starts a lift, and the two key doors of one room in the manor,
+    /// each of them a way round the other.
+    const WALKED_ROUND: &[u32] = &[12021570, 16001560, 16001562];
+    /// How long a way round may be to count as one.
+    const ROUND_M: f32 = 45.0;
+
+    /// Whether `b` is reached from `a` in less than `max` metres without the
+    /// `shut` links.
+    fn walked_round(g: &Graph, a: u32, b: u32, max: f32, shut: &HashSet<(u32, u32)>) -> bool {
+        use std::cmp::Reverse;
+        let mut best = std::collections::HashMap::from([(a, 0.0)]);
+        let mut next = std::collections::BinaryHeap::from([(Reverse(0), a)]);
+        while let Some((Reverse(d), n)) = next.pop() {
+            if n == b {
+                return true;
+            }
+            // The order of positive floats is that of their bits.
+            let d = f32::from_bits(d);
+            if d > best[&n] {
+                continue;
+            }
+            for m in g.edges(n).filter(|&m| !shut.contains(&(n, m))) {
+                let far = d + dist3(&g.position(n), &g.position(m));
+                if far <= max && best.get(&m).is_none_or(|&x| far < x) {
+                    best.insert(m, far);
+                    next.push((Reverse(far.to_bits()), m));
+                }
+            }
+        }
+        false
+    }
+
+    /// Every door, seal and fog shut by itself parts its two sides, with all
+    /// the others open: in a world where all are shut one hides the hole
+    /// beside the next.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn each_shut_door_alone_parts_its_sides() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let mut round = Vec::new();
+        for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
+            let g = graphs.raw(map, &|_| {}).unwrap();
+            let table = g.gates();
+            let other = |k: GateKind| {
+                k.is_state() || matches!(k, GateKind::Wall | GateKind::Lift | GateKind::Flood)
+            };
+            let mut looked = 0;
+            for (k, x) in table.gates.iter().enumerate() {
+                let on: Links = (table.edges.iter().filter(|e| e.2 as usize == k))
+                    .map(|e| (e.0, e.1))
+                    .collect();
+                if x.free || x.flags.is_empty() || other(x.kind) || on.is_empty() {
+                    continue;
+                }
+                looked += 1;
+                // Those that open with it are shut with it.
+                let with = |y: &Gate| {
+                    y.kind != GateKind::Wall && y.flags.iter().any(|f| x.flags.contains(f))
+                };
+                let shut: HashSet<(u32, u32)> = (table.edges.iter())
+                    .filter(|e| with(&table.gates[e.2 as usize]))
+                    .map(|e| (e.0, e.1))
+                    .collect();
+                let mut some = on.iter().step_by(on.len().div_ceil(16));
+                if some.all(|&(a, b)| walked_round(&g, a, b, ROUND_M, &shut)) {
+                    println!("{} {:?} at {:?} is walked round", x.id, x.kind, x.at);
+                    round.push(x.id);
+                }
+            }
+            println!("{map:?}: {looked} gates");
+            assert!(looked > 0);
+        }
+        round.sort_unstable();
+        assert_eq!(round, WALKED_ROUND);
+    }
+
+    /// Fogs that a step once led through unheld: a seal's second fog, seals
+    /// without a gate or on a stair, and a boss's fog below the capital. Every
+    /// step through each of their doorways is held, and shut, the gate parts
+    /// the two sides.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn every_fog_of_these_gates_is_shut() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let g = graphs.raw(MapName::Overworld, &|_| {}).unwrap();
+        let table = g.gates();
+        for id in [10001575, 11101570, 11101575, 1035411570, 11001932] {
+            let k = table.gates.iter().position(|x| x.id == id);
+            let k = k.unwrap_or_else(|| panic!("no gate {id}"));
+            let mine: HashSet<(u32, u32)> = (table.edges.iter())
+                .filter(|e| e.2 as usize == k)
+                .map(|e| (e.0, e.1))
+                .collect();
+            for d in DOORWAYS.iter().filter(|d| d.gate == id) {
+                let through: Links = (g.index.near(d.at[0], d.at[1], REACH_M))
+                    .flat_map(|a| g.edges(a).map(move |b| (a, b)))
+                    .filter(|&(a, b)| d.binds(&g.position(a), &g.position(b)))
+                    .collect();
+                assert!(!through.is_empty(), "no step through {id} at {:?}", d.at);
+                for (a, b) in through {
+                    assert!(mine.contains(&(a, b)), "{id}: {a} {b} is not held");
+                    let round = walked_round(&g, a, b, ROUND_M, &mine);
+                    assert!(!round, "{id}: a way round {a} {b}");
+                }
+            }
+        }
+        // Two keys for the second one, as its statue has two holes.
+        let gate = |id: u32| table.gates.iter().find(|x| x.id == id).unwrap();
+        assert_eq!(gate(11101570).keys(), [STONESWORD_KEY]);
+        assert_eq!(gate(11101575).keys(), [STONESWORD_KEY; 2]);
+    }
+
+    /// Every imp seal has its fog in the table, or closes no way.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn no_seal_without_a_fog_of_its_own() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
+            let g = graphs.raw(map, &|_| {}).unwrap();
+            let seals = g.gates().gates.iter().filter(|x| x.kind == GateKind::Seal);
+            let without: Vec<u32> = seals
+                .map(|x| x.id)
+                .filter(|&id| !free(id) && !doorways(map).iter().any(|d| d.gate == id))
+                .collect();
+            // Known: one is cut at the head of the stairs its fog stands on,
+            // the other only starts a lift.
+            let known: &[u32] = match map {
+                MapName::Overworld => &[1038521570],
+                MapName::Underground => &[12021570],
+                MapName::Dlc => &[],
+            };
+            assert_eq!(without, known);
+        }
+    }
+
+    /// The step up to the Roundtable's first seal has a step back, so the one
+    /// who stands before the shut fog is led away from it.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn one_gets_back_from_the_roundtables_shut_seal() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let g = graphs.raw(MapName::Overworld, &|_| {}).unwrap();
+        let table = g.gates();
+        let k = (table.gates.iter().position(|x| x.id == 11101570)).unwrap();
+        let shut: HashSet<(u32, u32)> = (table.edges.iter())
+            .filter(|e| e.2 as usize == k)
+            .map(|e| (e.0, e.1))
+            .collect();
+        for at in [[2878.25, 7607.75, 53.63], [2879.25, 7607.25, 53.56]] {
+            let from = (g.index.near(at[0], at[1], 0.2))
+                .find(|&n| g.exact_node(n) && dist3(&g.position(n), &at) < 0.2)
+                .unwrap();
+            let (mut seen, mut open) = (HashSet::from([from]), vec![from]);
+            while let Some(a) = open.pop().filter(|_| seen.len() < 500) {
+                open.extend(
+                    g.edges(a)
+                        .filter(|&b| !shut.contains(&(a, b)) && seen.insert(b)),
+                );
+            }
+            assert!(seen.len() >= 500, "{at:?} leads to {} points", seen.len());
+        }
+    }
+
+    /// The room behind Stormveil's second seal lies between its two fogs: the
+    /// fogs are held, the floor between them is not.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_floor_between_two_fogs_is_free() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let g = graphs.raw(MapName::Overworld, &|_| {}).unwrap();
+        let table = g.gates();
+        let k = (table.gates.iter().position(|x| x.id == 10001575)).unwrap();
+        let on = |n: u32| {
+            let p = g.position(n);
+            (3122.0..3134.0).contains(&p[0]) && (6721.0..6736.0).contains(&p[1])
+        };
+        let mut held = table.edges.iter().filter(|e| e.2 as usize == k);
+        let between = held.find(|e| on(e.0) && on(e.1) && g.position(e.0)[2] < 327.5);
+        assert_eq!(between, None);
+    }
+
+    /// The ground beside a chest, an evergaol's statue and a mausoleum's door
+    /// belongs to no gate.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn what_is_no_door_holds_no_step() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        for (map, id) in [
+            (MapName::Overworld, 14001606),
+            (MapName::Overworld, 1042331570),
+            (MapName::Underground, 12031410),
+        ] {
+            let g = graphs.raw(map, &|_| {}).unwrap();
+            let table = g.gates();
+            let k = table.gates.iter().position(|x| x.id == id).unwrap();
+            assert!(table.edges.iter().all(|e| e.2 as usize != k), "{id}");
+        }
+    }
+
     fn the_doors_of(g: &Graph) {
         let doorways = doorways(g.map);
         let table = g.gates();
@@ -2322,6 +2659,11 @@ mod tests {
                 .collect();
             if through.is_empty() && NO_FLOOR_YET.contains(&d.gate) {
                 println!("{} has no floor behind it", d.gate);
+                continue;
+            }
+            // Until the rows of its ground are in the table (`beyond`).
+            if through.is_empty() && g.beyond_at([d.at[0], d.at[1]], Some(d.at[2])).is_some() {
+                println!("{} has no ground yet", d.gate);
                 continue;
             }
             if through.is_empty() && NO_LEVEL_STEP.contains(&d.gate) {
@@ -2647,7 +2989,7 @@ mod tests {
     fn floors_come(raw: &Graph, before: &WorldState, after: &WorldState, least: usize) {
         let (shut, open) = (raw.with_state(before), raw.with_state(after));
         let (shut, open) = (shut.unwrap(), open.unwrap());
-        for f in FLOORS.iter().filter(|f| f.map == raw.map) {
+        for f in FLOORS.iter().filter(|f| f.map == raw.map && !f.gone) {
             let on = |n: u32| f.holds(&raw.position(n));
             let links: Links = (0..raw.node_count() as u32)
                 .flat_map(|a| raw.edges(a).map(move |b| (a, b)))
@@ -2677,6 +3019,146 @@ mod tests {
         assert_eq!(says, Some((MIRAGE_RISE, MIRAGE_WORDS.into())));
         assert!(way_told(&mut graphs, map, &there, ground, hall).0);
         floors_come(&graphs.raw(map, &|_| {}).unwrap(), &before, &there, 100);
+    }
+
+    /// Taylew's Ruined Forge: the room with the ladder to the altar is come
+    /// to over the bridge, once a lever has tilted it.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_forges_altar_is_reached_over_the_tilted_bridge() {
+        let map = MapName::Dlc;
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let entrance = [5296.75, 4310.75, 337.6];
+        for item in [
+            [5281.7, 4340.9, 337.6],
+            [5285.1, 4343.8, 337.6],
+            [5266.5, 4330.5, 347.2],
+        ] {
+            let mut state = WorldState::observed();
+            let (ok, says, _) = way_told(&mut graphs, map, &state, entrance, item);
+            assert!(!ok, "{item:?}");
+            let lever = "Pull the lever at the bridge's upper end first.";
+            assert_eq!(says, Some((42031632, lever.into())));
+            state.flags.insert(42030632);
+            assert!(way_told(&mut graphs, map, &state, entrance, item).0);
+        }
+    }
+
+    /// The roof of the Lake of Rot's ruins with 924 and the Alabaster Lord's
+    /// sword stands 24 m over the lake once its plate is stepped on; the
+    /// pillar of the fourth plate lifts the player up to it.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_lake_of_rots_roof_is_reached_by_the_pillar_that_rises() {
+        let map = MapName::Underground;
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let lake = [2023.75, 4935.75, -48.92];
+        for (item, plate, flag) in [
+            ([2036.5, 4828.7, -24.7], 12011593, 12010593),
+            ([2011.0, 4845.0, -24.7], 12011591, 12010591),
+        ] {
+            let mut up = WorldState::observed();
+            up.flags.extend([12010591, 12010593, 12010594]);
+            assert!(way_told(&mut graphs, map, &up, lake, item).0, "{item:?}");
+            up.flags.remove(&flag);
+            let (ok, says, _) = way_told(&mut graphs, map, &up, lake, item);
+            assert!(!ok, "{item:?}");
+            assert_eq!(says, Some((plate, RUIN_WORDS.into())));
+        }
+    }
+
+    /// The Church District under water: beams float to a corpse on a ledge.
+    /// Once it is drained they are gone, and what lay there is on the floor.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_drowned_districts_beams_are_gone_with_the_water() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let (walls, ledge) = ([5641.75, 4438.25, 473.99], [5632.8, 4493.3, 474.1]);
+        let basin = [5627.75, 4493.25, 459.34];
+        let wet = WorldState::observed();
+        let mut dry = WorldState::observed();
+        dry.flags.insert(21000500);
+        let mut told = |s: &WorldState, a, b| way_told(&mut graphs, MapName::Dlc, s, a, b);
+        assert!(told(&wet, walls, ledge).0);
+        assert!(told(&wet, ledge, walls).0);
+        let (ok, _, way) = told(&dry, walls, ledge);
+        let beams = FLOORS.iter().find(|f| f.gone).unwrap();
+        assert!(!ok || !way.iter().any(|p| beams.holds(p)), "{way:?}");
+        assert!(told(&dry, basin, ledge).0);
+        assert!(!told(&wet, basin, ledge).0);
+        // A plan counts on both: the beams and the drained basin.
+        let raw = graphs.raw(MapName::Dlc, &|_| {}).unwrap();
+        let planner = crate::plan::Planner::new(vec![raw.clone()], graphs.links().to_vec());
+        let all = planner.all(&planner.now(&wet));
+        assert!(all.flags.contains(&21000500));
+        let gate = raw.gates().gates.iter().find(|g| g.id == beams.id);
+        assert!(gate.unwrap().open_in(&all));
+    }
+
+    /// Ledges only Torrent reaches, there and back. Without the whistle the
+    /// way says what is missing.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn torrent_jumps_to_ledges_nobody_can_walk_to() {
+        use MapName::{Overworld, Underground};
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let mut rider = WorldState::observed();
+        rider.count_item(crate::paths::asks::WHISTLE, 1);
+        let root = [6052.25, 6280.75, 160.14];
+        for (map, ground, item, back) in [
+            (
+                Underground,
+                [5223.25, 6455.25, -363.16],
+                [5236.3, 6464.8, -365.6],
+                true,
+            ),
+            (
+                Overworld,
+                [5650.25, 2327.75, 1367.79],
+                [5640.4, 2345.7, 1390.6],
+                true,
+            ),
+            (
+                Overworld,
+                [5670.25, 2307.25, 1366.0],
+                [5675.1, 2309.3, 1383.0],
+                true,
+            ),
+            (Overworld, root, [6056.9, 6317.4, 112.5], false),
+            (Overworld, root, [6025.6, 6327.1, 113.6], false),
+        ] {
+            assert!(
+                way_told(&mut graphs, map, &rider, ground, item).0,
+                "{item:?}"
+            );
+            let walker = WorldState::observed();
+            assert!(
+                !way_told(&mut graphs, map, &walker, ground, item).0,
+                "{item:?}"
+            );
+            assert!(
+                !back || way_told(&mut graphs, map, &rider, item, ground).0,
+                "{item:?}"
+            );
+        }
+    }
+
+    /// The Storehouse's body between the shafts: from the roof of a cage, and
+    /// down again by a jump to the floor beside it.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn a_cages_roof_leads_to_the_body_between_the_shafts() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let (floor, body) = ([5504.75, 4301.75, 808.95], [5534.93, 4309.71, 813.98]);
+        let state = WorldState::observed();
+        for (a, b) in [(floor, body), (body, floor)] {
+            assert!(way_told(&mut graphs, MapName::Dlc, &state, a, b).0, "{a:?}");
+        }
     }
 
     /// The ruins of the Lake of Rot: the calculated network's steps on them
@@ -2943,6 +3425,41 @@ mod tests {
         }
         for t in [PUT_STATUE, TAKE_STATUE] {
             assert!(t.len() <= crate::itemgates::SAYS_MAX, "{t}");
+        }
+    }
+
+    /// A new character is led to the lord of Stormveil through the castle,
+    /// not round it to the door behind him that he keeps locked. Beaten, he
+    /// opens it.
+    #[test]
+    #[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+    fn the_door_behind_stormveils_lord_opens_with_his_death() {
+        let mut graphs = crate::navigate::Graphs::default();
+        graphs.set_dir(Some(std::env::var_os("CODEX_CARIA_PATHS").unwrap().into()));
+        let map = MapName::Overworld;
+        let first_step = [3699.2, 7350.5, 92.0];
+        let secluded_cell = [3141.4, 6496.9, 355.5];
+        let lord = [3095.74, 6462.04, 347.36];
+        let d = DOORWAYS.iter().find(|d| d.gate == 10001540).unwrap();
+        let through = |points: &[Point]| points.windows(2).any(|w| d.crossed(&w[0], &w[1]));
+        let mut state = WorldState::observed();
+        for (from, fog) in [(first_step, 10001850), (secluded_cell, 10001800)] {
+            let (_, says, points) = way_told(&mut graphs, map, &state, from, lord);
+            assert!(!through(&points));
+            assert_eq!(says.map(|s| s.0), Some(fog));
+            state.flags.insert(10000850);
+        }
+        let g = graphs.raw(map, &|_| {}).unwrap();
+        let table = g.gates();
+        let k = table.gates.iter().position(|x| x.id == d.gate).unwrap();
+        let mine: Vec<_> = table.edges.iter().filter(|e| e.2 as usize == k).collect();
+        assert!(!mine.is_empty());
+        let shut = g.with_state(&state).unwrap();
+        state.flags.insert(10000800);
+        let open = g.with_state(&state).unwrap();
+        for &&(a, b, _) in &mine {
+            assert!(!shut.edges(a).contains(&b), "{a} {b}");
+            assert!(open.edges(a).contains(&b), "{a} {b}");
         }
     }
 

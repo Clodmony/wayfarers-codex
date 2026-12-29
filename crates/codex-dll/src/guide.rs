@@ -68,10 +68,6 @@ const MIST_FLOOR_BAND: f32 = 0.6;
 /// through a brow, in a castle's yard as on open land. Keep the
 /// second probe shorter than a storey.
 const WIDE_FLOOR_BAND: f32 = 1.2;
-/// The ground ribbon looks from just above the floor it expects, under
-/// roofs and branches.
-const RIBBON_RAY_UP: f32 = 1.2;
-const RIBBON_RAY_DOWN: f32 = 2.0;
 /// The draw state's depth mode picks the blending too, and the game's two
 /// command buffers hold different ones (a solid one and a blending one). The
 /// guide draws in the one that blends by alpha, and puts the buffer's own back.
@@ -169,14 +165,6 @@ pub struct Guide {
     pub measure: bool,
     pub guide_us: f32,
     pub flow_casts: u32,
-    /// Test builds: the ribbon's length and floor probes in this frame.
-    #[cfg(feature = "ribbon-test")]
-    pub ribbon_m: f32,
-    #[cfg(feature = "ribbon-test")]
-    pub ribbon_casts: u32,
-    /// Test builds: the length last logged with its probes.
-    #[cfg(feature = "ribbon-test")]
-    ribbon_logged: f32,
     pub flow_misses: u32,
     pub flow_spawns: u32,
     /// GUIDE only. Keep the individual runner events with this frame's timing.
@@ -186,16 +174,6 @@ pub struct Guide {
     /// Test runs: the draw state's depth mode as found at our draw, frame by
     /// frame since the phase began.
     pub depth_seen: Vec<u32>,
-    /// The ground ribbon's floor probes kept between frames, and the frame
-    /// offset they belong to.
-    ribbon_floor: guide::ribbon::FloorCache,
-    ribbon_chunk: [f32; 3],
-    /// Test builds: another depth mode for the ribbon alone, and the draw states
-    /// already logged.
-    #[cfg(feature = "ribbon-test")]
-    pub ribbon_mode: Option<u32>,
-    #[cfg(feature = "ribbon-test")]
-    ribbon_states: Vec<[u32; 4]>,
     /// The grace light: which of the game's own ray effects stand along
     /// the way, and the instances themselves, by the trail's slot. Every
     /// instance made is in here until it is given back.
@@ -754,11 +732,6 @@ impl Guide {
         self.flow_misses = 0;
         self.flow_spawns = 0;
         self.flow_trace.clear();
-        #[cfg(feature = "ribbon-test")]
-        {
-            self.ribbon_m = 0.;
-            self.ribbon_casts = 0;
-        }
         self.guide_us = 0.;
         // A failure of the grace light is told to the page (the lock may
         // be busy: tried until it went through).
@@ -1727,11 +1700,7 @@ impl Guide {
         };
         // Action cues apply to every style, including the grace light.
         let shapes = guide::drawn(&target, position.local, &frame.settings, self.grace_works());
-        let ribbon = cfg!(feature = "ground-ribbon")
-            && !dead
-            && self.grace_works()
-            && frame.settings.show_ribbon();
-        if shapes.is_empty() && !ribbon {
+        if shapes.is_empty() {
             return;
         }
         let Some(ez) = (unsafe { RendMan::instance_mut() })
@@ -1764,70 +1733,6 @@ impl Guide {
                 edge2: F32Vector4(c.0 - a.0, c.1 - a.1, c.2 - a.2, 0.0),
             });
         };
-        // Ribbon vertices already have individual floor hits. The flat
-        // chevron adjustment in grounded() would move them off that floor.
-        #[cfg(feature = "ribbon-test")]
-        let mut probes = Vec::new();
-        // Kept probes are frame positions: a new offset makes them stale.
-        if !ribbon || self.ribbon_chunk != chunk {
-            self.ribbon_floor.clear();
-            self.ribbon_chunk = chunk;
-        }
-        let strip = if ribbon && let Some(g) = &ground {
-            let cache = &mut self.ribbon_floor;
-            cache.next_frame();
-            guide::ribbon::triangles(&target, position.local, &frame.settings, |p| {
-                cache.floor(p, |at| {
-                    let hit = g.height_between(at, RIBBON_RAY_UP, RIBBON_RAY_DOWN);
-                    #[cfg(feature = "ribbon-test")]
-                    probes.push((at, hit));
-                    hit
-                })
-            })
-        } else {
-            Vec::new()
-        };
-        #[cfg(feature = "ribbon-test")]
-        {
-            self.ribbon_casts = probes.len() as u32;
-            self.ribbon_m = strip_m(&strip);
-            // Why a short strip ended: its last two rows of probes, each
-            // as x, z, the path's height and the floor found.
-            if ribbon && self.ribbon_m < 19.5 && (self.ribbon_m - self.ribbon_logged).abs() > 0.5 {
-                self.ribbon_logged = self.ribbon_m;
-                let tail: Vec<String> = probes[probes.len().saturating_sub(6)..]
-                    .iter()
-                    .map(|(p, hit)| {
-                        let hit = hit.map_or("-".into(), |h| format!("{h:.2}"));
-                        format!("({:.2},{:.2}) {:.2}/{hit}", p[0], p[2], p[1])
-                    })
-                    .collect();
-                log(&format!(
-                    "ribbon test: {:.2} m, {} probes, player {:.2},{:.2},{:.2}: {}",
-                    self.ribbon_m,
-                    probes.len(),
-                    position.local[0],
-                    position.local[1],
-                    position.local[2],
-                    tail.join(" ")
-                ));
-                // The way ahead: each point as metres along, then height.
-                if let Some((way, _)) = codex_core::grace::way_points(&target, position.local) {
-                    let mut along = 0.;
-                    let mut last = way.first().copied().unwrap_or_default();
-                    let ahead: Vec<String> = way
-                        .iter()
-                        .map(|p| {
-                            along += (p[0] - last[0]).hypot(p[2] - last[2]);
-                            last = *p;
-                            format!("{along:.2}/{:.2}({:.1},{:.1})", p[1], p[0], p[2])
-                        })
-                        .take(14)
-                        .collect();
-                    log(&format!("ribbon test way: {}", ahead.join(" ")));
-                }
-            }
-        }
         for s in shapes
             .into_iter()
             .filter_map(|s| grounded(s, ground.as_ref(), target.path_heights))
@@ -1869,63 +1774,6 @@ impl Guide {
                 }
             }
         }
-        if !strip.is_empty() {
-            // Drawn inside the guide's own blending mode (above).
-            #[cfg(feature = "ribbon-test")]
-            {
-                let mode = self.ribbon_mode.or(self.depth_mode).unwrap_or(BLEND_MODE);
-                self.log_ribbon_state(ez, before, mode);
-                ez.set_depth_mode(mode);
-            }
-            ez.set_fill_mode(EzDrawFillMode::Fill);
-            for s in strip {
-                if let Shape::Triangle { a, b, c, rgba } = s {
-                    self.drawn += 1;
-                    ez.set_color(&color(rgba));
-                    triangle(ez, h(a), h(b), h(c));
-                }
-            }
-        }
         ez.set_depth_mode(before);
     }
-
-    /// Test builds: the draw state the ribbon found, when it changes.
-    #[cfg(feature = "ribbon-test")]
-    fn log_ribbon_state(&mut self, ez: &eldenring::cs::CSEzDraw, found: u32, mode: u32) {
-        let base = &ez.current_buffer().ez_draw_state.base;
-        let at = (base as *const eldenring::cs::FD4EzDrawState).cast::<u8>();
-        // SAFETY: fields of the state inside its own 0xb0 bytes.
-        let word = |o: usize| unsafe { at.add(o).cast::<u32>().read_unaligned() };
-        let state = [found, word(0x2c), word(0x30), mode];
-        if !self.ribbon_states.contains(&state) {
-            self.ribbon_states.push(state);
-            log(&format!(
-                "ribbon test: draw state depth mode {}, +2c {}, +30 {}, ribbon draws with {}, see-through {}",
-                state[0],
-                state[1],
-                state[2],
-                state[3],
-                word(0x34) & 0xff
-            ));
-        }
-    }
-}
-/// Test builds: metres of the ribbon's middle, six triangles a segment:
-/// the first starts at the left edge (a to b), the last two end at the
-/// right one (c of the fifth, c of the sixth).
-#[cfg(feature = "ribbon-test")]
-fn strip_m(strip: &[guide::Shape]) -> f32 {
-    strip
-        .as_chunks::<6>()
-        .0
-        .iter()
-        .map(|p| match (&p[0], &p[4], &p[5]) {
-            (
-                guide::Shape::Triangle { a, b, .. },
-                guide::Shape::Triangle { c, .. },
-                guide::Shape::Triangle { c: d, .. },
-            ) => ((b[0] + c[0] - a[0] - d[0]) * 0.5).hypot((b[2] + c[2] - a[2] - d[2]) * 0.5),
-            _ => 0.,
-        })
-        .sum()
 }

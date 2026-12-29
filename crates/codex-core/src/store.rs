@@ -8,7 +8,9 @@
 //!
 //! Every write goes to a `.tmp` file first and is renamed over the old one,
 //! so a crash never leaves half a file. Files that cannot be read are left
-//! alone and reported on the page.
+//! alone and reported on the page: only a missing file is empty (see
+//! [`crate::kept`]); one that is there but cannot be read is never saved
+//! over and is read again later.
 //!
 //! Positions are map pixels on the map named by `map` (`overworld`,
 //! `underground`, `dlc`; missing means `overworld`): one pixel per metre,
@@ -18,8 +20,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::kept::{Kept, read_kept, read_once};
 
 /// `format` of an exported route file.
 pub const ROUTE_FORMAT: &str = "wayfarers-codex-route";
@@ -1107,8 +1112,12 @@ fn apply_progress(
     Ok(())
 }
 
-/// Writes `bytes` to `path` through a temporary file and a rename.
+/// Writes `bytes` to `path` through a temporary file and a rename. The
+/// bytes are on the disk before the rename, so after a power cut the name
+/// never points to empty content. That takes a few milliseconds: never
+/// call it on the game's frame thread.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    use std::io::Write as _;
     let io = |e: std::io::Error| StoreError::Io(format!("{}: {e}", path.display()));
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;
@@ -1116,8 +1125,25 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    let mut f = std::fs::File::create(&tmp).map_err(io)?;
+    f.write_all(bytes).map_err(io)?;
+    f.sync_all().map_err(io)?;
+    drop(f);
+    #[cfg(test)]
+    SYNCED.with(|n| n.set(n.get() + 1));
+    std::fs::rename(&tmp, path).map_err(io)?;
+    // The rename itself on the disk too (where a folder can be synced).
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the files [`write_atomic`] put on the disk on this thread.
+    pub(crate) static SYNCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether files can be made in `dir` (made if missing): a test file is
@@ -1159,7 +1185,16 @@ pub struct Store {
     /// A later stop of the active route right beside the player, walked
     /// to before the route's next one (route id, waypoint id; not saved).
     detour: Option<Detour>,
+    /// Files that are there but could not be read (name as the page shows
+    /// it, e.g. `markers.json` or `routes/x.json` → the page's sentence):
+    /// never saved over, read again by [`Store::retry_held`].
+    held: BTreeMap<String, String>,
+    /// When [`Store::retry_held`] last tried them.
+    held_tried: Option<Instant>,
 }
+
+/// How often [`Store::retry_held`] tries the held files again.
+const HELD_RETRY: Duration = Duration::from_secs(10);
 
 impl Store {
     /// Reads the data folder. Never fails: unreadable files are reported
@@ -1178,19 +1213,104 @@ impl Store {
             folder_error: writable(dir).err(),
             next_rev: 1,
             detour: None,
+            held: BTreeMap::new(),
+            held_tried: None,
         };
         store.load_routes();
         store.load_markers();
-        if let Ok(text) = std::fs::read_to_string(dir.join("state.json")) {
-            match serde_json::from_str::<StateFile>(&text) {
-                Ok(s) => {
-                    store.active = s.active.filter(|id| store.routes.contains_key(id));
-                    store.finished = s.finished.filter(|id| store.routes.contains_key(id));
-                }
-                Err(e) => store.problems.push(format!("state.json: {e}")),
-            }
+        match read_kept(&dir.join("state.json")) {
+            Kept::Missing => {}
+            Kept::Held(why) => store.hold("state.json", &why),
+            Kept::Read(b) => store.take_state(&b),
         }
         store
+    }
+
+    fn take_state(&mut self, bytes: &[u8]) {
+        match serde_json::from_slice::<StateFile>(bytes) {
+            Ok(s) => {
+                self.active = s.active.filter(|id| self.routes.contains_key(id));
+                self.finished = s.finished.filter(|id| self.routes.contains_key(id));
+            }
+            Err(e) => self.problems.push(format!("state.json: {e}")),
+        }
+    }
+
+    /// Marks the file `name` held: it stays as it is, the page says why.
+    fn hold(&mut self, name: &str, why: &str) {
+        let sentence = crate::kept::held_sentence(name, why);
+        if !self.problems.contains(&sentence) {
+            self.problems.push(sentence.clone());
+        }
+        self.held.insert(name.to_string(), sentence);
+    }
+
+    /// The file `name` can be read again: its sentence goes from the page.
+    fn release(&mut self, name: &str) {
+        if let Some(sentence) = self.held.remove(name) {
+            self.problems.retain(|p| p != &sentence);
+        }
+    }
+
+    /// The error for a change that would save over a held file.
+    fn held_error(&self, name: &str) -> Option<StoreError> {
+        self.held.get(name).map(|s| StoreError::Io(s.clone()))
+    }
+
+    /// Tries the held files again, at most every 10 s (the progress
+    /// thread calls it). True if one could be read and the data changed.
+    pub fn retry_held(&mut self) -> bool {
+        if self.held.is_empty() || self.held_tried.is_some_and(|t| t.elapsed() < HELD_RETRY) {
+            return false;
+        }
+        self.held_tried = Some(Instant::now());
+        self.retry_held_now()
+    }
+
+    /// Tries every held file once. One that can be read again is taken:
+    /// markers and routes as at the start (nothing was added to them
+    /// meanwhile, as changes to them were refused), the active route only
+    /// if none was chosen meanwhile (a choice made since is saved instead).
+    fn retry_held_now(&mut self) -> bool {
+        let mut changed = false;
+        for name in self.held.keys().cloned().collect::<Vec<_>>() {
+            if name == "routes" {
+                if std::fs::read_dir(self.routes_dir())
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                self.release(&name);
+                changed = true;
+                self.load_routes();
+                continue;
+            }
+            let got = read_once(&self.dir.join(&name));
+            if matches!(got, Kept::Held(_)) {
+                continue;
+            }
+            self.release(&name);
+            changed = true;
+            let bytes = match got {
+                Kept::Read(b) => Some(b),
+                _ => None,
+            };
+            if name == "markers.json" {
+                if let Some(b) = bytes {
+                    self.take_markers(&b);
+                }
+            } else if name == "state.json" {
+                if self.active.is_some() || self.finished.is_some() {
+                    self.keep_state();
+                } else if let Some(b) = bytes {
+                    self.take_state(&b);
+                }
+            } else if let Some(b) = bytes {
+                let path = self.dir.join(&name);
+                self.take_route(&path, &name, &b);
+            }
+        }
+        changed
     }
 
     fn routes_dir(&self) -> PathBuf {
@@ -1201,9 +1321,12 @@ impl Store {
         self.routes_dir().join(format!("{id}.json"))
     }
 
+    /// Reads the routes folder; routes already in memory stay as they are.
     fn load_routes(&mut self) {
-        let Ok(entries) = std::fs::read_dir(self.routes_dir()) else {
-            return;
+        let entries = match std::fs::read_dir(self.routes_dir()) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => return self.hold("routes", &e.to_string()),
         };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
@@ -1220,6 +1343,9 @@ impl Store {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if self.routes.contains_key(&id) {
+                continue;
+            }
             if !valid_id(&id) {
                 self.problems.push(format!(
                     "{shown}: the file name may only use letters, digits, - and _"
@@ -1231,23 +1357,38 @@ impl Store {
                     .push(format!("{shown}: more than {MAX_ROUTES} routes"));
                 continue;
             }
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|t| Self::parse_route_file(&t))
-            {
-                Ok(file) => {
-                    let rev = self.take_rev();
-                    self.routes.insert(
-                        id,
-                        StoredRoute {
-                            rev,
-                            file,
-                            chosen: None,
-                        },
-                    );
-                }
-                Err(e) => self.problems.push(format!("{shown}: {e}")),
+            match read_kept(&path) {
+                Kept::Read(b) => self.take_route(&path, &shown, &b),
+                Kept::Held(why) => self.hold(&shown, &why),
+                Kept::Missing => {}
             }
+        }
+    }
+
+    /// Takes the route file `path` (`shown` as the page names it) read as
+    /// `bytes`; a file that does not parse stays where it is, reported (a
+    /// new route never gets its name, see [`Store::new_id`]).
+    fn take_route(&mut self, path: &Path, shown: &str, bytes: &[u8]) {
+        let id = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match std::str::from_utf8(bytes)
+            .map_err(|e| format!("not UTF-8 text ({e})"))
+            .and_then(Self::parse_route_file)
+        {
+            Ok(file) => {
+                let rev = self.take_rev();
+                self.routes.insert(
+                    id,
+                    StoredRoute {
+                        rev,
+                        file,
+                        chosen: None,
+                    },
+                );
+            }
+            Err(e) => self.problems.push(format!("{shown}: {e}")),
         }
     }
 
@@ -1284,11 +1425,19 @@ impl Store {
     }
 
     fn load_markers(&mut self) {
+        match read_kept(&self.dir.join("markers.json")) {
+            Kept::Missing => {}
+            Kept::Held(why) => self.hold("markers.json", &why),
+            Kept::Read(b) => self.take_markers(&b),
+        }
+    }
+
+    /// Takes `markers.json` read as `bytes`. One that does not parse (also
+    /// text in another encoding than UTF-8) is set aside first, as the
+    /// next save would overwrite it.
+    fn take_markers(&mut self, bytes: &[u8]) {
         let path = self.dir.join("markers.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let parsed = serde_json::from_str::<MarkersFile>(&text)
+        let parsed = serde_json::from_slice::<MarkersFile>(bytes)
             .map_err(|e| e.to_string())
             .and_then(|f| {
                 if f.format != MARKERS_FORMAT {
@@ -1512,6 +1661,10 @@ impl Store {
     }
 
     fn save_state(&self, active: Option<&str>, finished: Option<&str>) -> Result<(), StoreError> {
+        if self.held.contains_key("state.json") {
+            // Kept in memory: the file is not saved over (the page says so).
+            return Ok(());
+        }
         let file = StateFile {
             active: active.map(String::from),
             finished: finished.map(String::from),
@@ -2087,6 +2240,14 @@ impl Store {
     }
 
     pub fn add_marker(&mut self, marker: &Marker) -> Result<Marker, StoreError> {
+        // A held markers.json: read it again first, never save over it.
+        if self.held.contains_key("markers.json") {
+            self.held_tried = Some(Instant::now());
+            self.retry_held_now();
+        }
+        if let Some(e) = self.held_error("markers.json") {
+            return Err(e);
+        }
         if self.markers.len() >= MAX_MARKERS {
             return invalid(format!("at most {MAX_MARKERS} markers"));
         }
@@ -3373,6 +3534,147 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("markers.json.unreadable")).unwrap(),
             "garbage"
+        );
+    }
+
+    /// A file that is there but cannot be read (a scanner holds it) is
+    /// never taken for an empty one: nothing is saved over it, the page
+    /// says so, and it is taken when it can be read again.
+    #[test]
+    fn held_files_are_never_saved_over() {
+        let dir = temp_dir("held");
+        let mk = |label: &str| Marker {
+            id: 0,
+            label: label.into(),
+            x: 100.0,
+            y: 200.0,
+            map: MapName::Overworld,
+            color: MarkerColor::Gold,
+            note: String::new(),
+        };
+        let mut s = Store::open(&dir);
+        for l in ["a", "b", "c"] {
+            s.add_marker(&mk(l)).unwrap();
+        }
+        let r = s.create_route(&new_route("kept", vec![])).unwrap();
+        s.set_active(Some(&r.id)).unwrap();
+        let files = ["markers.json", "state.json", "routes/kept.json"];
+        let before: Vec<Vec<u8>> = files
+            .iter()
+            .map(|f| std::fs::read(dir.join(f)).unwrap())
+            .collect();
+        if !files
+            .iter()
+            .all(|f| crate::kept::hold_for_test(&dir.join(f)))
+        {
+            files
+                .iter()
+                .for_each(|f| crate::kept::release_for_test(&dir.join(f)));
+            eprintln!("skipped: files cannot be made unreadable here");
+            return;
+        }
+        let mut s = Store::open(&dir);
+        let v = s.view();
+        assert!(v.markers.is_empty() && v.routes.is_empty() && v.active.is_none());
+        assert_eq!(v.problems.len(), 3, "{:?}", v.problems);
+        assert!(
+            v.problems
+                .iter()
+                .all(|p| p.contains("nothing is saved over it"))
+        );
+        // A new marker would save over the held file: refused, with why.
+        let e = s.add_marker(&mk("d")).unwrap_err();
+        assert!(
+            e.to_string().contains("markers.json could not be read"),
+            "{e}"
+        );
+        // A new route never takes the held file's name; choosing it as the
+        // active one is kept in memory only.
+        let other = s.create_route(&new_route("kept", vec![])).unwrap();
+        assert_eq!(other.id, "kept-2");
+        s.set_active(Some(&other.id)).unwrap();
+        assert!(!s.retry_held_now(), "still held");
+        files
+            .iter()
+            .for_each(|f| crate::kept::release_for_test(&dir.join(f)));
+        for (f, b) in files.iter().zip(&before) {
+            assert_eq!(
+                &std::fs::read(dir.join(f)).unwrap(),
+                b,
+                "{f} was saved over"
+            );
+        }
+        // Readable again: taken, the sentences go, the choice made
+        // meanwhile is saved.
+        assert!(s.retry_held_now());
+        let v = s.view();
+        assert_eq!(v.markers.len(), 3);
+        assert_eq!(v.routes.len(), 2);
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+        assert_eq!(v.active.as_deref(), Some("kept-2"));
+        s.add_marker(&mk("d")).unwrap();
+        let again = Store::open(&dir).view();
+        assert_eq!(again.markers.len(), 4);
+        assert_eq!(again.active.as_deref(), Some("kept-2"));
+    }
+
+    /// Every save is on the disk before its rename (a power cut never
+    /// leaves an empty file). How long that takes here is printed (run
+    /// with --nocapture).
+    #[test]
+    fn saves_are_on_the_disk_before_the_rename() {
+        let dir = temp_dir("synced");
+        let mut s = Store::open(&dir);
+        let before = SYNCED.with(|n| n.get());
+        s.add_marker(&Marker {
+            id: 0,
+            label: "m".into(),
+            x: 1.0,
+            y: 2.0,
+            map: MapName::Overworld,
+            color: MarkerColor::Gold,
+            note: String::new(),
+        })
+        .unwrap();
+        assert_eq!(SYNCED.with(|n| n.get()), before + 1);
+        for kib in [4, 256] {
+            let bytes = vec![b'x'; kib * 1024];
+            let t = Instant::now();
+            for i in 0..10 {
+                write_atomic(&dir.join(format!("big{i}.json")), &bytes).unwrap();
+            }
+            let each = t.elapsed() / 10;
+            eprintln!("a save of {kib} KiB, put on the disk: {each:?}");
+            assert!(each < Duration::from_secs(2), "{each:?}");
+        }
+    }
+
+    /// A markers.json saved by hand in an old encoding ("é" as one byte)
+    /// is set aside as broken JSON is, never overwritten.
+    #[test]
+    fn markers_in_another_encoding_are_set_aside() {
+        let dir = temp_dir("latin1");
+        let bytes = b"{\"format\":\"wayfarers-codex-markers\",\"version\":1,\"markers\":[{\"id\":1,\"label\":\"caf\xe9\",\"x\":1,\"y\":2}]}";
+        std::fs::write(dir.join("markers.json"), bytes).unwrap();
+        let mut s = Store::open(&dir);
+        assert_eq!(s.view().problems.len(), 1, "{:?}", s.view().problems);
+        assert_eq!(
+            std::fs::read(dir.join("markers.json.unreadable")).unwrap(),
+            bytes
+        );
+        s.add_marker(&Marker {
+            id: 0,
+            label: "new".into(),
+            x: 1.0,
+            y: 2.0,
+            map: MapName::Overworld,
+            color: MarkerColor::Gold,
+            note: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("markers.json.unreadable")).unwrap(),
+            bytes
         );
     }
 

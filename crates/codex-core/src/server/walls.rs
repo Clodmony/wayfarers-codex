@@ -209,10 +209,14 @@ impl Hub {
         self.clear_world_paths();
         let saved = g.walls.save();
         self.log(&format!(
-            "walking wall: {:?} {}, manual={}, saved={saved}",
+            "walking wall: {:?} {}, manual={}, saved={saved}{}",
             wall.link,
             if closing { "closed" } else { "reopened" },
-            wall.manual
+            wall.manual,
+            g.walls
+                .problem()
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default()
         ));
         saved
     }
@@ -360,11 +364,12 @@ pub(super) fn handle(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::i
                     .push((w.link, Instant::now() + Duration::from_secs(30)));
             }
             let saved = hub.wall_changed(&mut g, w, closing);
+            let problem = g.walls.problem().map(String::from);
             drop(g);
             respond_json(
                 stream,
                 "200 OK",
-                &serde_json::json!({"wall":w,"saved":saved}),
+                &serde_json::json!({"wall":w,"saved":saved,"problem":problem}),
             )
         }
         _ => respond(

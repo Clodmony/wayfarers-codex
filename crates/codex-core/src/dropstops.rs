@@ -623,8 +623,21 @@ mod tests {
             if RIDDEN.contains(&at) {
                 assert_eq!(to, None, "{at:?}");
                 ridden.push((map, at, drop, here));
-            } else if !to.is_some_and(near) {
-                lost.push(at);
+            } else if let Some(to) = to {
+                if !near(to) {
+                    lost.push(at);
+                }
+            } else {
+                // To the spot itself: that way ends on the ground below it.
+                let way = world.find(map, grace, true, map, [at[0], at[1]], Some(at[2]));
+                let end = way.ok().and_then(|w| {
+                    let last = w.parts.last().filter(|p| !p.ends_short && !w.no_way_in)?;
+                    last.points.last().copied()
+                });
+                println!("{at:?}: the way to the spot ends at {end:?}");
+                if !end.is_some_and(near) {
+                    lost.push(at);
+                }
             }
         }
         // Who has no whistle is led to the ground near it as before.

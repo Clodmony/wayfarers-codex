@@ -164,13 +164,6 @@
     }
   }
 
-  async function fetchFound() {
-    try {
-      const picked = await fetch("/api/items/picked", { cache: "no-store" }).then((r) => r.json());
-      if (picked.known) onPicked({ all: picked.flags });
-    } catch { /* the event stream brings it */ }
-  }
-
   function onPicked(msg) {
     if (msg.all) places.found = new Set(msg.all);
     for (const f of msg.add || []) places.found.add(f);
@@ -640,10 +633,9 @@
   hooks.shown.push(redraw);
   hooks.items.push(() => { polls = 0; fetchPlaces(); });
   hooks.picked.push(onPicked);
-  hooks.open.push(() => { polls = 0; fetchPlaces(); fetchFound(); });
+  hooks.open.push(() => { polls = 0; fetchPlaces(); });
   if (options.get("tab") === "places") showTab("places");
   fetchPlaces();
-  fetchFound();
 
   // For the page test.
   // A waypoint on a place (its Go here or Add to route) opens the place;

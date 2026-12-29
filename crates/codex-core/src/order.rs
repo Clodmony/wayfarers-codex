@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coords::MapName;
 use crate::navigate::{Here, OFF_FLOOR_M, dungeon_of_target};
+use crate::paths::beyond::{leaves, together};
 use crate::paths::spread::{Arrival, Closed, Dead, Enough, SpreadScratch};
 use crate::paths::{Goal, Graph, NoPath, OBSTRUCTION_COST_M, Point, Reach, Scratch, World};
 use crate::ways::{Gate, WorldState};
@@ -70,7 +71,7 @@ const LIMIT_EXTRA_M: f32 = 500.0;
 /// The searches of a table run on at most this many threads.
 const MAX_THREADS: usize = 8;
 /// A way a beaten boss opens replaces the one known before only when it
-/// is this much shorter (metres).
+/// is this much cheaper (metres, and what its bad steps add to them).
 const OPENED_WORTH_M: f32 = 10.0;
 /// What each shut gate counts on the walk to a stop nothing on the route
 /// opens (metres): more than a dungeon is long, so the walk told is the
@@ -712,7 +713,15 @@ impl Plan<'_> {
 fn sources_of(from: Option<Here>, stops: &[Stop]) -> Vec<(MapName, Point, bool)> {
     from.iter()
         .map(|h| (h.map, h.at, h.have_height))
-        .chain(stops.iter().map(|s| (s.map, s.point(), s.h.is_some())))
+        .chain(stops.iter().map(|s| {
+            // Out of a place without ground: from its gate on.
+            let at = if s.h.is_some() {
+                leaves(s.map, s.point())
+            } else {
+                s.point()
+            };
+            (s.map, at, s.h.is_some())
+        }))
         .collect()
 }
 
@@ -779,6 +788,7 @@ fn table_filled(
     if let Some(fill) = fill {
         fill_legs(&mut t, &sources, stops, fill);
     }
+    side_by_side(&mut t, &graphs, stops);
     if !warps.graces.is_empty() {
         let worlds = (world, fill);
         let made = warp_table(&mut t, &mut graphs, graph, worlds, stops, warps);
@@ -786,6 +796,50 @@ fn table_filled(
     }
     t.millis = started.elapsed().as_secs_f32() * 1000.0;
     t
+}
+
+/// Whether the player stands in the very area without ground `stop` lies in:
+/// no travel to the gate they came by.
+pub(crate) fn in_there(here: Option<Here>, stop: &Stop) -> bool {
+    stop.h.is_some()
+        && here.is_some_and(|h| h.map == stop.map && together(h.map, &h.at, &stop.point()))
+}
+
+/// The gate `stop` stands for, when `state` keeps the player out of it.
+fn shut_gate<'a>(world: &'a World, stop: &Stop, state: &WorldState) -> Option<&'a Gate> {
+    let g = world.graph_at(stop.map)?;
+    let b = g.beyond_at([stop.x, stop.y], stop.h)?;
+    (!b.passes(state)).then(|| b.gate())
+}
+
+/// Two stops in one area without ground ([`crate::paths::beyond`]).
+fn beside(a: &Stop, b: &Stop) -> bool {
+    a.map == b.map && a.h.is_some() && b.h.is_some() && together(a.map, &a.point(), &b.point())
+}
+
+/// What a metre between two such stops counts for the order.
+const IN_THERE: f32 = 0.01;
+
+/// The legs between stops in one area without ground: no walk is known there,
+/// and both stand for the same gate. The straight line keeps them in a
+/// sensible order. It counts next to nothing: out by the gate and in again
+/// for the next one is never shorter.
+fn side_by_side(t: &mut Table, graphs: &HashMap<MapName, Option<Arc<Graph>>>, stops: &[Stop]) {
+    let k = usize::from(t.has_start);
+    for (i, a) in stops.iter().enumerate() {
+        let graph = graphs.get(&a.map).and_then(Option::as_ref);
+        if !graph.is_some_and(|g| g.beyond_at([a.x, a.y], a.h).is_some()) {
+            continue;
+        }
+        for (j, b) in stops.iter().enumerate() {
+            if i != j && beside(a, b) {
+                let pair = (k + i) * t.n + k + j;
+                let m = crate::paths::dist3(&a.point(), &b.point());
+                (t.d[pair], t.policy[pair], t.how[pair]) = (Some(m), m * IN_THERE, How::Walk);
+                (t.unchecked[pair], t.no_way_in[pair]) = (false, false);
+            }
+        }
+    }
 }
 
 /// The shortest walk from a lit grace to one stop, for the guide.
@@ -797,49 +851,6 @@ pub(crate) struct GraceWalk {
     /// What the walk counts beyond its metres for uncertain or harmful
     /// places on it.
     pub risk_m: f32,
-}
-
-/// One waypoint for the guide: the lit grace Best order would travel to,
-/// by the same directed, bounded searches and floor checks. Keep only
-/// completed walks. No walk is shorter than the straight line, so graces
-/// farther off than the best walk found need no search.
-pub(crate) fn nearest_walk(
-    graph: &Graph,
-    stop: &Stop,
-    graces: &[crate::guide::Grace],
-) -> Option<GraceWalk> {
-    let mut near: Vec<_> = graces
-        .iter()
-        .filter(|g| g.discovered && g.map == stop.map)
-        .map(|g| ((g.x - stop.x).hypot(g.y - stop.y), g))
-        .collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut scratch = Scratch::default();
-    let mut best: Option<GraceWalk> = None;
-    for (straight, g) in near.into_iter().take(WARP_NEAREST) {
-        if best.is_some_and(|b| straight >= b.m + b.risk_m) {
-            break;
-        }
-        let row = row_on_map(
-            graph,
-            [g.x, g.y, g.h.unwrap_or_default()],
-            g.h.is_some(),
-            std::slice::from_ref(stop),
-            &[0],
-            &mut scratch,
-        );
-        if let Ok(row) = row
-            && let Some((_, Some(reach), How::Walk)) = row.first()
-            && best.is_none_or(|b| reach.cost_m < b.m + b.risk_m)
-        {
-            best = Some(GraceWalk {
-                grace: g.id,
-                m: reach.m,
-                risk_m: (reach.cost_m - reach.m).max(0.),
-            });
-        }
-    }
-    best
 }
 
 /// The travel to one waypoint as the player can make the way there now:
@@ -894,7 +905,7 @@ pub(crate) fn from_graces(
             m: a.m,
             risk_m: (a.cost_m - a.m).max(0.),
         },
-        shut: !a.gates.is_empty(),
+        shut: !a.gates.is_empty() || shut_gate(&world, stop, now).is_some(),
         here,
     })
 }
@@ -1137,6 +1148,39 @@ fn search_rows(
 /// places it finds out of reach need no search from the ground it saw.
 #[allow(clippy::too_many_arguments)]
 fn spread_rows(
+    world: &World,
+    sources: &[(MapName, Point, bool)],
+    stops: &[Stop],
+    k: usize,
+    rows: &[(usize, Vec<usize>)],
+    base: Option<&WorldState>,
+    live: Option<&WorldState>,
+    toll_m: f32,
+) -> (Vec<Vec<Option<Arrival>>>, usize) {
+    let (mut found, runs) = spread_to_ends(world, sources, stops, k, rows, base, live, toll_m);
+    // A way to a place without ground ends at its gate, so that gate is no
+    // step of it: one shut in `base` is told here.
+    for ((a, goals), row) in rows.iter().zip(&mut found) {
+        for (&b, arrival) in goals.iter().zip(row) {
+            let s = &stops[b - k];
+            // Both in there: see [`side_by_side`].
+            if *a >= k && beside(&stops[a - k], s) {
+                *arrival = None;
+                continue;
+            }
+            if let Some(base) = base
+                && let Some(a) = arrival
+                && let Some(g) = shut_gate(world, s, base)
+            {
+                a.gates.push(g.clone());
+            }
+        }
+    }
+    (found, runs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spread_to_ends(
     world: &World,
     sources: &[(MapName, Point, bool)],
     stops: &[Stop],
@@ -1531,12 +1575,10 @@ fn open_ways(t: &mut Table, sources: &[(MapName, Point, bool)], stops: &[Stop], 
                     continue;
                 };
                 let all = |_: usize| true;
-                let before = t
-                    .get(*a, b)
-                    .into_iter()
-                    .chain(t.opened.best(*a, b, &all).map(|x| x.m))
-                    .fold(f32::INFINITY, f32::min);
-                if r.m + OPENED_WORTH_M < before {
+                let before = (t.opened.best(*a, b, &all))
+                    .map_or(f64::INFINITY, |x| f64::from(x.cost))
+                    .min(t.walk_cost(*a, b));
+                if f64::from(r.cost_m + OPENED_WORTH_M) < before {
                     t.opened.alts.entry((*a, b)).or_default().push(Alt {
                         m: r.m,
                         cost: r.cost_m,
@@ -2736,7 +2778,10 @@ pub fn insert_with(
 }
 
 /// [`insert`] on a table made already: the route's stops are 0..len,
-/// the new one is stop `len`.
+/// the new one is stop `len`. The legs cost as in [`order_table`]'s walk
+/// (the walk or the travel, whichever the solver finds cheaper; travel
+/// counted as [`WARP_M`]), the route's graces lit and its boss stops beaten
+/// from their stop on, including later legs.
 pub fn insert_table(t: &Table, len: usize, keep_first: usize) -> Inserted {
     let k = usize::from(t.has_start);
     let new = k + len;
@@ -2759,82 +2804,6 @@ pub fn insert_table(t: &Table, len: usize, keep_first: usize) -> Inserted {
             ..none("")
         };
     }
-    // Nothing known from or to the new point: the graph is missing, or no
-    // walk reaches it.
-    let known_new =
-        (0..t.n).any(|a| a != new && (t.get(a, new).is_some() || t.get(new, a).is_some()));
-    if t.warp.is_some() {
-        return insert_travel(t, len, keep_first, known_new, none);
-    }
-    if !known_new {
-        let why = if t.unconfirmed(new) {
-            "budget"
-        } else {
-            "unreachable"
-        };
-        return none(t.row_reason[new].unwrap_or(why));
-    }
-    let prev = |p: usize| -> Option<usize> {
-        if p == 0 {
-            t.has_start.then_some(0)
-        } else {
-            Some(k + p - 1)
-        }
-    };
-    let at_end = t.get(k + len - 1, new);
-    let mut best: Option<(f64, usize)> = None;
-    for p in keep_first.min(len)..=len {
-        let a = prev(p);
-        let b = (p < len).then_some(k + p);
-        let into = match a {
-            Some(a) => t.get(a, new).map(f64::from),
-            None => Some(0.0),
-        };
-        let on = match b {
-            Some(b) => t.get(new, b).map(f64::from),
-            None => Some(0.0),
-        };
-        let (Some(into), Some(on)) = (into, on) else {
-            continue;
-        };
-        let was = match (a, b) {
-            (Some(a), Some(b)) => t.get(a, b).map_or(0.0, f64::from),
-            _ => 0.0,
-        };
-        let added = into + on - was;
-        if best.is_none_or(|(m, _)| added < m + SAME_SLOT_M) {
-            best = Some((added, p));
-        }
-    }
-    match best {
-        Some((m, p)) => Inserted {
-            at: Some(p),
-            added_m: Some(m.max(0.0) as f32),
-            at_end_m: at_end,
-            reason: None,
-            from,
-            millis: 0.0,
-            travel_in: None,
-            travel_on: None,
-            travel_later: Vec::new(),
-        },
-        None => none("unreachable"),
-    }
-}
-
-/// [`insert_table`] when the table has travel: the legs cost as in
-/// [`order_table`]'s walk (the walk or the travel, whichever the solver
-/// finds cheaper; travel counted as [`WARP_M`]), the route's graces lit
-/// and its boss stops beaten from their stop on, including later legs.
-fn insert_travel(
-    t: &Table,
-    len: usize,
-    keep_first: usize,
-    known_new: bool,
-    none: impl Fn(&'static str) -> Inserted,
-) -> Inserted {
-    let k = usize::from(t.has_start);
-    let new = k + len;
     // Where each node stands, the new one between slots `p - 1` and `p`:
     // twice the route position, the new stop's odd.
     let rank = |p: usize, x: usize| -> usize {
@@ -2845,10 +2814,15 @@ fn insert_travel(
         }
     };
     let leg = |p: usize, a: usize, b: usize| t.leg(a, b, &|x| rank(p, x) <= rank(p, a));
-    // A travel to it from anywhere, the route's graces all lit, counts
-    // (a travel out of it does not: nothing would reach it).
-    let known_new =
-        known_new || (0..t.n).any(|a| a != new && t.warp_leg(a, new, &|_| true).is_some());
+    // Nothing known from or to the new point: the graph is missing, or no
+    // walk reaches it. A travel to it from anywhere, the route's graces all
+    // lit, counts (a travel out of it does not: nothing would reach it).
+    let known_new = (0..t.n).any(|a| {
+        a != new
+            && (t.get(a, new).is_some()
+                || t.get(new, a).is_some()
+                || t.warp_leg(a, new, &|_| true).is_some())
+    });
     if !known_new {
         let why = if t.unconfirmed(new) {
             "budget"
@@ -2928,7 +2902,7 @@ fn insert_travel(
             added_m: Some(m.max(0.0) as f32),
             at_end_m: at_end,
             reason: None,
-            from: if t.has_start { "player" } else { "none" },
+            from,
             millis: 0.0,
             travel_in,
             travel_on,
@@ -3521,6 +3495,63 @@ mod tests {
     }
 
     /// Stage 71: more than 64 bosses open something; the last counts too.
+    /// The way behind a beaten boss is taken for its price: a little longer
+    /// than the leap known before, but a clean walk.
+    #[test]
+    fn a_boss_opens_a_clean_way_beside_a_bad_step() {
+        use crate::plan::{BossStops, Planner};
+        use crate::ways::{GateKind, GateTable};
+        let map = MapName::Overworld;
+        let mut g = GraphBuilder::default();
+        // The boss at 100, the goal at 200; round by y = 100 stands the fog.
+        for [x, y] in [[0., 0.], [100., 0.], [200., 0.], [100., 100.], [200., 100.]] {
+            g.add_node([x, y, 0.]);
+        }
+        for (a, b) in [(0, 1), (1, 2), (1, 3), (3, 4), (4, 2)] {
+            g.add_two_way(a, b);
+        }
+        let fog = Gate {
+            flags: vec![500],
+            boss: Some([100., 0., 0.]),
+            ..Gate::transition(GateKind::Boss, 1, [150., 100., 0.], "test".into())
+        };
+        g.set_gates(GateTable {
+            gates: vec![fog],
+            edges: vec![(3, 4, 0), (4, 3, 0)],
+            nodes: vec![],
+        });
+        let mut raw = g.finish(map);
+        raw.set_leaps(&[(1, 2, 5000.), (2, 1, 5000.)]);
+        let planner = Planner::new(vec![Arc::new(raw)], vec![]);
+        let now = planner.now(&WorldState::observed());
+        let stops = [stop(100., 0., 0.), stop(200., 0., 0.)];
+        let bosses = [BossStops {
+            map,
+            at: [100., 0., 0.],
+            stops: vec![0],
+        }];
+        let world_in = |s: &WorldState| Some(planner.world_in(s));
+        let plan = Plan {
+            world_in: &world_in,
+            live: now.clone(),
+            now: now.clone(),
+            all: planner.all(&now),
+            unlocks: planner.unlocks(&now, &bosses, &[]),
+        };
+        let world = planner.world_in(&now);
+        let t = table_planned(
+            &mut |m| world.graph_shared(m),
+            Some(&*world),
+            Some(here(0., 0., 0.)),
+            &stops,
+            &Warps::default(),
+            Some(&plan),
+        );
+        let o = order_table(&t, &stops, 0, far());
+        assert_eq!(o.order, [0, 1]);
+        assert_eq!(o.steps[1].m, Some(300.));
+    }
+
     #[test]
     fn a_route_may_have_any_number_of_unlocks() {
         use crate::paths::{GraphBuilder, Link};
@@ -4643,18 +4674,36 @@ mod tests {
         );
     }
 
+    /// The time `f` has a processor for, where the system tells it (Linux);
+    /// else what the clock says.
+    fn worked<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let had = || {
+            let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+            let ns = s.split_whitespace().next()?.parse().ok()?;
+            (ns > 0).then(|| Duration::from_nanos(ns))
+        };
+        let (clock, before) = (Instant::now(), had());
+        let out = f();
+        let took = match (before, had()) {
+            (Some(a), Some(b)) => b - a,
+            _ => clock.elapsed(),
+        };
+        (out, took)
+    }
+
     #[test]
     fn a_large_travel_set_is_ordered_within_the_budget() {
         let (t, stops) = warp_set(11);
-        let started = Instant::now();
-        let o = order_table(&t, &stops, 0, SOLVE_BUDGET);
-        let took = started.elapsed();
-        let most = if cfg!(debug_assertions) {
-            SOLVE_BUDGET + Duration::from_millis(1500)
-        } else {
-            SOLVE_BUDGET
-        };
-        assert!(took < most, "took {took:?}");
+        // Where it does not end by itself, the budget ends it.
+        let (o, took) = worked(|| order_table(&t, &stops, 0, SOLVE_BUDGET));
+        let late = Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 300 });
+        assert!(took < SOLVE_BUDGET + late, "took {took:?}");
+        // All of its work, which no budget cuts off: 2.3 to 3.7 s, measured on
+        // a busy computer, alone and with four tests to a core.
+        if !cfg!(debug_assertions) {
+            let (_, all) = worked(|| order_table(&t, &stops, 0, SOLVE_BUDGET * 100));
+            assert!(all < Duration::from_secs(6), "all of it took {all:?}");
+        }
         assert_eq!(o.order.len(), stops.len());
         // A route-lit grace is never used before its stop is reached.
         let w = t.warp.as_ref().unwrap();
@@ -4719,6 +4768,28 @@ mod tests {
         assert!(!json.contains("travel"), "{json}");
     }
 
+    /// Without travel too a new stop goes where it is cheapest: at the end,
+    /// 300 m clean, not between two stops over a step priced 330.
+    #[test]
+    fn insert_keeps_off_a_bad_step_without_travel() {
+        // The player, stops A and B, and the new one 1 m beside A.
+        let d = [
+            [0., 10., 50., 40.],
+            [10., 0., 40., 1.],
+            [50., 40., 0., 300.],
+            [40., 1., 41., 0.],
+        ];
+        let flat: Vec<Vec<Option<f32>>> = d.iter().map(|r| r.map(Some).to_vec()).collect();
+        let mut t = mtable(&flat, true, None);
+        assert_eq!(insert_table(&t, 2, 0).at, Some(1));
+        // Every way on or off the slots before B now has the bad step.
+        for pair in [3, 7] {
+            t.policy[pair] += 330.;
+        }
+        let i = insert_table(&t, 2, 0);
+        assert_eq!((i.at, i.added_m), (Some(2), Some(300.)));
+    }
+
     #[test]
     fn insert_counts_later_travel_from_a_new_grace_or_boss() {
         // Walk 0-A-B = 100 + 500. C costs 100 extra before A, just
@@ -4774,9 +4845,9 @@ mod tests {
     }
 
     #[test]
-    fn the_guide_looks_past_near_graces_without_a_walk() {
+    fn best_order_looks_past_near_graces_without_a_walk() {
         // Six graces nearer in a line stand on ledges no walk leaves; the
-        // seventh has one. Nothing past the walk found needs a search.
+        // seventh has one.
         let grace = |id: u32, x: f32, y: f32, discovered| crate::guide::Grace {
             id,
             map: MapName::Overworld,
@@ -4804,15 +4875,6 @@ mod tests {
         }
         let g = b.finish(MapName::Overworld);
         let s = stop(1000., 1000., 0.);
-        assert_eq!(
-            nearest_walk(&g, &s, &graces),
-            Some(GraceWalk {
-                grace: 10,
-                m: 200.,
-                risk_m: 0.
-            })
-        );
-        // Best order travels to the same one.
         let warps = Warps {
             graces: graces
                 .iter()

@@ -74,6 +74,10 @@ fn costs() -> Costs {
     all
 }
 
+fn square(p: &Point) -> [i32; 2] {
+    [p[0], p[1]].map(|v| (v / SQUARE_M).floor() as i32)
+}
+
 /// What is said at an edge the body only gets over at a walk.
 const SLOW: &str = "Walk slowly over the edge here.";
 
@@ -126,7 +130,7 @@ fn data(map: MapName) -> Option<Result<std::borrow::Cow<'static, [u8]>, &'static
 
 /// How a leg is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Walk,
     /// Over an edge at a walk, not at a run.
     Slow,
@@ -153,7 +157,7 @@ pub(super) struct Leg {
 
 /// What a step asks of the player besides going on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Pace {
+pub(super) enum Pace {
     #[default]
     Any,
     /// The body gets over with a small hop.
@@ -397,7 +401,7 @@ fn numbers_of(mut body: Vec<u8>) -> Option<Table> {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Exact {
     /// Its points: first and one past the last.
-    points: [u32; 2],
+    pub(super) points: [u32; 2],
     /// What is said at a leg through a thing, by number in `words`.
     through: HashMap<(u32, u32), u32>,
     words: Vec<String>,
@@ -455,9 +459,17 @@ impl Graph {
     }
 
     /// What to say at a judged leg that leads through something.
-    /// Where a way to a place ends: at its marker, or where the table says
-    /// the player can stand for it.
+    /// Where a way to a place ends: at its marker, or where the player can
+    /// stand for it, or at the gate to it ([`super::beyond`]).
     pub(super) fn end_of(&self, to: [f32; 2], h: Option<f32>) -> ([f32; 2], Option<f32>) {
+        match self.beyond_end(to, h) {
+            Some([x, y, up]) => ([x, y], Some(up)),
+            None => self.marker_end(to, h),
+        }
+    }
+
+    /// Where the table says the player can stand for a marker.
+    pub(super) fn marker_end(&self, to: [f32; 2], h: Option<f32>) -> ([f32; 2], Option<f32>) {
         let Some(z) = h else { return (to, h) };
         let same =
             |p: &Point| super::dist2(p, &[to[0], to[1], z]) < PLACE_M && (p[2] - z).abs() < PLACE_M;
@@ -523,6 +535,40 @@ impl Graph {
         }))
     }
 
+    /// The ground of the land with the calculated network in, the small
+    /// dungeons' left out, without putting it in: all a share of the land is
+    /// counted on. `None` where the old network stays.
+    pub fn land_in_use(&self) -> Option<Vec<Point>> {
+        let data = data(self.map).filter(|_| enabled())?.ok()?;
+        let table = read(&data, self.ground_digest).ok()?;
+        Some(self.land_with(&table, super::world_mesh::in_use(self.map).as_ref()))
+    }
+
+    /// `before`: the network that takes the file's place between this one's
+    /// squares, the sea floor there above all.
+    fn land_with(&self, t: &Table, before: Option<&super::world_mesh::Table>) -> Vec<Point> {
+        let mut inside = Vec::new();
+        for g in &t.groups {
+            // The land has no name, a city's other state one with an "@".
+            let small = g.dungeon.starts_with('m');
+            inside.resize(inside.len() + g.points as usize, small);
+        }
+        let own = &t.points[..t.points.len() - t.outer];
+        let new = (own.iter().enumerate()).filter(|(i, _)| inside.get(*i) != Some(&true));
+        let stays = |n: u32, p: &Point| {
+            !self.is_inside(n) && !self.edges(n).is_empty() && before.is_none_or(|b| !b.inner(*p))
+        };
+        let between = before.into_iter().flat_map(|b| b.points.iter());
+        (self.pos.iter().enumerate())
+            .filter(|(n, p)| stays(*n as u32, p))
+            .map(|(_, p)| p)
+            .chain(between)
+            .filter(|p| !t.squares.contains(&square(p)))
+            .chain(new.map(|(_, p)| p))
+            .copied()
+            .collect()
+    }
+
     /// The gates that stand on a link, by their number in the table.
     fn gates_with_steps(&self) -> std::collections::BTreeSet<u16> {
         self.gates.edges.iter().map(|e| e.2).collect()
@@ -563,7 +609,6 @@ impl Graph {
     fn replace(&mut self, t: Table) -> Replaced {
         let mut said = Replaced::default();
         let old = self.pos.len();
-        let square = |p: &Point| [p[0], p[1]].map(|v| (v / SQUARE_M).floor() as i32);
         let mut gone: Vec<bool> = (self.pos.iter())
             .map(|p| t.squares.contains(&square(p)))
             .collect();
@@ -879,6 +924,21 @@ pub(super) mod tests {
     use super::*;
     use crate::ways::{Gate, GateKind, WorldState};
 
+    pub(in crate::paths) use super::{Kind, Pace};
+
+    /// The steps of a map's table: from, to, how it is gone.
+    pub(in crate::paths) fn steps_of(map: MapName) -> Vec<(Point, Point, Kind, Pace)> {
+        let bytes = data(map).unwrap().unwrap();
+        let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+        let t = read(&bytes, Some(made_for)).unwrap();
+        let at = |n: u32| t.points[n as usize];
+        let mut steps = Vec::with_capacity(t.legs.count);
+        (t.legs).each(t.points.len(), |l| {
+            steps.push((at(l.from), at(l.to), l.kind, l.pace))
+        });
+        steps
+    }
+
     /// Old points: 0 to 3 in a row along x across the edge of square 1/0
     /// (x 256 to 512), 4 a dungeon's.
     fn old() -> Graph {
@@ -1161,6 +1221,31 @@ pub(super) mod tests {
 
     /// The table gives no fall for an edge gone over slowly or at a run.
     #[test]
+    fn the_land_in_use_is_the_tables_ground_without_the_small_dungeons() {
+        let mut g = old();
+        g.set_inside(vec![[4, 5]]);
+        let points = [300., 310., 320.].map(|x| [x, 10., 5.]).to_vec();
+        let mut t = two_state_table(points, walk_legs(3));
+        // The old ground outside the square, and the table's in it.
+        let land = |t: &Table| {
+            g.land_with(t, None)
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(land(&t), [240., 250., 300., 310., 320.]);
+        for (name, last) in [("m30_00", 310.), ("@11050000", 320.)] {
+            t.groups[0].points = 2;
+            t.groups.truncate(1);
+            t.groups.push(Group {
+                dungeon: name.into(),
+                points: 1,
+            });
+            assert_eq!(land(&t).last(), Some(&last), "{name}");
+        }
+    }
+
+    #[test]
     fn a_slow_step_over_an_edge_says_how_deep_it_falls() {
         let at = |x: f32, h: f32| [x, 10., h];
         let points = vec![
@@ -1302,6 +1387,204 @@ pub(super) mod tests {
         assert!(go(&g, -12.).ends_short);
     }
 
+    /// The second Nameless White Mask stands under the ground until he
+    /// invades: the way leads to where he appears.
+    #[test]
+    fn a_way_to_an_invader_ends_where_he_appears() {
+        let bytes = data(MapName::Underground).unwrap().unwrap();
+        let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+        let t = read(&bytes, Some(made_for)).unwrap();
+        let (marker, appears) = ([5886.5, 6826.2, -252.1], [5853.3, 6909.7, -251.7]);
+        let end = t
+            .ends
+            .iter()
+            .find(|e| super::super::dist3(&e[0], &marker) < 0.1);
+        let [_, end] = end.expect("no end");
+        assert!(super::super::dist3(end, &appears) < 5.0, "{end:?}");
+    }
+
+    /// Scarabs under a bridge or in a tree and hands on a ceiling: the marker
+    /// hangs over the ground their loot falls to.
+    #[test]
+    fn ways_to_what_hangs_end_on_the_ground_below() {
+        for (map, marker) in [
+            (MapName::Overworld, [2090.0, 5241.5, 249.3]),
+            (MapName::Overworld, [6237.9, 2438.5, 1704.0]),
+            (MapName::Overworld, [1925.6, 3755.0, 327.7]),
+            (MapName::Dlc, [5804.8, 5032.6, 426.8]),
+        ] {
+            let bytes = data(map).unwrap().unwrap();
+            let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+            let t = read(&bytes, Some(made_for)).unwrap();
+            let near = |p: &Point| super::super::dist3(p, &marker) < 0.1;
+            let mut ends = t.ends.iter().filter(|e| near(&e[0]));
+            let [_, end] = ends.next().unwrap_or_else(|| panic!("no end {marker:?}"));
+            let down = marker[2] - end[2];
+            assert!((5.0..25.0).contains(&down), "{marker:?} ends at {end:?}");
+        }
+    }
+
+    /// Ledges, window sills and wall tops a metre wide, past a jump or behind
+    /// a spiritspring: the scan that made the network never stood on them.
+    /// From ground it knew, the steps of the table lead to the place.
+    #[test]
+    fn narrow_ledges_lead_to_what_lies_behind_them() {
+        use MapName::{Dlc, Overworld, Underground};
+        // Stormveil: the end of the scaffolding, a jump up to the ledge, the window.
+        let platforms = [3119.25, 6508.25, 362.58];
+        // Rauh: the foot of the stairs above the sealed spring.
+        let stairs = [4345.75, 4642.25, 586.44];
+        // Nokron: below the broken wall.
+        let ruin = [4776.75, 6451.25, -182.84];
+        // Stormveil: the wall above the ledge.
+        let wall = [3120.25, 6798.75, 316.61];
+        // The Shadow Keep's Church District: the walls above the water.
+        let keep = [5641.75, 4438.25, 473.99];
+        // The rocks beside a waterfall of the Realm of Shadow.
+        let falls = [5004.75, 5642.75, 167.6];
+        // Liurnia: the cliff over the ledge.
+        let brink = [2958.25, 2696.75, 731.02];
+        // Caelid: the cliff by the Minor Erdtree. One root on the way down is
+        // 60 degrees steep: in the game the character slid off and fell 32 m.
+        let cliff = [6051.25, 6270.25, 211.83];
+        let shut = [
+            (Overworld, cliff, [6056.9, 6317.4, 112.5]),
+            (Overworld, cliff, [6025.6, 6327.1, 113.6]),
+        ];
+        let open = [
+            (Overworld, platforms, [3041.5, 6541.4, 363.2]),
+            (Overworld, platforms, [3009.8, 6575.5, 344.1]),
+            (Overworld, platforms, [3108.8, 6534.0, 368.9]),
+            (Overworld, platforms, [3144.6, 6563.0, 356.5]),
+            (Overworld, platforms, [3065.8, 6542.4, 370.4]),
+            (Overworld, platforms, [3017.4, 6534.2, 363.1]),
+            (Overworld, platforms, [3075.3, 6537.0, 370.5]),
+            (Dlc, stairs, [4406.4, 4666.6, 605.0]),
+            (Dlc, stairs, [4402.1, 4659.0, 585.0]),
+            (Dlc, stairs, [4356.8, 4685.8, 583.8]),
+            (Underground, ruin, [4681.3, 6417.2, -179.3]),
+            (Overworld, wall, [3154.7, 6824.0, 314.8]),
+            (Dlc, keep, [5632.8, 4493.3, 474.1]),
+            (Dlc, falls, [5023.7, 5686.6, 158.0]),
+            (Overworld, brink, [2973.1, 2710.2, 722.5]),
+        ];
+        let all = open.map(|c| (c, true)).into_iter();
+        for ((map, from, to), way) in all.chain(shut.map(|c| (c, false))) {
+            let bytes = data(map).unwrap().unwrap();
+            let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+            let t = read(&bytes, Some(made_for)).unwrap();
+            let near = |p: &Point, q: &Point| super::super::dist3(p, q) < 0.6;
+            // Only the steps round the place: the tables hold millions.
+            let round = |n: u32| super::super::dist2(&t.points[n as usize], &to) < 250.;
+            let mut steps: HashMap<u32, Vec<u32>> = HashMap::new();
+            t.legs
+                .each(t.points.len(), |l| {
+                    if round(l.from) && round(l.to) {
+                        steps.entry(l.from).or_default().push(l.to);
+                    }
+                })
+                .unwrap();
+            let mut open: Vec<u32> = (0..t.points.len() as u32)
+                .filter(|&n| near(&t.points[n as usize], &from))
+                .collect();
+            assert!(!open.is_empty(), "no ground at {from:?}");
+            let mut seen: HashSet<u32> = open.iter().copied().collect();
+            while let Some(n) = open.pop() {
+                for &m in steps.get(&n).into_iter().flatten() {
+                    if seen.insert(m) {
+                        open.push(m);
+                    }
+                }
+            }
+            let there = |&n: &u32| near(&t.points[n as usize], &to);
+            assert_eq!(seen.iter().any(there), way, "{to:?}");
+        }
+    }
+
+    /// A step of a doubtful class says so: the finder takes it last.
+    #[test]
+    fn doubtful_classes_are_marked_doubtful() {
+        for map in [MapName::Overworld, MapName::Underground, MapName::Dlc] {
+            let bytes = data(map).unwrap().unwrap();
+            let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+            let t = read(&bytes, Some(made_for)).unwrap();
+            let mut sure = 0;
+            let ok = t.legs.each(t.points.len(), |l| {
+                sure += usize::from(!l.doubtful && matches!(l.class, 3..=6 | 11));
+            });
+            assert!(ok.is_some() && sure == 0, "{map:?}: {sure}");
+        }
+    }
+
+    /// Two bridges that a lever moves. The judge asked with each in the place
+    /// the lever gives it, so no step on the way over them is doubtful.
+    #[test]
+    fn the_ways_over_moved_bridges_are_sure() {
+        // Taylew's Ruined Forge tilted, from the run-up in the middle to the
+        // room with the ladder; the Volcano Manor's raised.
+        const FORGE: &[Point] = &[
+            [5324.75, 4322.75, 319.5],
+            [5326.5, 4327.5, 319.5],
+            [5327.52, 4334.09, 320.35],
+            [5326.24, 4333.73, 321.05],
+            [5322.41, 4332.4, 323.39],
+            [5318.59, 4331.08, 325.73],
+            [5314.76, 4329.75, 328.07],
+            [5310.93, 4328.43, 330.41],
+            [5307.11, 4327.1, 332.74],
+            [5303.28, 4325.78, 335.08],
+            [5299.45, 4324.45, 337.42],
+            [5295.63, 4323.13, 339.76],
+            [5291.8, 4321.8, 342.1],
+            [5289., 4322.5, 343.3],
+            [5286.25, 4330.25, 337.54],
+        ];
+        const MANOR: &[Point] = &[
+            [2167.9, 2956.4, 982.3],
+            [2179.6, 2975.1, 982.4],
+            [2187.75, 2991.75, 982.06],
+        ];
+        for (map, way) in [(MapName::Dlc, FORGE), (MapName::Overworld, MANOR)] {
+            let bytes = data(map).unwrap().unwrap();
+            let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+            let t = read(&bytes, Some(made_for)).unwrap();
+            let mut sure = HashSet::new();
+            let step = |n: u32| {
+                let p = t.points[n as usize];
+                way.iter()
+                    .position(|w| (0..3).all(|i| (w[i] - p[i]).abs() < 0.02))
+            };
+            t.legs.each(t.points.len(), |l| {
+                if let (false, Some(a), Some(b)) = (l.doubtful, step(l.from), step(l.to)) {
+                    sure.insert((a, b));
+                }
+            });
+            let missing: Vec<_> = (1..way.len())
+                .filter(|&i| !sure.contains(&(i - 1, i)))
+                .map(|i| (way[i - 1], way[i]))
+                .collect();
+            assert!(missing.is_empty(), "{map:?}: {missing:?}");
+        }
+    }
+
+    /// The Carian Study Hall turned over. The lake's water in it is switched
+    /// off with it, so its floors below the lake are dry.
+    #[test]
+    fn the_turned_study_hall_is_dry() {
+        const TURNED: u32 = 34116160;
+        let bytes = data(MapName::Overworld).unwrap().unwrap();
+        let made_for = bytes[MARK.len()..][..32].try_into().unwrap();
+        let t = read(&bytes, Some(made_for)).unwrap();
+        let (mut steps, mut doubtful) = (0, 0);
+        t.legs.each(t.points.len(), |l| {
+            if (l.through).is_some_and(|n| t.names[n as usize].gate == TURNED) {
+                steps += 1;
+                doubtful += usize::from(l.doubtful);
+            }
+        });
+        assert!(steps > 1500 && doubtful <= 10, "{doubtful} of {steps}");
+    }
+
     #[test]
     fn a_way_on_from_a_buried_place_starts_where_the_way_to_it_ended() {
         let starts = |ends| {
@@ -1312,6 +1595,152 @@ pub(super) mod tests {
         };
         assert_eq!(starts(table().ends), [[272., 10., -1.5]]);
         assert!(starts(vec![]).is_empty(), "no ground beside the marker");
+    }
+
+    /// `scripts/page-answers/across-maps.json`, what the server sends for a
+    /// way on the calculated network and over three connections: the page test
+    /// shows it. A made-up world, so no game is needed for it. After a wanted
+    /// change: `WRITE_PAGE_ANSWER=1 cargo test -p codex-core page_answer`.
+    #[test]
+    fn the_page_answer_is_what_the_server_sends() {
+        use crate::navigate::{Follower, Here, Target};
+        use crate::paths::{Link, LinkEnd, LinkKind, WayNote, World};
+        use MapName::{Dlc, Overworld, Underground};
+        let ground = |map, from: Point, steps: &[f32]| {
+            let mut b = GraphBuilder::default();
+            for (i, x) in steps.iter().enumerate() {
+                b.add_node([from[0] + x, from[1], from[2]]);
+                if i > 0 {
+                    b.add_two_way(i as u32 - 1, i as u32);
+                }
+            }
+            b.finish(map)
+        };
+        // Where the page test's made-up player walks: up a ladder, through a
+        // thing, over a step nothing proves.
+        let at = |x: f32, h: f32| [x, 7217., h];
+        let points = vec![
+            at(3671., 100.),
+            at(3690., 100.),
+            at(3710., 100.),
+            at(3710., 112.),
+            at(3730., 112.),
+            at(3745., 112.),
+            at(3755., 112.),
+            at(3775., 112.),
+        ];
+        let legs = vec![
+            leg(0, 1, Kind::Walk),
+            leg(1, 2, Kind::Walk),
+            leg(2, 3, Kind::Ladder),
+            leg(3, 4, Kind::Walk),
+            Leg {
+                through: Some(0),
+                ..leg(4, 5, Kind::Walk)
+            },
+            Leg {
+                doubtful: true,
+                ..leg(5, 6, Kind::Walk)
+            },
+            leg(6, 7, Kind::Walk),
+        ];
+        let mut land = ground(Overworld, [3600., 7217., 100.], &[0., 10.]);
+        land.replace(Table {
+            squares: [[14, 28]].into(),
+            names: table().names,
+            ..two_state_table(points, legs)
+        });
+        let deep = ground(Underground, [2400., 4400., -40.], &[0., 15., 30.]);
+        let link = |kind, from: (MapName, Point), to: (MapName, Point), name: Option<&str>| Link {
+            kind,
+            from: LinkEnd {
+                map: from.0,
+                at: from.1,
+            },
+            to: LinkEnd {
+                map: to.0,
+                at: to.1,
+            },
+            two_way: false,
+            needs: None,
+            entity: 0,
+            name: name.map(Into::into),
+            gate: None,
+            doubtful: false,
+        };
+        let links = [
+            link(
+                LinkKind::Ride,
+                (Overworld, at(3775., 112.)),
+                (Underground, [2400., 4400., -40.]),
+                None,
+            ),
+            link(
+                LinkKind::Unmapped,
+                (Underground, [2430., 4400., -40.]),
+                (Dlc, [4700., 6150., 60.]),
+                Some("the old stairs"),
+            ),
+            link(
+                LinkKind::Spring,
+                (Dlc, [4715., 6150., 60.]),
+                (Dlc, [4760., 6150., 60.]),
+                None,
+            ),
+        ];
+        // The spring is the only way on.
+        let shadow = {
+            let mut b = GraphBuilder::default();
+            for x in [0., 15., 60., 75.] {
+                b.add_node([4700. + x, 6150., 60.]);
+            }
+            b.add_two_way(0, 1);
+            b.add_two_way(2, 3);
+            b.finish(Dlc)
+        };
+        let land = Arc::new(land);
+        let world = World::join(vec![land.clone(), deep.into(), shadow.into()], &links, true);
+        let goal = Target {
+            route: "made-up".into(),
+            waypoint: 1,
+            name: "Far side".into(),
+            map: Dlc,
+            x: 4775.,
+            y: 6150.,
+            h: Some(60.),
+            dungeon: None,
+        };
+        let here = Here {
+            map: Overworld,
+            at: at(3671., 100.),
+            have_height: true,
+        };
+        let mut way = Follower::default()
+            .find(here, goal, Some(&land), Some(&world), 0)
+            .clone();
+        way.millis = 0.;
+        // The game's pools lie at fixed places: one is put on this way.
+        way.notes.push(WayNote {
+            kind: NoteKind::Hurts,
+            at: at(3755., 112.),
+            down_m: 0.,
+            hp_pct: 0,
+            text: Some("Poison for about 20 m.".into()),
+        });
+        let kinds: Vec<_> = way.notes.iter().map(|n| n.kind).collect();
+        use NoteKind::{Hurts, Ladder, Through, Unproved};
+        assert_eq!(kinds, [Ladder, Through, Unproved, Hurts]);
+        assert_eq!((way.parts.len(), way.via.len()), (4, 3));
+
+        let now = serde_json::to_string_pretty(&way).unwrap() + "\n";
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/page-answers/across-maps.json");
+        if std::env::var_os("WRITE_PAGE_ANSWER").is_some() {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &now).unwrap();
+        }
+        let stored = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(stored == now, "the server's answer changed, now: {now}");
     }
 
     #[test]

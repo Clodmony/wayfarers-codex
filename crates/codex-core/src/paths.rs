@@ -131,8 +131,10 @@ impl GraphBuilder {
     }
 }
 
+pub mod altered;
 pub mod area;
 pub(crate) mod asks;
+pub mod beyond;
 mod caria_data;
 pub(crate) mod caria_mesh;
 mod carried;
@@ -144,6 +146,8 @@ pub(crate) mod doors;
 pub mod exact;
 pub(crate) mod foes;
 mod hurts;
+#[cfg(test)]
+mod judged;
 mod kept;
 mod ladder_ends;
 mod ladders_dlc;
@@ -288,6 +292,8 @@ pub struct Graph {
     stock_survey: bool,
     /// The squares calculated on the game's own ground.
     exact: Arc<exact::Exact>,
+    /// Areas without ground that stand for their gates ([`beyond`]).
+    beyond: Vec<beyond::Beyond>,
 }
 
 /// What a link up a ledge only enemies leap costs on top of its length
@@ -356,6 +362,8 @@ struct Falls {
     shut: std::collections::HashSet<(u32, u32)>,
     /// Steps that are no drop and that nothing proves.
     unproved: std::collections::HashSet<(u32, u32)>,
+    /// Checked falls beside an object a mod changed ([`altered`]).
+    altered: std::collections::HashSet<(u32, u32)>,
     /// The ladders and lifts: each edge (both ways), what it is.
     climb: HashMap<(u32, u32), NoteKind>,
     /// Bit per node: an edge out of it is such a drop or climb.
@@ -420,6 +428,7 @@ impl Falls {
             pending: Default::default(),
             shut: Default::default(),
             unproved: Default::default(),
+            altered: Default::default(),
             climb: HashMap::new(),
             from: if edges.is_empty() {
                 Vec::new()
@@ -973,6 +982,7 @@ impl Graph {
             falls: Shared::default(),
             stock_survey: false,
             exact: Default::default(),
+            beyond: Vec::new(),
             source_digest: None,
             ground_digest: None,
         }
@@ -1299,7 +1309,11 @@ impl Graph {
     }
 
     fn unproved(&self, a: u32, b: u32) -> bool {
-        self.falls.marked(a) && self.falls.unproved.contains(&(a, b))
+        self.falls.marked(a) && self.falls.unproved.contains(&(a, b)) || self.is_altered(a, b)
+    }
+
+    fn is_altered(&self, a: u32, b: u32) -> bool {
+        self.falls.marked(a) && self.falls.altered.contains(&(a, b))
     }
 
     /// A running jump down that was made in the game, unhurt. A slow step or
@@ -1675,6 +1689,9 @@ impl Graph {
         if a as usize >= self.node_count() || !self.edges(a).contains(&b) {
             return None;
         }
+        if self.is_altered(a, b) {
+            return None;
+        }
         if self.checked(a, b).is_some() || self.staged(a, b).is_some() {
             return self.descent_stop(a, b).action.map(|a| *a);
         }
@@ -1878,6 +1895,16 @@ impl Graph {
 
     /// What to do or know at the step `w[0]` to `w[1]`.
     fn action_on(&self, w: &[u32]) -> Option<WayNote> {
+        let mut note = self.known_action(w)?;
+        if self.is_altered(w[0], w[1]) {
+            // What it leads through is still there to be known.
+            let through = self.leads_through(w[0], w[1]).unwrap_or_default();
+            note.text = Some(format!("{through} {UNPROVED}").trim_start().into());
+        }
+        Some(note)
+    }
+
+    fn known_action(&self, w: &[u32]) -> Option<WayNote> {
         let [a, b] = self
             .ladder_ends(w[0], w[1])
             .or_else(|| self.morne_rungs(w[0], w[1]))
@@ -2041,6 +2068,23 @@ impl Graph {
     /// the side it opens from), and the nodes of a city's other state
     /// with all their edges. Unknown flags grant no passage.
     pub fn with_state(&self, state: &WorldState) -> Option<Graph> {
+        let beyond = self.beyond_in(state);
+        let g = self.with_gates(state);
+        if beyond == self.beyond {
+            return g;
+        }
+        let mut g = g.unwrap_or_else(|| {
+            let mut g = self.with_ways(Changed::default());
+            g.source_digest = self.source_digest;
+            g.ground_digest = self.ground_digest;
+            g
+        });
+        g.beyond = beyond;
+        Some(g)
+    }
+
+    /// The graph with the ways shut that `state` shuts.
+    fn with_gates(&self, state: &WorldState) -> Option<Graph> {
         if self.gates.is_empty()
             && !state.proven_falls_only()
             && self.falls.pending.is_empty()
@@ -2203,6 +2247,7 @@ impl Graph {
             falls: self.falls.clone(),
             stock_survey: self.stock_survey,
             exact: self.exact.clone(),
+            beyond: self.beyond.clone(),
         }
     }
 
@@ -2791,7 +2836,7 @@ impl Graph {
         }
         // No ground of its own, a boss's marker over its lake say: a way on
         // from the place starts where the way to it ended.
-        match self.end_of([from[0], from[1]], Some(from[2])) {
+        match self.marker_end([from[0], from[1]], Some(from[2])) {
             ([x, y], Some(up)) if [x, y, up] != *from => self.starts_beside(&[x, y, up], true),
             _ => own,
         }
@@ -8889,6 +8934,9 @@ mod tests {
             } else {
                 WorldState::fresh()
             };
+            // Godrick is beaten: the castle's door on the way to the crater is
+            // no wall of its own.
+            state.flags.extend([10000800, 10000850]);
             state.mounted = mode;
             if radahn {
                 state
@@ -8928,7 +8976,7 @@ mod tests {
                 if id == "g120701" && mode.is_some() {
                     assert_eq!(
                         info.blocked.as_ref().map(|b| b.id),
-                        (!radahn).then_some(1252380801)
+                        (!radahn).then_some(crate::paths::doors::CRATER_WAY)
                     );
                 }
                 let way = (
@@ -8945,7 +8993,9 @@ mod tests {
             assert!(
                 reached
                     >= if mode.is_none() {
-                        17
+                        // The other 23 wait for the crater, a medallion, a
+                        // medal or a boss's fog.
+                        8
                     } else {
                         usize::from(radahn)
                     }

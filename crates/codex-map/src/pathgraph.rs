@@ -43,6 +43,7 @@ use codex_core::coords::{
     BlockId, DUNGEON_AREAS, Layer, LegacyConv, MAP_ORIGIN_TILE, MapName, TILE_SIZE, WorldMapper,
 };
 use codex_core::fall::{self, Fall};
+use codex_core::kept::Unread;
 use codex_core::navigate::{CLIMBS_FILE, FALLS_FILE, LEAPS_FILE, LINKS_FILE};
 use codex_core::paths::{Graph, GraphBuilder, Link, SPRINGS_FILE, Spring};
 use codex_core::ways::{Gate, GateKind, GateTable};
@@ -1955,8 +1956,8 @@ pub enum PathEvent {
 /// Identifies the game's archives (sizes and change times), the
 /// conversion rows, the graph format and the plan.
 /// For looking into the cuts (`codex-paths-build … check cuts`): write
-/// each map's cuts next to its graph (1), and join them too (2). Never set
-/// in the game.
+/// each map's cuts next to its graph (1), and join them too (2), and what the
+/// drop survey finds (`<map>.survey.bin`). Never set in the game.
 pub static LOOK_INTO_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn look_into_cuts() -> u8 {
@@ -2296,6 +2297,9 @@ impl GateSpec {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layouts {
     pub unplaced: Vec<String>,
+    /// The layouts and scripts that could not be read: what they hold is
+    /// missing here.
+    pub unread: Vec<String>,
     pub passages: Vec<Passage>,
     pub links: Vec<Link>,
     /// The lifts the scripts name, for the graphs' own lift edges (stage
@@ -2338,7 +2342,7 @@ impl PathInputs<'_> {
     fn effective_stamp(&self) -> Result<String> {
         let mut h = Sha256::new();
         h.update(Sha256::digest(self.actions));
-        for folder in ["/map", "/event", "/asset"] {
+        for folder in ["/map", "/event"] {
             for (name, file) in self.mods.below(folder) {
                 if ![
                     ".msb.dcx",
@@ -2346,7 +2350,6 @@ impl PathInputs<'_> {
                     ".nvmhktbnd.dcx",
                     ".hkxbhd",
                     ".hkxbdt",
-                    ".geombnd.dcx",
                 ]
                 .iter()
                 .any(|ext| name.ends_with(ext))
@@ -2425,6 +2428,8 @@ pub struct Navmeshes {
     /// By the index of the path asked for: its archive and entry.
     found: HashMap<usize, (usize, Entry)>,
     loose: HashMap<usize, crate::mods::ModFile>,
+    /// The blocks whose file could not be read.
+    unread: Unread,
 }
 
 impl Navmeshes {
@@ -2460,6 +2465,7 @@ impl Navmeshes {
             archives,
             found,
             loose: HashMap::new(),
+            unread: Unread::default(),
         })
     }
 
@@ -2479,13 +2485,22 @@ impl Navmeshes {
         self.found.len() + self.loose.len()
     }
 
+    /// The files that could not be read so far (not those read and not
+    /// understood).
+    pub fn unread(&self) -> &[String] {
+        self.unread.files()
+    }
+
     /// The navmeshes of the `i`th path asked for, if it was found.
     pub fn read(&mut self, i: usize, oodle: &dyn Decompress) -> Option<Result<Vec<NavMesh>>> {
+        let name = format!("navmesh {i}");
         let data = if let Some(file) = self.loose.get(&i) {
-            crate::mods::read_file(file)
+            self.unread.read(&name, || crate::mods::read_file(file))
         } else {
             let (ai, entry) = self.found.get(&i)?.clone();
-            self.archives[ai].read_at(&entry, 0, entry.size as usize)
+            let archive = &mut self.archives[ai];
+            self.unread
+                .read(&name, || archive.read_at(&entry, 0, entry.size as usize))
         };
         Some(
             data.and_then(|b| decompress_dcx(oodle, &b))
@@ -2520,6 +2535,7 @@ fn build(
     progress(0, total);
     let Layouts {
         mut unplaced,
+        unread,
         passages,
         mut links,
         lifts,
@@ -2528,6 +2544,13 @@ fn build(
         areas,
         gates,
     } = passages().map_err(|e| format!("read walking passages: {e}"))?;
+    if !unread.is_empty() {
+        // As with an unreadable navmesh: never a graph without its doors.
+        return Err(format!(
+            "read walking passages: {} could not be read",
+            unread.join(", ")
+        ));
+    }
     let mut builders: Vec<MapGraphBuilder> = Vec::new();
     let mut skipped = Vec::new();
     for (i, (map, _, at)) in plan.iter().enumerate() {
@@ -2605,18 +2628,12 @@ fn build(
     let mut leaps = BTreeMap::new();
     // The collision reader currently decodes stock archives only. Never
     // issue stock cues for an installation overriding the geometry.
-    let loose_geometry = ["/map", "/asset"].into_iter().any(|folder| {
-        inputs.mods.below(folder).any(|(name, _)| {
-            [
-                ".msb.dcx",
-                ".nvmhktbnd.dcx",
-                ".hkxbhd",
-                ".hkxbdt",
-                ".geombnd.dcx",
-            ]
+    // Changed objects are no matter of the build: they count only where they
+    // stand (`codex_core::paths::altered`).
+    let loose_geometry = inputs.mods.below("/map").any(|(name, _)| {
+        [".msb.dcx", ".nvmhktbnd.dcx", ".hkxbhd", ".hkxbdt"]
             .iter()
             .any(|ext| name.ends_with(ext))
-        })
     });
     let mut catalog = crate::collision::Catalog::open(game_dir, oodle)?;
     for b in builders {
@@ -2688,20 +2705,44 @@ fn build(
             crate::regions::Regions::read(&region_bytes, &bytes, graph.node_count() as u32)
                 .ok_or("invalid drop region index")?;
         use crate::collision::drops::{Evidence, survey_links};
-        let rows = survey_links(
-            &mut catalog,
-            mapper,
-            &graph,
-            &regions,
-            &field,
-            // The segment between cell centres can cut a corner
-            // even when the way around it is open.
-            |a, b| penalties.push((a, b, LEAP_COST_M)),
-            || {
-                done += 1;
+        use crate::collision::known;
+        // With a mod's maps, or for the shipped answer itself: a full survey.
+        let known = (!loose_geometry && look_into_cuts() == 0)
+            .then(|| known::answer(&catalog, &graph, &regions, &field))
+            .flatten();
+        let found = match known {
+            Some(known) => {
+                let blocks = known.rows.iter().flat_map(|r| r.blocks);
+                done += blocks.map(|b| b.0).collect::<HashSet<_>>().len();
                 progress(done, total);
-            },
-        )?;
+                known
+            }
+            None => {
+                let mut walls = Vec::new();
+                let rows = survey_links(
+                    &mut catalog,
+                    mapper,
+                    &graph,
+                    &regions,
+                    &field,
+                    |a, b| walls.push((a, b)),
+                    || {
+                        done += 1;
+                        progress(done, total);
+                    },
+                )?;
+                known::Answer { rows, walls }
+            }
+        };
+        if look_into_cuts() > 0 {
+            let part = known::pack(&catalog, &graph, &regions, &field, &found);
+            std::fs::write(partial.join(format!("{}.survey.bin", map.as_str())), part)
+                .map_err(|e| format!("write survey: {e}"))?;
+        }
+        let known::Answer { rows, walls } = found;
+        // The segment between cell centres can cut a corner
+        // even when the way around it is open.
+        penalties.extend(walls.into_iter().map(|(a, b)| (a, b, LEAP_COST_M)));
         for row in &rows {
             let [a, b] = row.nodes;
             let shut = row.families.contains(&Evidence::Blocked);
@@ -2932,10 +2973,26 @@ mod tests {
         assert_eq!(before, stamp(&[0]).unwrap());
         fs::write(last.join(file), b"xyz").unwrap();
         assert_ne!(before, stamp(&[0]).unwrap());
+        // Objects are compared on their own: no new paths for them.
+        let now = stamp(&[0]).unwrap();
+        let object = last.join("asset/aeg/aeg001");
+        fs::create_dir_all(&object).unwrap();
+        for name in ["aeg001_001.geombnd.dcx", "aeg001_001_l.geomhkxbnd.dcx"] {
+            fs::write(object.join(name), b"abc").unwrap();
+        }
+        let more = crate::mods::ModFiles::scan(&[first.clone(), last.clone()]);
+        assert_eq!(more.len(), mods.len() + 1);
+        let inputs = PathInputs {
+            mapper: &mapper,
+            mods: &more,
+            actions: &[0],
+        };
+        assert_eq!(inputs.effective_stamp().unwrap(), now);
         let mut source = Navmeshes {
             archives: vec![],
             found: HashMap::new(),
             loose: HashMap::new(),
+            unread: Unread::default(),
         }
         .with_mods(&[file.to_string()], &mods);
         assert_eq!(source.found(), 1);

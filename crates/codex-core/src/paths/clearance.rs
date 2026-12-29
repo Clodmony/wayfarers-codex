@@ -1142,8 +1142,12 @@ mod tests {
         let g = std::sync::Arc::make_mut(&mut raw);
         g.apply_live_fixes(&crate::paths::live::hand(MapName::Underground));
         use crate::paths::refused::{UNDERGROUND, UNDERGROUND_DEADLY};
+        let mut back = Vec::new();
         for [p, q] in UNDERGROUND.iter().chain(UNDERGROUND_DEADLY) {
-            // The calculated network has points of its own, each step judged.
+            if sought(&[*p, *q]) {
+                back.extend(crossing(g, [*p, *q]));
+            }
+            // The calculated network has points of its own.
             let (a, b) = match (g.exact_anchor(*p), g.exact_anchor(*q)) {
                 (Some(a), Some(b)) => (a, b),
                 _ if g.exact_points() > 0 => continue,
@@ -1154,6 +1158,69 @@ mod tests {
                 "{p:?} -> {q:?}"
             );
         }
+        none_back(back);
+    }
+
+    /// How far a point of the calculated network lies from an end of a step
+    /// at most to be the same place, sideways and in height (metres).
+    const BESIDE_M: f32 = 1.25;
+
+    /// The steps of the calculated network that lead from beside one end of a
+    /// refused step to beside its other end, either way.
+    fn crossing(g: &Graph, [p, q]: [Point; 2]) -> Vec<[Point; 2]> {
+        let beside = |p: Point| {
+            let at = |n: &u32| {
+                let q = g.position(*n);
+                dist2(&q, &p) <= BESIDE_M && (q[2] - p[2]).abs() <= BESIDE_M
+            };
+            (g.near(p[0], p[1], BESIDE_M))
+                .filter(|n| g.exact_node(*n) && at(n))
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (beside(p), beside(q));
+        let both = |(a, b): (&Vec<u32>, &Vec<u32>)| {
+            let legs = a.iter().flat_map(|&n| g.edges(n).map(move |m| (n, m)));
+            let legs = legs.filter(|l| b.contains(&l.1));
+            legs.map(|(n, m)| [g.position(n), g.position(m)])
+                .collect::<Vec<_>>()
+        };
+        [(&from, &to), (&to, &from)].map(both).concat()
+    }
+
+    /// The refused steps to look for: those that fall or climb, and those that
+    /// killed. The other level ones were refused at a wall or a gap between
+    /// two points, and good ground lies all round them.
+    fn sought(step: &[Point; 2]) -> bool {
+        use crate::paths::{ladders_dlc::DEADLY, refused::UNDERGROUND_DEADLY};
+        (step[0][2] - step[1][2]).abs() >= 3.
+            || DEADLY.contains(step)
+            || UNDERGROUND_DEADLY.contains(step)
+    }
+
+    fn none_back(steps: Vec<[Point; 2]>) {
+        let new: Vec<_> = steps
+            .iter()
+            .filter(|s| !super::super::judged::HOLD.contains(s))
+            .collect();
+        assert!(new.is_empty(), "refused steps are back: {new:?}");
+    }
+
+    #[test]
+    fn a_refused_step_is_found_again_beside_its_place() {
+        use crate::paths::exact::tests::{two_state_table, walk_legs};
+        let mut b = GraphBuilder::default();
+        b.add_node([300., 10., 9.]);
+        let mut g = b.finish(MapName::Overworld);
+        let (top, foot) = ([300., 10., 9.], [303., 10., 1.]);
+        g.replace_with(two_state_table(
+            vec![top, foot, [330., 10., 1.]],
+            walk_legs(3),
+        ));
+        let refused = [[300.5, 10.5, 9.5], [303., 9.5, 0.5]];
+        assert_eq!(crossing(&g, refused), [[top, foot], [foot, top]]);
+        // Another floor, another landing.
+        assert!(crossing(&g, [[300., 10., 5.], refused[1]]).is_empty());
+        assert!(crossing(&g, [refused[0], [306., 10., 1.]]).is_empty());
     }
 
     /// Two ways of the old network, point by point.
@@ -1201,7 +1268,11 @@ mod tests {
         let falls = falls.chain(crate::paths::refused::DLC);
         // The calculated network has points of its own, each step judged.
         let new = g.exact_points() > 0;
+        let mut back = Vec::new();
         for [p, q] in WRONG_ENDS.iter().chain(falls) {
+            if sought(&[*p, *q]) {
+                back.extend(crossing(g, [*p, *q]));
+            }
             let (a, b) = match (g.exact_anchor(*p), g.exact_anchor(*q)) {
                 (Some(a), Some(b)) => (a, b),
                 _ if new => continue,
@@ -1212,6 +1283,7 @@ mod tests {
                 "{p:?}"
             );
         }
+        none_back(back);
         // A fall over 20 m kills. Only a way known by hand or measured may
         // look like one: it goes down in steps, or the game catches it.
         for a in 0..g.node_count() as u32 {

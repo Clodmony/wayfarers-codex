@@ -286,7 +286,7 @@
       $("lb-customizer").hidden = true;
       $("lb-customize").setAttribute("aria-expanded", "false");
     }
-    const nodes = empty ? [emptyPage(empty)] : page();
+    const nodes = empty ? [emptyPage(empty)] : page(live);
     for (const n of nodes) markHidden(n);
     keepPlace(() => {
       put(body, ...nodes);
@@ -305,12 +305,12 @@
     if (empty.kind !== "loading") box.append(el("button", { id: "lb-empty-map", textContent: "Return to the map", onclick: closeLogbook }));
     return box;
   }
-  function page() {
+  function page(live) {
     return [
       el("div", { class: "lb-flow", id: "lb-flow" }, character(), totals(), regions(), card("bosses", "COMBAT", "Boss attempts", null, part("lb-bosses-body", ...bosses()))),
       kills(),
       card("charts", "ACTIVITY", "Playthrough statistics", null, el("div", { id: "lb-charts-body", "data-own": "" })),
-      timelineCard(),
+      timelineCard(live),
       card("settings", "PREFERENCES", "Recording settings", null, part("lb-settings-body", ...settingsContent())),
       el("div", { class: "lb-empty-box", id: "lb-all-hidden", hidden: true }, el("h3", { textContent: "A quieter page" }),
         el("p", { textContent: "All logbook sections are hidden." }), el("button", { id: "lb-restore-sections", textContent: "Choose sections", onclick: openCustomizer })),
@@ -870,13 +870,16 @@
 
   // --- the timeline ---------------------------------------------------------------------------
 
-  function timelineCard() {
+  // A live update leaves the rows alone (like the charts): they change
+  // through events() and timeline(), which draw them themselves.
+  function timelineCard(live) {
+    const rows = live && $("lb-timeline-body") ? el("div", { id: "lb-timeline-body", "data-own": "" }) : part("lb-timeline-body", ...timelineContent());
     return card("timeline", "HISTORY", "Journey timeline", el("span", { class: "muted", textContent: "Newest first" }),
       el("p", { class: "lb-section-description", textContent: "The moments that brought you here. Choose a kind to follow its thread." }),
       el("div", { class: "lb-filter-top" }, el("span", { class: "lb-small-label", textContent: "EVENT KINDS" }),
         el("button", { class: "small", id: "lb-kinds-all", textContent: "All", onclick: () => setFilter(LB_KIND_LIST) }),
         el("button", { class: "small", id: "lb-kinds-none", textContent: "None", onclick: () => setFilter([]) })),
-      part("lb-timeline-body", ...timelineContent()));
+      rows);
   }
   function timeline() {
     const box = $("lb-timeline-body");

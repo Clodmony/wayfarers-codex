@@ -229,11 +229,13 @@ async function showProfiles() {
     p = await (await fetch("/api/profiles", { cache: "no-store" })).json();
   } catch { /* keep null */ }
   const restored = (p && Array.isArray(p.restored)) ? p.restored : [];
+  const problems = (p && Array.isArray(p.problems)) ? p.problems : [];
   setNotice("profiles", restored.length ? [
     "Your other mods were put back into the profile",
     ...restored.map((r) => `The update had replaced ${r.profile} and with it the mods you added: ${r.entries.join(", ")}. They are back in the profile now.`),
+    ...problems,
     "Restart the game to load them.",
-  ] : null);
+  ] : problems.length ? ["A mod profile could not be checked", ...problems] : null);
 }
 hooks.open.push(showProfiles);
 
@@ -594,32 +596,55 @@ function onBye(reason) {
   retry();
 }
 
+// The server sends something at least every 15 s. A connection that dies
+// without a goodbye (a phone out of range) is not always noticed by the
+// browser: after this long without any message the page connects again.
+const stream = { silentMs: 40000, checkMs: 5000, es: null, heard: 0 };
+window.codexStream = stream; // for the page test
+
 function connect() {
   const es = new EventSource("/events");
-  es.addEventListener("position", (e) => onPosition(JSON.parse(e.data)));
-  es.addEventListener("data", () => hooks.data.forEach((f) => f()));
-  es.addEventListener("path", (e) => {
+  stream.es = es;
+  stream.heard = Date.now();
+  const on = (name, f) => es.addEventListener(name, (e) => { stream.heard = Date.now(); f(e); });
+  const watch = () => {
+    if (stream.es !== es) return; // ended (bye) or replaced
+    if (Date.now() - stream.heard > stream.silentMs) {
+      es.close();
+      setStatus("disconnected (game closed?) – retrying", "pill-bad");
+      setTimeout(connect, 2000);
+      return;
+    }
+    setTimeout(watch, stream.checkMs);
+  };
+  setTimeout(watch, stream.checkMs);
+  on("position", (e) => onPosition(JSON.parse(e.data)));
+  on("data", () => hooks.data.forEach((f) => f()));
+  on("path", (e) => {
     const v = JSON.parse(e.data);
     hooks.path.forEach((f) => f(v));
   });
-  es.addEventListener("lan", () => hooks.lan.forEach((f) => f()));
-  es.addEventListener("items", (e) => hooks.items.forEach((f) => f(JSON.parse(e.data))));
-  es.addEventListener("picked", (e) => hooks.picked.forEach((f) => f(JSON.parse(e.data))));
-  es.addEventListener("gates", (e) => hooks.gates.forEach((f) => f(JSON.parse(e.data))));
-  es.addEventListener("guide", () => hooks.guide.forEach((f) => f()));
-  es.addEventListener("explored", (e) => hooks.explored.forEach((f) => f(JSON.parse(e.data))));
-  es.addEventListener("logbook", (e) => {
+  on("lan", () => hooks.lan.forEach((f) => f()));
+  on("items", (e) => hooks.items.forEach((f) => f(JSON.parse(e.data))));
+  on("picked", (e) => hooks.picked.forEach((f) => f(JSON.parse(e.data))));
+  on("gates", (e) => hooks.gates.forEach((f) => f(JSON.parse(e.data))));
+  on("guide", () => hooks.guide.forEach((f) => f()));
+  on("explored", (e) => hooks.explored.forEach((f) => f(JSON.parse(e.data))));
+  on("logbook", (e) => {
     let v = null;
     try { v = JSON.parse(e.data); } catch { /* read it anew */ }
     hooks.logbook.forEach((f) => f(v));
   });
-  es.addEventListener("bye", (e) => {
+  on("bye", (e) => {
     es.close();
+    stream.es = null;
     let reason = "";
     try { reason = JSON.parse(e.data).reason; } catch { /* keep "" */ }
     onBye(reason);
   });
+  on("ping", () => {});
   es.onopen = () => {
+    stream.heard = Date.now();
     // The game may have restarted with a newer mod.
     checkAccess();
     refreshMap();
@@ -629,6 +654,7 @@ function connect() {
     setStatus("disconnected (game closed?) – retrying", "pill-bad");
     // Refused (403) streams are not retried by the browser: look why.
     if (es.readyState === EventSource.CLOSED) {
+      stream.es = null;
       checkAccess().finally(() => setTimeout(connect, 2000));
     }
   };

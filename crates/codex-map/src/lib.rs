@@ -170,23 +170,6 @@ pub fn tile_path(map_dir: &Path, z: i32, x: u32, y: u32) -> PathBuf {
     map_dir.join(z.to_string()).join(format!("{x}_{y}.jpg"))
 }
 
-/// Returns the overworld map in `map_dir`, building it first if it is
-/// missing or was built from other game files. `progress(done, total)`
-/// counts level 0 tiles while building.
-pub fn ensure(
-    game_dir: &Path,
-    map_dir: &Path,
-    oodle: &dyn Decompress,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<Manifest> {
-    let fp = fingerprint(game_dir)?;
-    if let Some(m) = load_ready(map_dir, &fp) {
-        return Ok(m);
-    }
-    let mut game = game::GameTiles::open(game_dir, oodle)?;
-    build(&mut game, &MAPS[0], map_dir, &fp, progress)
-}
-
 /// Makes sure every map in [`MAPS`] is in its folder in `data_dir`,
 /// building the missing ones in order, and tells `on` about each. The
 /// archive is opened once, and only if a map needs building; a failure
@@ -386,7 +369,7 @@ mod tests {
         out
     }
 
-    /// A game folder with these files; `ensure` must fail with `expect`,
+    /// A game folder with these files; every map must fail with `expect`,
     /// write nothing, and leave an earlier map alone.
     fn fails_cleanly(name: &str, files: &[(&str, Vec<u8>)], expect: &str) {
         let dir = test_dir(name);
@@ -399,8 +382,16 @@ mod tests {
         std::fs::create_dir_all(map.join("0")).unwrap();
         std::fs::write(map.join(MANIFEST), "{\"older\": \"build\"}").unwrap();
         std::fs::write(tile_path(&map, 0, 0, 0), b"old tile").unwrap();
-        let err = ensure(&game, &map, &NoOodle, &mut |_, _| {}).unwrap_err();
-        assert!(err.contains(expect), "{name}: {err}");
+        let mut failed = 0;
+        ensure_maps(&game, &dir, &NoOodle, &mut |layer, event| match event {
+            Event::Failed(e) => {
+                failed += 1;
+                assert!(e.contains(expect), "{name}, {}: {e}", layer.folder);
+            }
+            Event::NotInstalled => {}
+            e => panic!("{name}, {}: {e:?}", layer.folder),
+        });
+        assert!(failed > 0, "{name}");
         assert_eq!(
             std::fs::read(tile_path(&map, 0, 0, 0)).unwrap(),
             b"old tile",

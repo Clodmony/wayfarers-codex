@@ -21,8 +21,14 @@ use std::time::UNIX_EPOCH;
 
 use crate::Result;
 
-/// The top folders the readers take files from.
-pub const USED: [&str; 4] = ["map", "event", "msg", "menu"];
+/// The top folders the readers take files from: map layouts, event scripts,
+/// texts, the menu's pictures, the talk scripts (`script/talk`) and the
+/// objects' shapes ([`SHAPE`]).
+pub const USED: [&str; 6] = ["map", "event", "msg", "menu", "script", OBJECTS];
+const OBJECTS: &str = "asset";
+/// Of an object only what one bumps into and stands on is kept: its looks
+/// are most of a big mod's files and change no way.
+pub const SHAPE: &str = ".geomhkxbnd.dcx";
 /// Files kept at most; a mod has a few thousand of these kinds.
 const MAX_FILES: usize = 200_000;
 /// Folders followed at most below a mod's folder.
@@ -72,10 +78,23 @@ fn scan(dir: &Path, prefix: &str, depth: usize, out: &mut BTreeMap<String, ModFi
         if depth == 0 && !USED.contains(&name.as_str()) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(e.path()) else {
+        let k = format!("{prefix}/{name}");
+        let object = depth > 0 && k.starts_with("/asset/") && name.ends_with(".dcx");
+        if object && !name.ends_with(SHAPE) {
+            continue;
+        }
+        // A big mod has thousands of shapes, and opening each file for its
+        // size is what costs: the folder's own entry has it too. (Not of a
+        // link, which has a size of its own.)
+        let listed = object && e.file_type().is_ok_and(|t| t.is_file());
+        let meta = if listed {
+            e.metadata()
+        } else {
+            std::fs::metadata(e.path())
+        };
+        let Ok(meta) = meta else {
             continue;
         };
-        let k = format!("{prefix}/{name}");
         if meta.is_dir() {
             scan(&e.path(), &k, depth + 1, out);
         } else if depth > 0 && out.len() < MAX_FILES {
@@ -408,6 +427,65 @@ mod tests {
         );
         let below: Vec<&str> = mods.below("/map/mapstudio").map(|(k, _)| k).collect();
         assert_eq!(below, ["/map/mapstudio/m60_42_36_00.msb.dcx"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every folder the item list asks for is one the scan keeps.
+    #[test]
+    fn a_mods_talk_scripts_are_found() {
+        let dir = temp("talk");
+        put(&dir, "script/talk/m60_00_00_00.talkesdbnd.dcx", b"talk");
+        put(&dir, "asset/aeg/aeg219/aeg219_000.geombnd.dcx", b"model");
+        let mods = ModFiles::scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            mods.read("/script/talk/m60_00_00_00.talkesdbnd.dcx")
+                .unwrap()
+                .unwrap(),
+            b"talk"
+        );
+        assert_eq!(mods.below("/script/talk").count(), 1);
+        assert!(mods.stamp(&["/script/talk"]).starts_with("m1-"));
+        assert_eq!(mods.len(), 1, "models are still left out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Of an object only the shape is kept, by name, size and time.
+    #[test]
+    fn a_mods_shapes_of_objects_are_found_and_its_looks_are_not() {
+        let dir = temp("shapes");
+        put(&dir, "asset/aeg/aeg219/aeg219_000.geombnd.dcx", b"model");
+        put(&dir, "asset/aeg/aeg219/aeg219_000.tpf.dcx", b"picture");
+        assert!(ModFiles::scan(std::slice::from_ref(&dir)).is_empty());
+        let shape = "Asset/aeg/AEG219/AEG219_000_l.geomhkxbnd.dcx";
+        put(&dir, shape, b"shape");
+        let mods = ModFiles::scan(std::slice::from_ref(&dir));
+        assert_eq!(mods.len(), 1);
+        let f = mods.find("/asset/aeg/aeg219/aeg219_000_l.geomhkxbnd.dcx");
+        let f = f.unwrap();
+        assert_eq!(f.size, 5);
+        // The folder's entry says what the file itself says.
+        let own = std::fs::metadata(&f.path).unwrap().modified().unwrap();
+        assert_eq!(f.mtime, own.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let before = mods.stamp(&["/asset/aeg"]);
+        put(&dir, shape, b"another");
+        let after = ModFiles::scan(std::slice::from_ref(&dir));
+        assert_ne!(before, after.stamp(&["/asset/aeg"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Mod managers on Linux put links into the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shape_has_the_size_of_its_file() {
+        let dir = temp("linked");
+        put(&dir, "store/shape", b"a shape of the store");
+        let to = dir.join("mod/asset/aeg/aeg219");
+        std::fs::create_dir_all(&to).unwrap();
+        let link = to.join("aeg219_000_h.geomhkxbnd.dcx");
+        std::os::unix::fs::symlink(dir.join("store/shape"), link).unwrap();
+        let mods = ModFiles::scan(&[dir.join("mod")]);
+        let sizes: Vec<_> = mods.below("/asset").map(|(_, f)| f.size).collect();
+        assert_eq!(sizes, [20]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

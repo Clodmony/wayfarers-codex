@@ -66,6 +66,7 @@ fn at(t: u64, map: MapName, x: f32, y: f32, h: f32) -> Position {
             live: true,
         }),
         inside: None,
+        apart: false,
         debug: Debug::default(),
     }
 }
@@ -115,7 +116,7 @@ impl Run {
         }
     }
 
-    fn feed(&mut self, p: Position) -> bool {
+    fn feed(&mut self, p: Position) -> Change {
         self.t = p.unix_ms;
         let flags = self.flags.clone();
         let live = self.live.clone();
@@ -209,6 +210,44 @@ fn walking_and_riding_are_counted_apart() {
     assert!(o.totals.as_ref().unwrap().play_seconds >= 50);
     assert_eq!(o.regions[0].region, "Limgrave");
     assert!(o.regions[0].play_seconds >= 50);
+}
+
+#[test]
+fn only_time_and_metres_are_told_slowly() {
+    let mut r = Run::new(None);
+    r.feed(at(T0 + 100, MapName::Overworld, 3600.0, 7200.0, 100.0));
+    // Time passing and metres walked: the pages may wait.
+    let c = r.feed(at(T0 + 1100, MapName::Overworld, 3602.0, 7200.0, 100.0));
+    assert_eq!(c, Change::Slow);
+    // The game's play time moves with every reading.
+    r.live.play_ms = Some(5_000);
+    r.feed(at(T0 + 2100, MapName::Overworld, 3604.0, 7200.0, 100.0));
+    r.live.play_ms = Some(6_000);
+    let c = r.feed(at(T0 + 3100, MapName::Overworld, 3606.0, 7200.0, 100.0));
+    assert_eq!(c, Change::Slow);
+    // A death or a level is news.
+    r.live.deaths += 1;
+    let c = r.feed(at(T0 + 4100, MapName::Overworld, 3608.0, 7200.0, 100.0));
+    assert_eq!(c, Change::Now);
+    r.live.level = Some(11);
+    let c = r.feed(at(T0 + 5100, MapName::Overworld, 3610.0, 7200.0, 100.0));
+    assert_eq!(c, Change::Now);
+}
+
+#[test]
+fn the_overview_tells_how_many_events_there_are() {
+    let mut r = Run::new(None);
+    assert_eq!(r.overview().events_count, 0);
+    assert_eq!(r.overview().events_newest, None);
+    r.live.deaths += 1;
+    r.feed(at(T0 + 100, MapName::Overworld, 3600.0, 7200.0, 100.0));
+    r.live.deaths += 1;
+    r.feed(at(T0 + 2100, MapName::Overworld, 3600.0, 7200.0, 100.0));
+    let all = r.rec.events(&[], None, 500);
+    let o = r.overview();
+    assert_eq!(o.events_count, all.events.len());
+    assert!(o.events_count >= 1);
+    assert_eq!(o.events_newest, Some(all.events[0].t));
 }
 
 #[test]
@@ -589,6 +628,38 @@ fn events_page_newest_first_by_kind() {
 }
 
 #[test]
+fn a_part_of_events_ends_after_the_last_moment_it_reached() {
+    let mut r = Run::new(None);
+    r.set_flags(&[100, 500]);
+    r.walk([3600.0, 7200.0], [3605.0, 7200.0], 2.0);
+    // A grace, an item and a quest step in one reading: one moment.
+    r.set_flags(&[71002, 101, 501]);
+    r.walk([3605.0, 7200.0], [3606.0, 7200.0], 2.0);
+    let total = r.rec.events(&[], None, 500).events;
+    assert!(total.len() >= 3);
+    let moment = total.iter().filter(|e| e.t == total[0].t).count();
+    assert!(moment >= 3, "{moment} events at the newest moment");
+    // Asking for one: all of its moment come.
+    let first = r.rec.events(&[], None, 1);
+    assert_eq!(first.events.len(), moment);
+    // Parts of one, as the page asks: nothing is missing in the end.
+    let mut got = Vec::new();
+    let mut from = None;
+    loop {
+        let page = r.rec.events(&[], from, 1);
+        if page.events.is_empty() {
+            break;
+        }
+        from = page.events.last().map(|e| e.t);
+        got.extend(page.events);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(got.len(), total.len());
+}
+
+#[test]
 fn record_off_records_nothing() {
     let mut r = Run::new(None);
     r.walk([3600.0, 7200.0], [3610.0, 7200.0], 2.0);
@@ -689,6 +760,139 @@ fn kept_on_disk_and_forgotten() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Files that are there but cannot be read (a scanner holds them) are
+/// never written over; when they can be read again they are taken.
+#[test]
+fn held_files_are_never_written_over() {
+    let dir = scratch("held");
+    let mut r = Run::new(Some(&dir));
+    r.walk([3600.0, 7200.0], [3700.0, 7200.0], 2.0);
+    r.rec.flush(r.t, true);
+    let walked = r.totals().walked_m;
+    let book = dir.join(DIR).join(&who().key);
+    let files = ["totals.json", "events.jsonl"];
+    std::fs::write(book.join("events.jsonl"), "").unwrap();
+    let before: Vec<Vec<u8>> = files
+        .iter()
+        .map(|f| std::fs::read(book.join(f)).unwrap())
+        .collect();
+    if !files
+        .iter()
+        .all(|f| crate::kept::hold_for_test(&book.join(f)))
+    {
+        files
+            .iter()
+            .for_each(|f| crate::kept::release_for_test(&book.join(f)));
+        eprintln!("skipped: files cannot be made unreadable here");
+        return;
+    }
+    let mut again = Run::new(Some(&dir));
+    let problem = again.overview().problem.unwrap_or_default();
+    assert!(problem.contains("could not be read"), "{problem}");
+    assert!(
+        problem.contains("totals.json, events.jsonl")
+            || problem.contains("events.jsonl, totals.json"),
+        "{problem}"
+    );
+    again.walk([3700.0, 7200.0], [3700.0, 7300.0], 2.0);
+    again.rec.flush(again.t, true);
+    files
+        .iter()
+        .for_each(|f| crate::kept::release_for_test(&book.join(f)));
+    for (f, b) in files.iter().zip(&before) {
+        assert_eq!(
+            &std::fs::read(book.join(f)).unwrap(),
+            b,
+            "{f} was written over"
+        );
+    }
+    // Readable again at the next save: taken, the sentence goes.
+    again.walk([3700.0, 7300.0], [3700.0, 7310.0], 2.0);
+    again.rec.flush(again.t, true);
+    assert!(again.overview().problem.is_none());
+    assert!(again.totals().walked_m >= walked);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A crash while an event was written leaves a line cut in the middle of
+/// a letter: that line is lost, the timeline is not, and the next event is
+/// on a line of its own.
+#[test]
+fn a_cut_event_line_costs_that_line() {
+    let dir = scratch("cut-line");
+    let mut r = Run::new(Some(&dir));
+    r.walk([3600.0, 7200.0], [3650.0, 7200.0], 2.0);
+    r.live.deaths += 1;
+    r.set_flags(&[100]);
+    r.walk([3650.0, 7200.0], [3700.0, 7200.0], 2.0);
+    r.rec.flush(r.t, true);
+    let n = r.rec.events(&[], None, 100).events.len();
+    assert!(n >= 2, "{n}");
+    let path = dir.join(DIR).join(&who().key).join("events.jsonl");
+    let mut b = std::fs::read(&path).unwrap();
+    b.extend_from_slice(b"{\"t\":1,\"kind\":\"death\",\"place\":\"Caf\xc3");
+    std::fs::write(&path, &b).unwrap();
+    let mut again = Run::new(Some(&dir));
+    assert_eq!(again.rec.events(&[], None, 100).events.len(), n);
+    again.t = r.t;
+    again.live.deaths = r.live.deaths;
+    again.walk([3700.0, 7200.0], [3710.0, 7200.0], 2.0);
+    again.live.deaths += 1;
+    again.walk([3710.0, 7200.0], [3720.0, 7200.0], 2.0);
+    let now = again.rec.events(&[], None, 100).events.len();
+    assert!(now > n, "no new event");
+    again.rec.flush(again.t, true);
+    assert_eq!(
+        Run::new(Some(&dir)).rec.events(&[], None, 100).events.len(),
+        now
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Half a trail point at the end of the file (a full disk, a crash while
+/// it was written) is cut off before points are added: the points after it
+/// are not shifted into nonsense.
+#[test]
+fn half_a_trail_point_is_cut_back() {
+    let dir = scratch("half-point");
+    let mut r = Run::new(Some(&dir));
+    r.walk([3600.0, 7200.0], [3650.0, 7200.0], 2.0);
+    r.rec.flush(r.t, true);
+    let path = dir.join(DIR).join(&who().key).join("trail-overworld.bin");
+    let mut b = std::fs::read(&path).unwrap();
+    b.extend_from_slice(&[7; 7]);
+    std::fs::write(&path, &b).unwrap();
+    let mut again = Run::new(Some(&dir));
+    assert!(
+        again
+            .rec
+            .take_log()
+            .iter()
+            .any(|l| l.contains("half a point (7 bytes over)")),
+        "not told"
+    );
+    again.t = r.t;
+    again.walk([3650.0, 7200.0], [3700.0, 7200.0], 2.0);
+    again.rec.flush(again.t, true);
+    assert_eq!(std::fs::metadata(&path).unwrap().len() % 16, 0);
+    let pieces = Run::new(Some(&dir))
+        .rec
+        .trail(MapName::Overworld, None)
+        .pieces;
+    let points: Vec<_> = pieces.iter().flatten().collect();
+    assert!(
+        points.iter().any(|p| p.1 > 3690.0),
+        "the new points are missing"
+    );
+    for p in points {
+        assert!(
+            (3599.0..3701.0).contains(&p.1) && (7199.0..7201.0).contains(&p.2),
+            "{p:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn no_character_no_logbook() {
     let rec = Recorder::new(None);
@@ -704,17 +908,23 @@ fn no_character_no_logbook() {
 fn explored_share_of_the_land() {
     let mut e = crate::explored::Explored::default();
     e.walk(MapName::Overworld, 100.0, 100.0);
-    let land: BTreeMap<MapName, Vec<u32>> = [
+    let cells = |x: &[f32]| -> Vec<u32> {
+        let mut c: Vec<_> = (x.iter())
+            .map(|&x| crate::explored::cell_of(x, if x < 500. { x } else { 1000. }).unwrap())
+            .collect();
+        c.sort_unstable();
+        c
+    };
+    let same = |c: Vec<u32>| LandCells {
+        now: c.clone(),
+        before: c,
+    };
+    let land: BTreeMap<MapName, LandCells> = [
         (
             MapName::Overworld,
-            vec![
-                crate::explored::cell_of(100.0, 100.0).unwrap(),
-                crate::explored::cell_of(1000.0, 1000.0).unwrap(),
-                crate::explored::cell_of(2000.0, 1000.0).unwrap(),
-                crate::explored::cell_of(3000.0, 1000.0).unwrap(),
-            ],
+            same(cells(&[100.0, 1000.0, 2000.0, 3000.0])),
         ),
-        (MapName::Dlc, vec![]),
+        (MapName::Dlc, same(vec![])),
     ]
     .into();
     let pct = explored_pct(&land, &e);
@@ -724,6 +934,64 @@ fn explored_share_of_the_land() {
     let o = r.rec.overview(None, &pct);
     let x = o.totals.unwrap().explored_pct;
     assert_eq!((x.overworld, x.underground), (Some(25.0), None));
+
+    // The ways go by two of the four: what is explored off them still
+    // counts, and all of theirs is all there is to explore.
+    let pct = |now: &[f32], before: &[f32], walked: &[f32]| {
+        let mut e = crate::explored::Explored::default();
+        for &x in walked {
+            e.walk(MapName::Overworld, x, if x < 500. { x } else { 1000. });
+        }
+        let land = LandCells {
+            now: cells(now),
+            before: cells(before),
+        };
+        explored_pct(&[(MapName::Overworld, land)].into(), &e)[&MapName::Overworld]
+    };
+    let before = [100.0, 1000.0, 2000.0, 3000.0];
+    assert_eq!(pct(&[1000.0, 2000.0], &before, &[1000.0, 2000.0]), 100.0);
+    assert_eq!(pct(&[1000.0, 2000.0], &before, &[1000.0]), 50.0);
+    let off = pct(&[1000.0, 2000.0], &before, &[1000.0, 100.0]);
+    assert!((off - 200.0 / 3.0).abs() < 0.01, "{off}");
+    // More ground than before makes nobody's share smaller.
+    let more = [100.0, 1000.0, 2000.0, 3000.0, 4000.0];
+    assert_eq!(pct(&more, &before, &[100.0]), 25.0);
+    assert_eq!(pct(&more, &before, &more), 100.0);
+}
+
+/// The share is counted on the very ground the ways of the real maps go by.
+#[test]
+#[ignore = "requires the stock paths in CODEX_CARIA_PATHS"]
+fn the_explored_share_counts_the_ground_in_use() {
+    let dir = std::path::PathBuf::from(std::env::var_os("CODEX_CARIA_PATHS").unwrap());
+    let mut graphs = crate::navigate::Graphs::default();
+    graphs.set_dir(Some(dir.clone()));
+    for map in MapName::ALL {
+        let bytes = std::fs::read(dir.join(format!("{}.bin", map.as_str()))).unwrap();
+        let mut file = crate::paths::Graph::from_bytes(&bytes).unwrap();
+        file.set_inside(crate::navigate::inside_ranges(Some(&dir), map));
+        let land = land_cells(&file);
+        let g = graphs.raw(map, &|_| ()).unwrap();
+        let used: BTreeSet<u32> = (0..g.node_count() as u32)
+            .filter(|&n| !g.is_inside(n) && g.edges(n).next().is_some())
+            // The Chapel and the last fight: the records know nobody in there.
+            .filter(|&n| !crate::paths::beyond::apart(map, &g.position(n)))
+            .filter_map(|n| crate::explored::cell_of(g.position(n)[0], g.position(n)[1]))
+            .collect();
+        let now: BTreeSet<u32> = land.now.iter().copied().collect();
+        println!(
+            "{map:?}: {} cells before, {} now, {} with a way, {} and {} apart",
+            land.before.len(),
+            now.len(),
+            used.len(),
+            now.difference(&used).count(),
+            used.difference(&now).count()
+        );
+        assert!(now.len() < land.before.len() || map == MapName::Underground);
+        // A few steps of the old ground stay beside the new.
+        let apart = now.symmetric_difference(&used).count();
+        assert!(apart * 100 <= used.len(), "{map:?}: {apart} cells apart");
+    }
 }
 
 #[test]
@@ -1165,4 +1433,35 @@ fn kills_are_kept_on_disk_and_forgotten_with_all() {
     assert!(r.kills().is_empty());
     let r = Run::new(Some(&dir));
     assert_eq!(r.totals().kills, 0);
+}
+
+/// In the Chapel of Anticipation, where every game begins and no map of the
+/// game shows the player: the ways go on in there, the logbook as before.
+#[test]
+fn a_place_apart_is_written_down_as_before_the_ways_went_on_in_there() {
+    let start = |apart: bool| {
+        let mut r = Run::new(None);
+        for i in 1..=200 {
+            let t = T0 + i * 100;
+            let mut p = at(t, MapName::Overworld, 2840.0 + i as f32, 6608.0, 314.7);
+            p.block = "m10_01_00_00".into();
+            (p.inside, p.map) = (p.map, None);
+            p.apart = true;
+            if !apart {
+                p = p.for_records().into_owned();
+                assert_eq!((p.status, p.walking()), (Status::Unmapped, None));
+            }
+            r.live.deaths = u32::from(i > 150);
+            r.feed(p);
+        }
+        r.feed(loading(T0 + 21_000));
+        r.t = T0 + 22_000;
+        r.walk([3600.0, 7200.0], [3700.0, 7200.0], 2.0);
+        let t = r.totals();
+        assert!(near(t.walked_m, 100.0, 1.5), "walked {}", t.walked_m);
+        (r.kinds(), serde_json::to_value(r.overview()).unwrap())
+    };
+    let (now, before) = (start(true), start(false));
+    assert!(!now.0.iter().any(|k| k == "travel"), "{:?}", now.0);
+    assert_eq!(now, before);
 }

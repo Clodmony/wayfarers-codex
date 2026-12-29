@@ -129,13 +129,15 @@ pub fn init(follow: bool) -> Arc<ModFiles> {
             let (list, how) = folders();
             let files = ModFiles::scan(&list);
             log(&format!(
-                "mods: {} folders ({how}), {} files of the kinds read (map layouts {}, scripts {}, texts {}, menu {}; {:.2}s)",
+                "mods: {} folders ({how}), {} files of the kinds read (map layouts {}, scripts {}, talk scripts {}, texts {}, menu {}, objects' shapes {}; {:.2}s)",
                 list.len(),
                 files.len(),
                 files.below("/map/mapstudio").count(),
                 files.below("/event").count(),
+                files.below("/script/talk").count(),
                 files.below("/msg").count(),
                 files.below("/menu").count(),
+                files.below("/asset").count(),
                 started.elapsed().as_secs_f32()
             ));
             Arc::new(files)

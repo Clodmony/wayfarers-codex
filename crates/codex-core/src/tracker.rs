@@ -82,12 +82,17 @@ pub struct Position {
     pub layer: Layer,
     /// Where to draw the player: on which map, and where on it.
     pub map: Option<MapPoint>,
-    /// In a small dungeon (a cave, a catacomb: no map draws it): where
-    /// the player really is, as a pixel of the map of the dungeon's
-    /// grid. The walking paths go on in there; `map` keeps the last
-    /// position outside.
+    /// In a small dungeon (a cave, a catacomb: no map draws it), or in a
+    /// place the game's own map shows nobody in (`apart`): where the player
+    /// really is, as a pixel of the map of its grid. The walking paths go on
+    /// in there; `map` keeps the last position outside.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inside: Option<MapPoint>,
+    /// In the Chapel of Anticipation, the arenas of the last fight or the
+    /// Ancestor Spirits' grounds, which the game's rows only lead to
+    /// ([`WorldMapper::to_global_or_back`]).
+    #[serde(skip)]
+    pub apart: bool,
     /// Raw values for diagnosis.
     pub debug: Debug,
 }
@@ -135,8 +140,25 @@ impl Position {
             layer: Layer::Overworld,
             map: None,
             inside: None,
+            apart: false,
             debug: Debug::default(),
         }
+    }
+
+    /// The position as the records of a character take it (logbook, explored
+    /// map, deaths): a place apart is on no map for them, as it was before
+    /// the ways went on in there. A new character begins in one.
+    pub fn for_records(&self) -> std::borrow::Cow<'_, Position> {
+        if !self.apart {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(Position {
+            status: Status::Unmapped,
+            global: None,
+            inside: None,
+            apart: false,
+            ..self.clone()
+        })
     }
 
     /// Where the player stands for a walking path: the live point on a
@@ -396,9 +418,16 @@ impl Tracker {
         let frame = self.frame.unwrap_or(block);
         let local = add(raw, self.offset);
         // Unsure: no position at all rather than one in the wrong place.
-        let global = mapper.to_global(frame, local).filter(|_| !settling);
+        let placed = mapper.to_global(frame, local).filter(|_| !settling);
+        // Only while the game too counts the player in that block: the frame
+        // of the Chapel can outlast the cutscene that leaves it.
+        let back = (placed.is_none() && !settling && frame == block)
+            .then(|| mapper.to_global_or_back(frame, local))
+            .flatten();
+        let apart = back.is_some();
+        let global = placed.or(back);
         let layer = Layer::of(block, global.as_ref());
-        let live = global.as_ref().and_then(|g| {
+        let live = global.as_ref().filter(|_| !apart).and_then(|g| {
             let name = MapName::of(layer, g)?;
             Some((name, map_px(name, g)?))
         });
@@ -411,10 +440,11 @@ impl Tracker {
             y,
             live: live.is_some(),
         });
-        // A small dungeon: no map shows it, its frame is a true place.
+        // A small dungeon: no map shows it, its frame is a true place. So is
+        // a place apart.
         let inside = global
             .as_ref()
-            .filter(|_| layer == Layer::Dungeon)
+            .filter(|_| apart || layer == Layer::Dungeon)
             .and_then(|g| {
                 let name = MapName::walking(layer, g)?;
                 let [x, y] = map_px(name, g)?;
@@ -441,6 +471,7 @@ impl Tracker {
             global,
             map,
             inside,
+            apart,
             debug: Debug {
                 previous_block: BlockId(s.previous_block).name(),
                 havok: s.havok,
@@ -623,6 +654,81 @@ mod tests {
             dst: (60, 42, 36),
             dst_pos: [146.0, 15.0, -100.0],
         }])
+    }
+
+    /// The game's rows round the Chapel of Anticipation, and the graveyard's.
+    fn with_the_chapel() -> WorldMapper {
+        let row = |src, src_pos, dst, dst_pos| crate::coords::LegacyConv {
+            src,
+            src_pos,
+            dst,
+            dst_pos,
+        };
+        let mut rows = graveyard().rows().to_vec();
+        rows.push(row((10, 0, 0), [0.0; 3], (60, 34, 40), [-28.0, 80.0, 28.0]));
+        rows.push(row((10, 0, 0), [-514.0, 28.0, 200.0], (10, 1, 0), [0.0; 3]));
+        WorldMapper::new(rows)
+    }
+
+    #[test]
+    fn a_new_character_in_the_chapel_is_placed_for_the_ways_and_not_for_the_records() {
+        let m = with_the_chapel();
+        let mut t = Tracker::new();
+        let start = sample(b(10, 1, 0), -1, [-33.55, 39.08, -179.28], [0.0; 3]);
+        let p = t.update(&start, &m);
+        assert_eq!((p.status, p.apart), (Status::Tracking, true));
+        // On no map of the game, as in a cave: the ways go on in there.
+        assert!(p.map.is_none());
+        let at = p.walking().unwrap();
+        assert_eq!((Some(at), at.name), (p.inside, MapName::Overworld));
+        assert_eq!(p.layer, Layer::Overworld);
+        // What is written down of it is what was written down before: the
+        // reading of a mapper that has no row for the place.
+        let before = Tracker::new().update(&start, &graveyard());
+        assert_eq!(before.status, Status::Unmapped);
+        assert_eq!(*p.for_records(), before);
+        // The cutscene to the graveyard, with the frame still the Chapel's:
+        // never a place in there from the graveyard's metres.
+        let after = sample(
+            b(60, 42, 36),
+            b(18, 0, 0),
+            [-15.492483, 4.354681, 22.41468],
+            [208.0, -96.0, -112.0],
+        );
+        let p = t.update(&after, &m);
+        assert_eq!(
+            (p.status, p.frame.as_str()),
+            (Status::Unmapped, "m10_01_00_00")
+        );
+        assert!(p.global.is_none() && p.walking().is_none() && !p.apart);
+    }
+
+    #[test]
+    fn a_visit_to_the_chapel_keeps_the_last_place_outside() {
+        let m = with_the_chapel();
+        let mut t = Tracker::new();
+        let out = t.update(
+            &sample(b(60, 42, 36), -1, [-46.0, 92.0, 80.0], [0.0; 3]),
+            &m,
+        );
+        assert!(out.map.unwrap().live && !out.apart);
+        assert_eq!(*out.for_records(), out);
+        t.no_player(1);
+        let p = t.update(
+            &sample(b(10, 1, 0), -1, [-33.0, 39.0, -179.0], [0.0; 3]),
+            &m,
+        );
+        let kept = MapPoint {
+            live: false,
+            ..out.map.unwrap()
+        };
+        assert_eq!((p.map, p.apart), (Some(kept), true));
+        assert!(p.walking().is_some_and(|w| w.live));
+        let r = p.for_records();
+        assert_eq!(
+            (r.status, r.map, r.walking()),
+            (Status::Unmapped, Some(kept), None)
+        );
     }
 
     fn with_game(mut s: RawSample, block: i32, local: [f32; 3]) -> RawSample {

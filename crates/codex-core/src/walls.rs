@@ -1,6 +1,7 @@
 //! Nearby walls. Geometry uses map metres [east, south, height]. A miss
 //! is never evidence for closing a walk, even when a player has stopped.
 use crate::coords::MapName;
+use crate::kept::Kept;
 use crate::paths::Point;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -56,6 +57,10 @@ pub(crate) struct Book {
     plan: String,
     pub closed: Vec<Wall>,
     last: u64,
+    /// `walls.json` is there but could not be read (the page's sentence):
+    /// never saved over, read again at the next save.
+    #[serde(skip)]
+    held: Option<String>,
 }
 
 const LIMIT: usize = 512;
@@ -75,22 +80,22 @@ impl Book {
             .and_then(|b| serde_json::from_slice::<Plan>(&b).ok())
             .map(|p| p.fingerprint)
             .unwrap_or_default();
-        let saved = file
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
-            .filter(|b| {
-                b.closed.len() <= LIMIT
-                    && b.last < u64::MAX
-                    && b.closed.iter().enumerate().all(|(i, w)| {
-                        w.id > 0
-                            && w.id <= b.last
-                            && w.link.ends.iter().flatten().all(|v| v.abs() < 1e6)
-                            && b.closed[..i]
-                                .iter()
-                                .all(|x| x.id != w.id && !x.link.same(w.link))
-                    })
-            });
+        let mut held = None;
+        let saved = match file.as_ref().map(|p| (p, crate::kept::read_kept(p))) {
+            None | Some((_, Kept::Missing)) => None,
+            Some((_, Kept::Held(why))) => {
+                held = Some(crate::kept::held_sentence("walls.json", &why));
+                None
+            }
+            Some((p, Kept::Read(b))) => {
+                let book = Self::parse(&b);
+                if book.is_none() {
+                    // Kept: the next save would overwrite it.
+                    let _ = std::fs::rename(p, p.with_extension("json.unreadable"));
+                }
+                book
+            }
+        };
         let mut book = saved.unwrap_or_default();
         // Another build of the ways has other links. What the player marked
         // closes the ground there all the same, what the guide found it
@@ -98,7 +103,33 @@ impl Book {
         if book.plan != plan {
             book.closed.retain(|w| w.manual);
         }
-        Self { file, plan, ..book }
+        Self {
+            file,
+            plan,
+            held,
+            ..book
+        }
+    }
+
+    /// A walls file's book, if it parses and holds together.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(bytes).ok().filter(|b| {
+            b.closed.len() <= LIMIT
+                && b.last < u64::MAX
+                && b.closed.iter().enumerate().all(|(i, w)| {
+                    w.id > 0
+                        && w.id <= b.last
+                        && w.link.ends.iter().flatten().all(|v| v.abs() < 1e6)
+                        && b.closed[..i]
+                            .iter()
+                            .all(|x| x.id != w.id && !x.link.same(w.link))
+                })
+        })
+    }
+
+    /// Why `walls.json` is not saved, if it is held.
+    pub fn problem(&self) -> Option<&str> {
+        self.held.as_deref()
     }
 
     /// The closed links of a map, and whether the player marked each.
@@ -131,10 +162,32 @@ impl Book {
         Some(self.closed.remove(i))
     }
 
-    pub fn save(&self) -> bool {
-        self.file.as_ref().is_some_and(|p| {
-            crate::store::write_atomic(p, &serde_json::to_vec(self).unwrap()).is_ok()
-        })
+    /// Saves the walls; false if that failed. A held file is read again
+    /// first: still held, nothing is written; readable, its walls are
+    /// taken and the ones closed meanwhile added to them.
+    pub fn save(&mut self) -> bool {
+        let Some(p) = self.file.clone() else {
+            return false;
+        };
+        if self.held.is_some() {
+            let file = match crate::kept::read_once(&p) {
+                Kept::Held(_) => return false,
+                Kept::Missing => None,
+                Kept::Read(b) => Self::parse(&b),
+            };
+            self.held = None;
+            if let Some(mut f) = file {
+                if f.plan != self.plan {
+                    f.closed.retain(|w| w.manual);
+                }
+                for w in std::mem::take(&mut self.closed) {
+                    f.close(w.link, w.manual);
+                }
+                self.closed = f.closed;
+                self.last = f.last;
+            }
+        }
+        crate::store::write_atomic(&p, &serde_json::to_vec(self).unwrap()).is_ok()
     }
 }
 
@@ -623,6 +676,11 @@ mod tests {
         std::fs::write(&file, b"[bad").unwrap();
         let mut b = Book::load(Some(&dir));
         assert!(b.closed.is_empty());
+        // A file that does not parse is set aside, never saved over.
+        assert_eq!(
+            std::fs::read(file.with_extension("json.unreadable")).unwrap(),
+            b"[bad"
+        );
         let w = b.close(link(), true).unwrap();
         assert!(b.save());
         let mut restored = Book::load(Some(&dir));
@@ -636,6 +694,29 @@ mod tests {
         assert_eq!(Book::load(Some(&dir)).closed, [w]);
         assert!(restored.save());
         assert!(Book::load(Some(&dir)).closed.is_empty());
+        // A file that is there but cannot be read is never saved over;
+        // readable again, the walls closed meanwhile join its own.
+        let mut first = Book::load(Some(&dir));
+        let kept = first.close(link(), true).unwrap();
+        assert!(first.save());
+        let before = std::fs::read(&file).unwrap();
+        if crate::kept::hold_for_test(&file) {
+            let mut b = Book::load(Some(&dir));
+            assert!(b.problem().is_some_and(|p| p.contains("could not be read")));
+            let mut other = link();
+            other.ends[1][0] += 50.0;
+            b.close(other, true).unwrap();
+            assert!(!b.save());
+            crate::kept::release_for_test(&file);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(b.save());
+            assert!(b.problem().is_none());
+            let back = Book::load(Some(&dir));
+            assert_eq!(back.closed.len(), 2);
+            assert!(back.closed.iter().any(|w| w.link.same(kept.link)));
+        } else {
+            crate::kept::release_for_test(&file);
+        }
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 

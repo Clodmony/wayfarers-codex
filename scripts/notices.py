@@ -2,10 +2,9 @@
 
     python3 -I scripts/notices.py <cargo metadata JSON> <repo root> <out file>
 
-Lists every crate linked into wayfarers_codex.dll and the Windows release's
-install.exe (the normal dependencies of codex-dll and codex-install for the
-Windows target, as Cargo.lock pins them; proc-macro crates
-run only at build time and are left out) with its licence and the licence
+Lists every crate linked into wayfarers_codex.dll (the normal dependencies
+of codex-dll for the Windows target, as Cargo.lock pins them; proc-macro
+crates run only at build time and are left out) with its licence and the licence
 texts it ships, then the other things in the release that are not ours:
 Leaflet (embedded in the DLL's page), the fromsoftware-rs non-AI terms, the
 Rust standard library and the MinGW-w64 runtime. Identical licence texts are
@@ -22,9 +21,9 @@ meta_path, root, out_path = sys.argv[1:4]
 meta = json.load(open(meta_path))
 packages = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-OURS = {"codex-dll", "codex-core", "codex-map", "codex-items", "codex-install"}
+OURS = {"codex-dll", "codex-core", "codex-map", "codex-items"}
 
-roots = [p["id"] for p in meta["packages"] if p["name"] in ("codex-dll", "codex-install")]
+roots = [p["id"] for p in meta["packages"] if p["name"] == "codex-dll"]
 linked, stack = set(), list(roots)
 while stack:
     pid = stack.pop()
@@ -105,9 +104,8 @@ w("Wayfarer’s Codex: third-party notices")
 w("=" * 36)
 w("")
 w("Wayfarer’s Codex itself is licensed under MIT OR Apache-2.0 (LICENSE-MIT,")
-w("LICENSE-APACHE). wayfarers_codex.dll (and install.exe in the Windows")
-w("release) also contain the software listed below; each part keeps its own")
-w("licence, reproduced in this file.")
+w("LICENSE-APACHE). wayfarers_codex.dll also contains the software listed")
+w("below; each part keeps its own licence, reproduced in this file.")
 w("")
 w("wayfarers_codex.dll is based in part on the work of the Independent JPEG")
 w("Group (through the jpeg-encoder crate).")
@@ -133,7 +131,7 @@ w("   and the MinGW-w64 runtime start-up code linked by the Rust toolchain")
 w("   (mostly ZPL-2.1 and public domain; libgcc under GPL-3.0 with the GCC")
 w("   Runtime Library Exception), https://www.mingw-w64.org")
 w("")
-w("4. Rust crates linked into wayfarers_codex.dll and install.exe (from Cargo.lock)")
+w("4. Rust crates linked into wayfarers_codex.dll (from Cargo.lock)")
 w("")
 width = max(len(r[0]) for r in rows)
 for label, lic, source, note in rows:

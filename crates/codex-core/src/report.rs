@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::logfile;
+
 /// The folder in the data folder the reports go to.
 pub const REPORTS_DIR: &str = "reports";
 /// Only the newest are kept.
@@ -14,8 +16,8 @@ const KEPT: usize = 20;
 /// The log's lines in a report: the session's first and its last.
 const FIRST_LINES: usize = 150;
 const LAST_LINES: usize = 2_000;
-/// How much of the log's end is read.
-const READ: u64 = 4 << 20;
+/// How much of the log's end is read: a whole log and its last line.
+const READ: u64 = logfile::FULL + (64 << 10);
 /// The longest note.
 const NOTE: usize = 4_000;
 
@@ -33,15 +35,21 @@ pub struct Source {
 
 /// The log of the running session, shortened and cleaned.
 pub fn session_log(src: &Source) -> String {
-    let text = match read_end(&src.log) {
+    let mut text = match read_end(&src.log) {
         Ok(t) => t,
         Err(e) => return format!("(the log could not be read: {})", e.kind()),
     };
+    let is_start = |l: &str| l.contains("Wayfarer’s Codex ") && l.ends_with(" loaded");
+    // The log was full during this session: it began in the older one.
+    let whole = std::fs::metadata(&src.log).is_ok_and(|m| m.len() <= READ);
+    if whole
+        && !text.lines().any(is_start)
+        && let Ok(before) = read_end(&logfile::older(&src.log))
+    {
+        text.insert_str(0, &before);
+    }
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines
-        .iter()
-        .rposition(|l| l.contains("Wayfarer’s Codex ") && l.ends_with(" loaded"))
-        .unwrap_or(0);
+    let start = lines.iter().rposition(|l| is_start(l)).unwrap_or(0);
     let lines = &lines[start..];
     let mut out: Vec<String> = Vec::new();
     if lines.len() > FIRST_LINES + LAST_LINES {
@@ -286,6 +294,20 @@ mod tests {
         assert!(log.starts_with("[2] Wayfarer’s Codex 1 loaded\n[3] line 0\n"));
         assert!(log.contains("… 851 lines left out …") && log.ends_with("line 2999"));
         assert_eq!(log.lines().count(), FIRST_LINES + LAST_LINES + 1);
+
+        // The log was put aside during the session: its start is in the
+        // older one, which is not asked otherwise.
+        std::fs::write(
+            logfile::older(&src.log),
+            "[1] Wayfarer’s Codex 1 loaded\nold\n[2] Wayfarer’s Codex 1 loaded\nfirst\n",
+        )
+        .unwrap();
+        assert_eq!(session_log(&src), log);
+        std::fs::write(&src.log, "second\n").unwrap();
+        assert_eq!(
+            session_log(&src),
+            "[2] Wayfarer’s Codex 1 loaded\nfirst\nsecond"
+        );
 
         for i in 0..25 {
             let p = save(&src, 1_797_438_276_000 + i, "text").unwrap();
