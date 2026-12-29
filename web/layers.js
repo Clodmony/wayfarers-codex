@@ -35,6 +35,9 @@
     { id: "markers", label: "Markers", ...fromGroups("markers", [markerLayer]) },
     { id: "route", label: "Route", ...fromGroups("route", [routeLayer, legsLayer]) },
     { id: "explored", label: "Explored", ...fromGroups("explored", [exploredLayer]) },
+    { id: "partners", label: "Partners", ...fromGroups("partners", [coopLayer]) },
+    { id: "partner-routes", label: "Partners’ routes", ...fromGroups("partner-routes", [coopRouteLayer]) },
+    { id: "partner-trails", label: "Partners’ trails", ...fromGroups("partner-trails", [coopTrailLayer]) },
     // The logbook's (stage 33b): saved with the character on the PC.
     { id: "trail", label: "Your trail", ...codexLogbook.layer("trail") },
     { id: "journey", label: "Journey", ...codexLogbook.layer("journey") },

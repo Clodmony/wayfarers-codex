@@ -2,6 +2,7 @@
 //! so it can be tested on any platform.
 
 pub mod config;
+pub mod coop;
 pub mod coords;
 pub mod corridor;
 pub mod curve;
@@ -33,6 +34,7 @@ pub mod report;
 pub mod selftest;
 pub mod server;
 pub mod store;
+pub mod together;
 pub mod tour;
 pub mod tracker;
 pub mod travel;

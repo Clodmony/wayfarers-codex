@@ -82,7 +82,7 @@
       </svg>
       <div>
         <h1>Wayfarer’s <span>Codex</span></h1>
-        <span id="version" class="brand-sub"></span>
+        <span class="brand-sub"><span id="version"></span><a id="update-new" target="_blank" rel="noopener noreferrer" hidden>Update available</a></span>
       </div>
     </div>
     <nav id="maptabs" class="maptabs" role="tablist" aria-label="Maps">
@@ -244,6 +244,13 @@
         </div>
         <!-- web/report.js: hidden on phones and tablets (the log is the PC's). -->
         <p class="report-row"><button id="report-open" class="link small" type="button" hidden>Report a problem</button></p>
+        <!-- web/update.js: asks GitHub for the newest version, at the game's start and when pressed. -->
+        <div class="update-row">
+          <button id="update-check" class="link small" type="button">Check for updates</button>
+          <p id="update-state" class="small" role="status" hidden></p>
+          <a id="update-get" class="button small" target="_blank" rel="noopener noreferrer" hidden>See what’s new and download</a>
+          <label class="switch small"><input type="checkbox" id="update-auto"> Check when the game starts (asks github.com)</label>
+        </div>
       </section>
 
       <section id="pane-markers" role="tabpanel" aria-labelledby="tab-markers" hidden>
@@ -451,6 +458,14 @@
           <dt>Local (m)</dt><dd id="local">–</dd>
           <dt>Updates/s</dt><dd id="rate">–</dd>
         </dl>
+        <h2 class="explored-title">Co-op partners (experimental)</h2>
+        <label class="switch"><input type="checkbox" id="coop-share"> Share with partners in my session</label>
+        <p class="muted small">New, and hardly tried with real partners yet: please report what goes wrong.
+          For Seamless Co-op; both of you switch it on. Partners who also have this mod see your name, level, health, position, trail and
+          route, and you see theirs. You can also follow one route together.
+          Invaders get nothing. It goes from game to game through Steam.</p>
+        <p id="coop-state" class="muted" role="status"></p>
+        <ul id="coop-list"></ul>
         <h2 class="explored-title">The explored map</h2>
         <p id="explored-state" class="muted">Where your character has been, per character, kept on this PC.</p>
         <label class="switch"><input type="checkbox" id="explored-record"> Record where I go (map cells of 64 m
@@ -587,11 +602,13 @@
   <script src="/devices.js"></script>
   <script src="/ui.js"></script>
   <script src="/explored.js"></script>
+  <script src="/coop.js"></script>
   <script src="/logbook.js"></script>
   <script src="/logbook-view.js"></script>
   <script src="/layers.js"></script>
   <script src="/tips.js"></script>
   <script src="/report.js"></script>
+  <script src="/update.js"></script>
   <script src="/awake.js"></script>
   <script src="/pad.js"></script>
 </body>

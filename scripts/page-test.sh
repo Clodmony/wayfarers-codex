@@ -232,6 +232,24 @@ echo overworld > "$OUT/place.txt"
 PREVIEW_PLACE_FILE=$OUT/place.txt PREVIEW_HOLD_FILE=$OUT/place.txt-hold start_preview "$OUT/maps-data"
 run maps "$OUT/place.txt" || status=1
 stop_preview
+# Co-op partners, pretended: the phase writes who is in the session.
+mkdir -p "$OUT/coop-data"
+echo '[]' > "$OUT/partners.json"
+PREVIEW_PARTNERS_FILE=$OUT/partners.json PREVIEW_NO_CAVE=1 start_preview "$OUT/coop-data"
+run coop "$OUT/partners.json" || status=1
+stop_preview
+# Two whole mods as partners, each with a page of its own; the second one
+# on a port of its own, stopped with all others at the end.
+if [[ -z ${PAGE_PHASES:-} || " $PAGE_PHASES " == *" together "* ]]; then
+  mkdir -p "$OUT/tog-mail" "$OUT/tog-b"
+  PREVIEW_COOP_MAIL="$OUT/tog-mail:2:1:Bo" PREVIEW_NO_CAVE=1 \
+    "$CARGO_TARGET_DIR/debug/examples/page-preview" "$MAP" "$OUT/tog-b" "$((PORT + 100))" >> "$OUT/preview.out" 2>&1 &
+  PREVIEWS+=("$!")
+fi
+mkdir -p "$OUT/tog-a"
+PREVIEW_COOP_MAIL="$OUT/tog-mail:1:2:Ada" PREVIEW_NO_CAVE=1 start_preview "$OUT/tog-a"
+run together "http://localhost:$((PORT + 100))" || status=1
+stop_preview
 mkdir -p "$OUT/nodlc-data"
 PREVIEW_NO_DLC=1 start_preview "$OUT/nodlc-data"
 run nodlc || status=1

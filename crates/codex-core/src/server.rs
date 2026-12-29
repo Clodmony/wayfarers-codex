@@ -67,6 +67,10 @@
 //!   `config.toml`).
 //! - `GET /api/session`: who is asking (this PC, a paired device or not)
 //!   and, with access, the mod's version.
+//! - `GET /api/coop`: the co-op partners with this mod; `PUT` `{share}`;
+//!   `GET /api/coop/more?key=1`: one's route, way and trail;
+//!   `POST /api/coop/together` `{key, on}` or `{key, undo}`: one route
+//!   followed together.
 //! - `POST /api/pair` (other devices): pair with the code shown on the PC.
 //! - This PC only: `GET /api/lan`, `POST /api/lan` (on/off),
 //!   `POST /api/lan/code` (new code), `DELETE /api/lan/devices[/<id>]`,
@@ -296,6 +300,15 @@ pub struct ItemsStatus {
     pub gathered: bool,
 }
 
+/// `/api/coop`: the partners in the session who have the mod.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CoopView {
+    pub ready: bool,
+    /// The player shares their own data with them.
+    pub share: bool,
+    pub partners: Vec<crate::coop::Partner>,
+}
+
 /// The items' settings shared by every page (`/api/items/settings`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct ItemsSettings {
@@ -453,6 +466,9 @@ struct HubState {
     /// Bumped whenever the explored map grows, is forgotten, its character
     /// changes or recording is switched.
     explored_rev: u64,
+    /// The co-op partners (`/api/coop`), and whether the link works here.
+    coop: CoopView,
+    coop_rev: u64,
     /// Bumped (at most once a second) when the logbook's overview changed.
     logbook_rev: u64,
 }
@@ -905,6 +921,7 @@ pub struct Hub {
     place_stops: Mutex<Option<PlaceStopsOf>>,
     /// What blocks the items: the gates, what the game has now.
     item_gates: Mutex<GateFeed>,
+    coop_link: Mutex<crate::coop::Link>,
     /// The player's world state the DLL read last (stage 57), for the path
     /// thread to take (never the game's thread: the graphs are cut anew).
     observations: Mutex<Observations>,
@@ -1058,6 +1075,7 @@ struct Change {
     items_rev: Option<u64>,
     guide_rev: Option<u64>,
     explored_rev: Option<u64>,
+    coop_rev: Option<u64>,
     logbook_rev: Option<u64>,
 }
 
@@ -1070,6 +1088,7 @@ struct Revs {
     path: u64,
     guide: u64,
     explored: u64,
+    coop: u64,
     logbook: u64,
 }
 
@@ -1786,6 +1805,7 @@ impl Hub {
     /// and saves changes there.
     pub fn attach_guide(&self, dir: &std::path::Path) {
         self.load_items_settings(dir);
+        self.load_coop(dir);
         let (settings, problems) = GuideSettings::load(dir);
         for p in &problems {
             self.log(&format!("guide: {p}"));
@@ -2542,6 +2562,7 @@ impl Hub {
                     && s.path_rev == revs.path
                     && s.guide_rev == revs.guide
                     && s.explored_rev == revs.explored
+                    && s.coop_rev == revs.coop
                     && s.logbook_rev == revs.logbook
             })
             .ok()?;
@@ -2554,9 +2575,11 @@ impl Hub {
         let path = (guard.path_rev != revs.path).then_some(guard.path_rev);
         let guide = (guard.guide_rev != revs.guide).then_some(guard.guide_rev);
         let explored = (guard.explored_rev != revs.explored).then_some(guard.explored_rev);
+        let coop = (guard.coop_rev != revs.coop).then_some(guard.coop_rev);
         let logbook = (guard.logbook_rev != revs.logbook).then_some(guard.logbook_rev);
         (position.is_some()
             || explored.is_some()
+            || coop.is_some()
             || logbook.is_some()
             || data.is_some()
             || lan.is_some()
@@ -2571,6 +2594,7 @@ impl Hub {
             guide_rev: guide,
             items_rev: items,
             explored_rev: explored,
+            coop_rev: coop,
             logbook_rev: logbook,
         })
     }
@@ -2585,9 +2609,173 @@ impl Hub {
                 path: s.path_rev,
                 guide: s.guide_rev,
                 explored: s.explored_rev,
+                coop: s.coop_rev,
                 logbook: s.logbook_rev,
             })
             .unwrap_or_default()
+    }
+
+    // --- co-op partners -------------------------------------------------------
+
+    pub fn coop(&self) -> CoopView {
+        self.state
+            .lock()
+            .map(|s| s.coop.clone())
+            .unwrap_or_default()
+    }
+
+    fn change_coop(&self, f: impl FnOnce(&mut CoopView)) {
+        if let Ok(mut s) = self.state.lock() {
+            let before = s.coop.clone();
+            f(&mut s.coop);
+            if s.coop != before {
+                s.coop_rev += 1;
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// Whether partners can be reached in this game at all.
+    pub fn set_coop_ready(&self, ready: bool) {
+        self.change_coop(|c| c.ready = ready);
+    }
+
+    pub fn set_partners(&self, partners: Vec<crate::coop::Partner>) {
+        self.change_coop(|c| c.partners = partners);
+    }
+
+    /// One step of the link to the partners, over `carrier`; a few times
+    /// a second, on a thread of its own.
+    pub fn coop_step(
+        &self,
+        carrier: &mut dyn crate::coop::Carrier,
+        name: &str,
+        about: crate::coop::About,
+        heading: Option<f32>,
+        now_ms: u64,
+    ) {
+        use crate::coop::{Own, Place, Way};
+        let Ok(mut link) = self.coop_link.lock() else {
+            return;
+        };
+        let place = (self.latest())
+            .filter(|p| p.status == Status::Tracking && !p.settling)
+            .and_then(|p| p.inside.or(p.map))
+            .map(|p| Place {
+                map: p.name,
+                x: p.x,
+                y: p.y,
+                live: p.live,
+                heading,
+            });
+        let mut own = Own {
+            name: name.into(),
+            place,
+            about,
+            ..Own::default()
+        };
+        let trail = |map, since| {
+            self.with_logbook(|r| r.trail(map, Some(since)).pieces)
+                .unwrap_or_default()
+        };
+        if link.slow_due(now_ms) {
+            own.route = self.with_store(|s| s.followed_for_partners()).flatten();
+            let way = self.path_view().path.filter(|p| p.found);
+            own.way = way.filter(|_| own.route.is_some()).map(|p| Way {
+                map: p.map,
+                points: p.points.iter().map(|q| [q[0], q[1]]).collect(),
+            });
+            own.trail = Some(&trail);
+        }
+        let moved = link.step(carrier, &own, self.coop_shares(), now_ms);
+        let before = (!moved).then(|| link.partners());
+        let edited = self.with_store(|s| link.together(carrier, s, now_ms)) == Some(true);
+        if before.is_none_or(|b| b != link.partners()) {
+            self.set_partners(link.partners());
+        }
+        drop(link);
+        if edited {
+            self.data_changed();
+        }
+    }
+
+    /// `/api/coop/together`: one route with the partner `key`, or a change
+    /// of theirs taken back.
+    fn coop_together(&self, key: u32, on: Option<bool>, undo: Option<u32>) -> Result<(), String> {
+        let Ok(mut link) = self.coop_link.lock() else {
+            return Err("not now".into());
+        };
+        if let Some(on) = on {
+            self.with_store(|s| link.switch_together(key, on, s))
+                .unwrap_or_else(|| Err("the routes are not read yet".into()))?;
+        }
+        if undo.is_some_and(|note| !link.undo(key, note)) {
+            return Err("this change can no longer be undone".into());
+        }
+        Ok(())
+    }
+
+    /// Whether somebody is still shown: then steps go on with nobody in
+    /// the session.
+    pub fn coop_met(&self) -> bool {
+        self.state.lock().is_ok_and(|s| !s.coop.partners.is_empty())
+    }
+
+    /// The page preview's pretended partners: what [`Hub::coop_more`]
+    /// answers for each of them.
+    pub fn set_partner_more(&self, more: Option<crate::coop::More>) {
+        if let Ok(mut link) = self.coop_link.lock() {
+            link.pretended = more;
+        }
+    }
+
+    /// `/api/coop/more?key=1`: a partner's route, way and trail.
+    fn coop_more(&self, key: u32) -> Option<crate::coop::More> {
+        self.coop_link.lock().ok()?.more(key).cloned()
+    }
+
+    /// Reads `[coop] share` of the data folder's `config.toml` (on unless
+    /// switched off).
+    fn load_coop(&self, dir: &std::path::Path) {
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
+        // Experimental: nothing is shared until the player switches it on.
+        let on = crate::config::values(&text, "coop")
+            .into_iter()
+            .rfind(|(k, _, _)| k == "share")
+            .is_some_and(|(_, v, _)| v == "true");
+        self.change_coop(|c| c.share = on);
+    }
+
+    /// Switches the sharing with partners, and saves it.
+    pub fn set_coop_share(&self, share: bool) -> Result<(), String> {
+        let dir = self.guide.lock().ok().and_then(|g| g.dir.clone());
+        if let Some(dir) = dir {
+            // Under the LAN lock: the LAN switch writes config.toml too.
+            self.with_lan(|_| {
+                let path = dir.join("config.toml");
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(format!("config.toml: {e}")),
+                };
+                let text = crate::config::set(
+                    &text,
+                    "coop",
+                    "share",
+                    &share.to_string(),
+                    "# Wayfarer’s Codex settings.\n",
+                );
+                crate::store::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|| Err("settings unavailable".into()))?;
+        }
+        self.change_coop(|c| c.share = share);
+        Ok(())
+    }
+
+    /// Whether the player shares with the partners in the session.
+    pub fn coop_shares(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.coop.share)
     }
 
     // --- travel to a grace -----------------------------------------------------
@@ -5419,6 +5607,29 @@ fn serve_lookup(stream: &mut TcpStream, hub: &Hub, path: &str, query: &str) -> s
     }
 }
 
+fn handle_coop(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Change {
+        share: bool,
+    }
+    match req.method.as_str() {
+        "GET" => respond_json(stream, "200 OK", &hub.coop()),
+        "PUT" => match serde_json::from_slice::<Change>(&req.body) {
+            Ok(c) => match hub.set_coop_share(c.share) {
+                Ok(()) => respond_json(stream, "200 OK", &hub.coop()),
+                Err(e) => respond_error(stream, "400 Bad Request", &e),
+            },
+            Err(e) => respond_error(stream, "400 Bad Request", &format!("bad settings: {e}")),
+        },
+        _ => respond(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            "method not allowed\n",
+        ),
+    }
+}
+
 fn handle_items_settings(stream: &mut TcpStream, hub: &Hub, req: &Request) -> std::io::Result<()> {
     match req.method.as_str() {
         "GET" => respond_json(stream, "200 OK", &hub.items_settings()),
@@ -5883,6 +6094,31 @@ fn route(
     }
     if path == "/api/guide" {
         return handle_guide(&mut stream, hub, req);
+    }
+    if path == "/api/coop/more" && req.method == "GET" {
+        let key = (query.split('&')).find_map(|kv| kv.strip_prefix("key=")?.parse().ok());
+        return match key.and_then(|k| hub.coop_more(k)) {
+            Some(more) => respond_json(&mut stream, "200 OK", &more),
+            None => respond_error(&mut stream, "404 Not Found", "no such partner"),
+        };
+    }
+    if path == "/api/coop/together" && req.method == "POST" {
+        #[derive(serde::Deserialize)]
+        struct Ask {
+            key: u32,
+            on: Option<bool>,
+            undo: Option<u32>,
+        }
+        return match serde_json::from_slice::<Ask>(&req.body) {
+            Ok(a) => match hub.coop_together(a.key, a.on, a.undo) {
+                Ok(()) => respond_json(&mut stream, "200 OK", &hub.coop()),
+                Err(e) => respond_error(&mut stream, "409 Conflict", &e),
+            },
+            Err(e) => respond_error(&mut stream, "400 Bad Request", &format!("bad request: {e}")),
+        };
+    }
+    if path == "/api/coop" {
+        return handle_coop(&mut stream, hub, req);
     }
     if path == "/api/items/settings" {
         return handle_items_settings(&mut stream, hub, req);
@@ -6907,9 +7143,14 @@ fn stream_events(mut stream: TcpStream, hub: &Hub, who: &Who) -> std::io::Result
     let mut explored_recording = view.recording;
     write_event(&mut stream, "explored", &serde_json::json!({ "all": view }))?;
     write_event(&mut stream, "logbook", &hub.logbook_view())?;
+    write_event(&mut stream, "coop", &hub.coop())?;
     loop {
         match hub.wait_change(seq, revs, KEEPALIVE) {
             Some(change) => {
+                if let Some(rev) = change.coop_rev {
+                    revs.coop = rev;
+                    write_event(&mut stream, "coop", &hub.coop())?;
+                }
                 if let Some(rev) = change.logbook_rev {
                     revs.logbook = rev;
                     write_event(&mut stream, "logbook", &hub.logbook_view())?;
@@ -10517,6 +10758,40 @@ mod tests {
     }
 
     #[test]
+    fn sharing_with_partners_is_saved_and_the_page_is_told() {
+        let dir = test_dir("coop-share");
+        std::fs::write(dir.join("config.toml"), "[items]\nhidden = \"runes\"\n").unwrap();
+        let hub = Hub::new();
+        hub.attach_lan(Lan::open(&dir));
+        hub.attach_guide(&dir);
+        hub.set_coop_ready(true);
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        let (st, v) = call(addr, "GET", "/api/coop", "");
+        assert_eq!(
+            (st, &v["share"], &v["ready"]),
+            (200, &false.into(), &true.into()),
+            "nothing is shared until it is switched on"
+        );
+        for share in [true, false] {
+            let body = format!("{{\"share\":{share}}}");
+            let (st, v) = call(addr, "PUT", "/api/coop", &body);
+            assert_eq!((st, &v["share"]), (200, &share.into()));
+            assert_eq!(hub.coop_shares(), share);
+            let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+            assert!(text.contains(&format!("share = {share}")));
+            assert!(text.contains("hidden = \"runes\""));
+            let again = Hub::new();
+            again.attach_guide(&dir);
+            assert_eq!(again.coop_shares(), share);
+        }
+        for bad in ["", "{}", r#"{"share":"no"}"#] {
+            assert_eq!(call(addr, "PUT", "/api/coop", bad).0, 400, "{bad}");
+        }
+        assert_eq!(call(addr, "DELETE", "/api/coop", "").0, 405);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn items_settings_are_saved_in_config_toml() {
         let dir = test_dir("items-settings");
         std::fs::write(
@@ -11605,6 +11880,8 @@ mod tests {
             "/api/items/list",
             "/api/items/picked",
             "/api/items/settings",
+            "/api/coop",
+            "/api/coop/more?key=1",
             "/icons/items.json",
             "/icons/items-64.png",
             "/api/details",

@@ -27,6 +27,11 @@ pub const PAGE: Assets = &[
         body: include_str!("../../../web/explored.js"),
     },
     Asset {
+        path: "/coop.js",
+        content_type: JS,
+        body: include_str!("../../../web/coop.js"),
+    },
+    Asset {
         path: "/logbook.js",
         content_type: JS,
         body: include_str!("../../../web/logbook.js"),
@@ -130,6 +135,11 @@ pub const PAGE: Assets = &[
         path: "/report.js",
         content_type: JS,
         body: include_str!("../../../web/report.js"),
+    },
+    Asset {
+        path: "/update.js",
+        content_type: JS,
+        body: include_str!("../../../web/update.js"),
     },
     Asset {
         path: "/awake.js",

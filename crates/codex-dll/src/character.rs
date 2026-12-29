@@ -18,15 +18,7 @@ static LOGGED: Mutex<Option<String>> = Mutex::new(None);
 /// The character of `player`, or `None` while its name is empty (the
 /// game is still loading it).
 pub fn read(player: &PlayerIns) -> Option<Character> {
-    // SAFETY: the player's own game data, which the game keeps for as long
-    // as the player object lives; read on the game's frame thread.
-    let data = unsafe { player.player_game_data.as_ref() };
-    let raw = &data.character_name;
-    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-    let name = String::from_utf16_lossy(&raw[..len]);
-    if name.trim().is_empty() {
-        return None;
-    }
+    let name = name(player)?;
     // A save slot the game does not give (should not happen): -1.
     let slot = unsafe { GameMan::instance() }.map_or(-1, |g| g.save_slot);
     let c = Character::new(slot, &name);
@@ -41,4 +33,14 @@ pub fn read(player: &PlayerIns) -> Option<Character> {
         *last = Some(c.key.clone());
     }
     Some(c)
+}
+
+/// The character's name, or `None` while the game is still loading it.
+pub fn name(player: &PlayerIns) -> Option<String> {
+    // SAFETY: the player's own game data, which the game keeps for as long
+    // as the player object lives; read on the game's frame thread.
+    let data = unsafe { player.player_game_data.as_ref() };
+    let raw = &data.character_name;
+    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    Some(String::from_utf16_lossy(&raw[..len])).filter(|n| !n.trim().is_empty())
 }

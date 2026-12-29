@@ -1084,7 +1084,10 @@ body.lb-viewing #panel,body.lb-viewing #mapwrap { visibility: hidden; }
 
 /* "Report a problem" (web/report.js). */
 .report-row { margin: 18px 0 4px; }
-button#report-open { flex: none; color: var(--muted); text-decoration: underline; min-height: 30px; }
+.update-row { display: grid; justify-items: start; gap: 8px; margin: 10px 0 4px; }
+.update-row p { margin: 0; }
+#update-new { margin-left: 8px; color: var(--accent); letter-spacing: 0; white-space: nowrap; }
+button#report-open, button#update-check { flex: none; color: var(--muted); text-decoration: underline; min-height: 30px; }
 .report { width: 560px; max-width: calc(100% - 32px); max-height: 88vh; overflow: auto; padding: 22px; color: var(--text);
   background: var(--panel); border: 1px solid #657079; border-radius: 8px; }
 .report::backdrop { background: #070d12bd; }
@@ -1095,3 +1098,22 @@ button#report-open { flex: none; color: var(--muted); text-decoration: underline
 #report-text { max-height: 34vh; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #report-state { overflow-wrap: anywhere; user-select: text; }
 .report-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 16px; }
+
+/* Co-op partners (coop.js). */
+.partner-arrow-tip { position: absolute; width: 0; height: 0; }
+.partner-arrow-tip::before { content: ""; position: absolute; left: -6px; top: -21px; border: 6px solid transparent; border-top: 0; border-bottom: 10px solid currentColor; }
+.partner-dot { filter: drop-shadow(0 0 2px #000); }
+.leaflet-tooltip.partner-name {
+  background: rgb(21 19 15 / 80%); border: 0; box-shadow: none; padding: 1px 6px; font-weight: 600;
+}
+.leaflet-tooltip.partner-name::before { display: none; }
+#coop-list { list-style: none; margin: 0 0 8px; padding: 0; }
+#coop-list .coop-route { display: block; }
+#coop-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0; overflow-wrap: anywhere; }
+#coop-list .partner-key { flex: none; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 50%; }
+#coop-list li > span:nth-child(2) { flex: 1 1 60%; }
+#coop-list button { flex: none; }
+#coop-list .coop-together { flex: 1 1 100%; padding-left: 20px; }
+#coop-list .coop-together p { margin: 2px 0 6px; }
+#coop-list .coop-together .switch { margin-bottom: 0; }
+#toast button { pointer-events: auto; margin-left: 8px; }

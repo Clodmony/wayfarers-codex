@@ -20,8 +20,8 @@ body:
     id: version
     attributes:
       label: Wayfarer’s Codex version
-      description: The version in the release zip's name, or in the log's first line ("Wayfarer’s Codex 0.5.8 loaded").
-      placeholder: "0.5.8"
+      description: The version in the release zip's name, or in the log's first line ("Wayfarer’s Codex 0.5.9 loaded").
+      placeholder: "0.5.9"
     validations:
       required: true
   - type: dropdown

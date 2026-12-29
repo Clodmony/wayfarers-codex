@@ -201,7 +201,7 @@ impl Default for Lan {
 
 /// Random bytes from the OS (`ProcessPrng` on Windows, `getrandom` on
 /// Linux). Never a weaker fallback.
-fn random<const N: usize>() -> Option<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Option<[u8; N]> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).ok()?;
     Some(b)

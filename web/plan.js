@@ -1107,6 +1107,11 @@ function waypointRow(r, w, i) {
       el("span", { class: "wp-distance" }),
       ...mapTag(r.waypoints, w),
       ...(state === "pending" ? [] : [el("span", { class: "wp-tag", textContent: state })]),
+      ...(window.codexCoop?.reachedBy(r, w) || []).map((p) => {
+        const tag = el("span", { class: "wp-tag wp-tag-partner", title: `${p.name} has reached it`, textContent: `✓ ${p.name}` });
+        tag.style.color = p.colour;
+        return tag;
+      }),
       ...(quest ? [el("span", { class: "wp-tag wp-tag-quest", textContent: need && need.lost ? "out of reach" : "needs quest" })] : []),
       ...(gate ? [el("span", { class: `wp-tag wp-tag-gate${gate.lock ? " wp-tag-lock" : ""}`, title: gate.text, textContent: gate.tag })] : []))),
     el("button", { class: "wp-focus", "aria-label": `Show ${which} on the map`,
@@ -1684,7 +1689,7 @@ function updateGuide() {
       t += window.codexWalk.noteText(w.notes) + then;
     }
     else if (w && w.found === false) t += ` · ${NO_PATH}`;
-    else if (w && w.building !== undefined) t += ` · paths ${w.building}%`;
+    else if (w && w.building !== undefined) t += ` · ${w.building}`;
     $("hud-text").textContent = t;
     $("hud").title = w && w.found === false ? (window.codexWalk.REASON_TEXT[w.reason] || "") : w && w.noWayIn ? NO_WAY_IN_TITLE : "";
     arrow.style.transform = `rotate(${deg.toFixed(0)}deg)`;
@@ -1740,7 +1745,7 @@ function updateGuide() {
   } else if (w && w.found === false) {
     walkText = ` · ${NO_PATH}`;
     walkTitle = window.codexWalk.REASON_TEXT[w.reason] || "";
-  } else if (w && w.building !== undefined) walkText = ` · paths ${w.building}%`;
+  } else if (w && w.building !== undefined) walkText = ` · ${w.building}`;
   $("hud-text").textContent = name + walkText + (p.live ? "" : " (from last known position)");
   $("hud-range").hidden = false;
   $("hud-range").textContent = fmtDistance(dist) + " " + compass(deg);

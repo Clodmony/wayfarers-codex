@@ -33,7 +33,7 @@ if (LOGBOOK_WINDOW) {
 // picked-up items' flags ({all} or {add, remove}), guide() when the in-game
 // guide's settings or suggestion changed, explored(msg) with the explored
 // map ({all} or {add}), logbook(overview) when the logbook changed.
-const hooks = { position: [], data: [], open: [], lan: [], shown: [], path: [], items: [], picked: [], gates: [], guide: [], explored: [], logbook: [] };
+const hooks = { position: [], data: [], open: [], lan: [], shown: [], path: [], items: [], picked: [], gates: [], guide: [], explored: [], logbook: [], coop: [] };
 
 // The maps, in tab order, and their names on the page.
 const MAPS = ["overworld", "underground", "dlc"];
@@ -572,6 +572,7 @@ async function checkAccess() {
     const s = await (await fetch("/api/session", { cache: "no-store" })).json();
     if (!s.access) location.replace("/");
     showVersion(s.version);
+    if (s.access) window.codexUpdate?.launch(s.version);
     return true;
   } catch {
     return false; // no answer: game closed or LAN access off
@@ -635,6 +636,7 @@ function connect() {
     try { v = JSON.parse(e.data); } catch { /* read it anew */ }
     hooks.logbook.forEach((f) => f(v));
   });
+  on("coop", (e) => hooks.coop.forEach((f) => f(JSON.parse(e.data))));
   on("bye", (e) => {
     es.close();
     stream.es = null;

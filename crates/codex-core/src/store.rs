@@ -264,6 +264,20 @@ pub struct NewRoute {
     pub quest: String,
 }
 
+impl NewRoute {
+    /// An empty route.
+    pub(crate) fn named(name: &str) -> Self {
+        NewRoute {
+            format: None,
+            version: None,
+            name: name.into(),
+            radius_m: DEFAULT_RADIUS_M,
+            waypoints: Vec::new(),
+            quest: String::new(),
+        }
+    }
+}
+
 /// The waypoint the player is on the way to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextWaypoint {
@@ -1393,7 +1407,7 @@ impl Store {
     }
 
     /// Parses and checks a stored or imported route file.
-    fn parse_route_file(text: &str) -> Result<RouteFile, String> {
+    pub(crate) fn parse_route_file(text: &str) -> Result<RouteFile, String> {
         let file: RouteFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if file.format != ROUTE_FORMAT {
             return Err(format!("not a route file (format {:?})", file.format));
@@ -1818,6 +1832,58 @@ impl Store {
         self.routes.remove(id);
         self.forget(id);
         Ok(())
+    }
+
+    /// The folder all of it is kept in.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A route's rev and file.
+    pub(crate) fn route_file(&self, id: &str) -> Option<(u64, RouteFile)> {
+        self.routes.get(id).map(|r| (r.rev, r.file.clone()))
+    }
+
+    /// One waypoint of a partner's, checked as an imported one is.
+    pub(crate) fn clean_waypoint(w: &Waypoint) -> Option<Waypoint> {
+        let (_, _, all) = clean_route("", DEFAULT_RADIUS_M, std::slice::from_ref(w), 0).ok()?;
+        all.into_iter().next()
+    }
+
+    /// The shared route's waypoints ([`crate::together`]), as they are
+    /// with the partner's changes.
+    pub(crate) fn put_waypoints(
+        &mut self,
+        id: &str,
+        waypoints: Vec<Waypoint>,
+    ) -> Result<(), StoreError> {
+        let stored = self.routes.get(id).ok_or(StoreError::NotFound)?;
+        let edit = RouteEdit {
+            rev: stored.rev,
+            name: stored.file.name.clone(),
+            radius_m: stored.file.radius_m,
+            waypoints,
+            quest: None,
+            by_hand: false,
+        };
+        self.update_route(id, &edit).map(|_| ())
+    }
+
+    /// The route followed, for the co-op partners: with what is reached of
+    /// it, without the places of the player's own deaths.
+    pub fn followed_for_partners(&self) -> Option<crate::coop::Followed> {
+        let mut file = self.routes.get(self.active.as_deref()?)?.file.clone();
+        file.waypoints.retain(|w| !w.death);
+        file.progress
+            .retain(|d| file.waypoints.iter().any(|w| w.id == d.waypoint));
+        file.for_death = false;
+        let next = self.next_waypoint().filter(|n| !n.waypoint.death);
+        Some(crate::coop::Followed {
+            next: next.map(|n| n.waypoint.id),
+            file,
+            together: false,
+            id: self.active.clone().unwrap_or_default(),
+        })
     }
 
     /// The route as a file to share: no progress.

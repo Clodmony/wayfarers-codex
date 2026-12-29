@@ -66,7 +66,9 @@ phone shows the time itself.
 - **Back to where you died, and passed waypoints:** when you die, the
   place your runes lie (the game's own bloodstain; with no runes to drop,
   the place of death) becomes the next waypoint of the route you follow,
-  or of a new quick route, so the guide leads back at once. There is one
+  or of a new quick route, so the guide leads back at once. This also
+  works if you left the game while dead: after the respawn on the next
+  start. There is one
   such waypoint: the next death replaces it, it goes once you are there,
   and you can remove it like any other. A waypoint you passed stays until
   you pass the next one, and a route walked to its end is no longer shown
@@ -656,6 +658,35 @@ phone shows the time itself.
   grace light as a line or as rays and how bright it is, which parts of
   the drawn guide, its colour,
   and for which walks a Site of Grace is suggested for fast travel.
+- **Co-op partners (Seamless Co-op; experimental):** in the **Position**
+  tab. It is new and has hardly been tried with real partners yet, so it is
+  off until you switch on **Share with partners in my session**. When a
+  partner in your session has this mod too (0.5.9 or newer) and has
+  switched it on as well, you see each other on the map, each partner in a
+  colour of their own:
+  - their position with name and the way they look, and in the list their
+    level and health;
+  - the route they follow, the way to their next waypoint, and their trail
+    (everything their logbook has recorded for that character);
+  - **Layers** has **Partners**, **Partners’ routes** and **Partners’
+    trails**, each of them can be switched off;
+  - **Copy to my routes** makes a copy of their route among yours.
+
+  **Follow one route together:** switch it on, and once your partner has
+  done so too, you both have a route **Together with …**. Whoever switched
+  it on first brings what is left of the route they follow. From then on
+  each of you adds, moves, renames and removes waypoints as in any other
+  route, and it is changed for both. The page tells you what your partner
+  changed, with **Undo**. Each of you is guided your own way and ticks off
+  your own waypoints; a “✓ name” shows what the other has reached. Your own
+  routes are never touched. It is remembered for this partner. Deleting the
+  route ends it on your side only.
+
+  **What is sent, and to whom:** name, level, health, position, trail and
+  route, from game to game through Steam, only to partners in your session
+  who have the mod. Invaders and anyone the mod is not sure about get
+  nothing. While **Share with partners in my session** is off, nothing is
+  sent, and you don’t see them either.
 - **Position tab:** the raw position values, and the explored map's
   settings (see above).
 - **Follow** keeps the map centred on you (and brings you back to your own
@@ -705,6 +736,20 @@ is sent by the mod: "Open the form on GitHub" opens the project's form with
 the version and the place filled in, and you attach the file there. The
 newest 20 reports are kept in `wayfarers_codex/reports`. Phones and tablets
 do not show the button, as the log is on the PC.
+
+## Check for updates
+
+When the game starts, the page asks GitHub for the number of the newest
+version. If there is a newer one, "Update available" shows beside the
+version at the top and opens its page with the changes and the download.
+Nothing is downloaded or installed by itself: close the game and replace
+`wayfarers_codex.dll`, as always.
+
+At the end of the Route tab, "Check for updates" asks right away, and
+"Check when the game starts" switches the check off (each browser keeps
+its own choice). The mod in the game does not ask by itself: your browser does,
+and GitHub sees what it sees of any visitor (your internet address and
+browser), nothing about your game.
 
 ## In the game: the guide
 
@@ -990,10 +1035,11 @@ mod on its first start:
 | `routes/` | One file per route. |
 | `markers.json` | Your markers. |
 | `state.json` | The route you follow. |
-| `config.toml` | Settings (`[lan] enabled`, the item categories hidden on the map and `follow_mods = false` when mods are not followed under `[items]`, the guide's under `[guide]`, with `style = "drawn"`, `"grace"` or `"both"`, `brightness = "day"`, `"clear"` or `"subtle"`, and `height_m = 1.2`, `[explored] record = false` when the explored map is not recorded, and `[travel] button = false` when "Travel here" is hidden). |
+| `config.toml` | Settings (`[lan] enabled`, `[coop] share = true` when you share with co-op partners, the item categories hidden on the map and `follow_mods = false` when mods are not followed under `[items]`, the guide's under `[guide]`, with `style = "drawn"`, `"grace"` or `"both"`, `brightness = "day"`, `"clear"` or `"subtle"`, and `height_m = 1.2`, `[explored] record = false` when the explored map is not recorded, and `[travel] button = false` when "Travel here" is hidden). |
 | `explored/` | The explored map, one file per character (`slot<n>-<number>.json`: the save slot and a number made from the name; the name is inside, to show it), a few KB each. |
 | `logbook/` | The logbook, one folder per character (named as the explored map's files): `events.jsonl` (what happened, a line each), `trail-<map>.bin` (where you went), `totals.json` (the statistics) and `settings.json`. A whole playthrough stays a few MB. |
 | `profile-mods/` | A copy of the mods you added to `wayfarers-codex.me3` and `wayfarers-codex-coop.me3` (their `[[packages]]` and `[[natives]]` entries), one text file for each profile, updated on every start. When a new release's zip has replaced a profile, the mod puts the entries back from here and the page asks for a restart. Edit the profile, not these files. Removed with the mod when you uninstall it. |
+| `coop/` | The routes followed together with co-op partners, one file each. A partner’s Steam ID is not in it, only a number made from it. |
 | `devices.json` | Paired phones and tablets (no passwords, only a fingerprint of each device's key). |
 | `items.json` | The item list built from your game files, with names and descriptions in your game's language, and the merchants with their stock (about 1.9 MB). Rebuilt by itself after a game update, a language change or a change of the loaded mods. Do not share it: it is made of the game's data. |
 | `details.json` | The facts in the popups (item numbers, skills, boss health and resistances), read from your running game, in your game's language (about 260 KB). Rebuilt by itself with the item list. Do not share it: it is made of the game's data. |

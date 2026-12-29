@@ -983,7 +983,12 @@
   // controller that may not work the page yet (Steam's overlay).
   if (!LOGBOOK_WINDOW && options.has("controller")) {
     showTab("position");
-    $("pad-title").scrollIntoView({ block: "start" });
+    // Again while the lines above it are filled in, until the player acts.
+    const show = new ResizeObserver(() => $("pad-title").scrollIntoView({ block: "start" }));
+    show.observe($("pane-position"));
+    const done = () => show.disconnect();
+    for (const e of ["wheel", "pointerdown", "keydown"]) addEventListener(e, done, { once: true, passive: true });
+    setTimeout(done, 4000);
   }
 
   // For the page test.

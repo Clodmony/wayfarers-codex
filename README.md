@@ -75,10 +75,16 @@ from the game’s data and can be wrong in places, so look where you go.
   the mod loader [me3](https://me3.help/), which starts the game without
   Easy Anti-Cheat and blocks online matchmaking. Never use it online.
   Works alongside Seamless Co-op.
+- **Co-op partners (Seamless Co-op, experimental):** if both of you have
+  this mod and switch it on, you see each other on the map with route and
+  trail, and can follow and edit one route together.
 - **No game files are shipped.** On the first start the mod builds the maps
   from your own game files, in a few seconds each.
 - **Your data stays on your PC.** The page is served by the mod itself at
-  `http://localhost:47811`; no internet, no account.
+  `http://localhost:47811`; no account. Your browser asks GitHub when
+  the game starts whether there is a newer version; you can switch that
+  off. Only if you switch on sharing in co-op, partners with this mod get
+  your name, level, health, position, trail and route through Steam.
 - Linux (Steam with Proton) and Windows (Steam).
 - **Not affiliated with or endorsed by FromSoftware or Bandai Namco.** No
   game files are included: everything the mod shows is read from your own

@@ -36,7 +36,7 @@ const UNSUPPORTED_AFTER_FRAMES: u32 = 600;
 /// How often the server tries again while its port is taken.
 const SERVE_RETRY: Duration = Duration::from_secs(5);
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -337,6 +337,8 @@ struct FrameState {
     /// The logbook's readings of the character (stage 33).
     logbook: crate::logbook::Reader,
     logbook_panics: u32,
+    coop: crate::coop::Coop,
+    coop_panics: u32,
     #[cfg(feature = "game-tests")]
     /// The character dies once after the self-test (test runs only).
     death_test: Option<crate::logbook::DeathTest>,
@@ -1179,6 +1181,15 @@ impl FrameState {
                 log("travel: the frame's step crashed (caught)");
             }
         }
+        // The co-op link: never again after a few panics.
+        if self.coop_panics < 3 {
+            let (coop, frame) = (&mut self.coop, self.frame_count);
+            let ins: &eldenring::cs::PlayerIns = player;
+            if catch_unwind(AssertUnwindSafe(|| coop.frame(ins, frame))).is_err() {
+                self.coop_panics += 1;
+                log("coop: the frame's step crashed (caught)");
+            }
+        }
         self.hub.publish(position);
     }
 }
@@ -1362,6 +1373,7 @@ fn start(hmodule: usize) {
     let mut state = FrameState {
         travel,
         travel_panics: 0,
+        coop: crate::coop::Coop::new(&hub),
         hub,
         tracker: Tracker::new(),
         mapper: None,
@@ -1488,6 +1500,7 @@ fn start(hmodule: usize) {
         character: None,
         logbook: Default::default(),
         logbook_panics: 0,
+        coop_panics: 0,
         #[cfg(feature = "game-tests")]
         death_test: DLL_DIR
             .get()

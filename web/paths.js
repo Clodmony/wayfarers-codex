@@ -296,7 +296,9 @@ function walkGuide(next, p) {
   if (!walk.on || !v || v.world_epoch % 2 === 1) return null;
   const st = v.status || {};
   if (st.state === "building") {
-    return { building: st.total ? Math.floor((100 * st.done) / st.total) : 0 };
+    // Nothing to count while the graphs wait for the mod's other lists or
+    // are only read again: a share is shown while they are built.
+    return { building: st.total ? `paths ${Math.floor((100 * st.done) / st.total)}%` : "getting the paths ready" };
   }
   // Off (an unsupported game version) or failed (a notice says so).
   if (st.state !== "ready") return null;

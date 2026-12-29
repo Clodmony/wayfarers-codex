@@ -119,6 +119,50 @@ use codex_core::server::{self, Hub, ItemsState, ItemsStatus, MapState, MapStatus
 use codex_core::store::Store;
 use codex_core::tracker::{RawSample, Tracker};
 
+/// Two previews as co-op partners: each message is a file.
+struct FileMail {
+    folder: PathBuf,
+    me: u64,
+    them: u64,
+    n: u64,
+}
+
+impl codex_core::coop::Carrier for FileMail {
+    fn peers(&mut self) -> Vec<codex_core::coop::Peer> {
+        vec![codex_core::coop::Peer {
+            id: self.them,
+            friend: true,
+        }]
+    }
+
+    fn send(&mut self, to: u64, bytes: &[u8], _sure: bool) {
+        self.n += 1;
+        let to = self.folder.join(to.to_string());
+        let new = to.join(format!("{:09}.new", self.n));
+        let _ = std::fs::create_dir_all(&to);
+        if std::fs::write(&new, bytes).is_ok() {
+            let _ = std::fs::rename(&new, new.with_extension("msg"));
+        }
+    }
+
+    fn receive(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let Ok(dir) = std::fs::read_dir(self.folder.join(self.me.to_string())) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = (dir.flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "msg"))
+            .collect();
+        files.sort();
+        (files.iter())
+            .filter_map(|f| {
+                let bytes = std::fs::read(f).ok()?;
+                std::fs::remove_file(f).ok()?;
+                Some((self.them, bytes))
+            })
+            .collect()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let map_dir = PathBuf::from(
@@ -563,6 +607,44 @@ fn main() {
     let mut banner = String::new();
     let reports = std::env::var_os("PREVIEW_REPORTS").map(PathBuf::from);
     let real_paths = std::env::var_os("PREVIEW_REAL_PATHS").is_some();
+    // Pretended co-op partners: a JSON list as `/api/coop` has it.
+    let partners_file = std::env::var_os("PREVIEW_PARTNERS_FILE").map(PathBuf::from);
+    if partners_file.is_some() {
+        hub.set_coop_ready(true);
+    }
+    // Or a real partner: another preview, over files in a folder both know.
+    // PREVIEW_COOP_MAIL=<folder>:<my number>:<theirs>:<my name>.
+    if let Ok(mail) = std::env::var("PREVIEW_COOP_MAIL") {
+        let part: Vec<&str> = mail.rsplitn(4, ':').collect();
+        let [name, theirs, mine, folder] = part[..] else {
+            panic!("PREVIEW_COOP_MAIL=<folder>:<me>:<them>:<name>");
+        };
+        let mut post = FileMail {
+            folder: folder.into(),
+            me: mine.parse().expect("my number"),
+            them: theirs.parse().expect("their number"),
+            n: 0,
+        };
+        let (hub, name) = (hub.clone(), name.to_string());
+        hub.set_coop_ready(true);
+        std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            loop {
+                let about = codex_core::coop::About {
+                    level: Some(50),
+                    health: Some(100),
+                };
+                hub.coop_step(
+                    &mut post,
+                    &name,
+                    about,
+                    Some(90.0),
+                    begun.elapsed().as_millis() as u64,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(125));
+            }
+        });
+    }
     let no_cave = std::env::var("PREVIEW_NO_CAVE").as_deref() == Ok("1");
     let mut place = String::from("overworld");
     let mut player_ptr = 1usize;
@@ -654,6 +736,13 @@ fn main() {
             hub.try_set_live(codex_core::logbook::preview::live(14, play, deaths));
         }
         hub.publish(tracker.update(&sample, &mapper));
+        if let Some(file) = &partners_file {
+            let list = std::fs::read(file).ok().filter(|_| hub.coop_shares());
+            let list = list.and_then(|t| serde_json::from_slice(&t).ok());
+            hub.set_partners(list.unwrap_or_default());
+            let more = std::fs::read(file.with_extension("more")).ok();
+            hub.set_partner_more(more.and_then(|t| serde_json::from_slice(&t).ok()));
+        }
         if let Some(json) = reports
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join("guidetest.json")).ok())

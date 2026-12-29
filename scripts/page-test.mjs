@@ -42,7 +42,7 @@
 // address is read at run time and never printed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { basename, join } from "node:path";
 import { launchFirefox } from "./firefox-bridge.mjs";
 import { launchBrowser } from "./headless-browser.mjs";
@@ -127,6 +127,8 @@ const firefox = FIREFOX ? await launchFirefox(browser, profile) : null;
 const { proc, kill } = firefox || launchBrowser(browser, profile, [
   "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
   `--user-data-dir=${profile}`, "--window-size=1280,800",
+  // web/update.js asks GitHub: never from a test.
+  "--host-resolver-rules=MAP api.github.com 127.0.0.1:9",
   "--remote-debugging-port=0", "about:blank",
 ]);
 let stopping = false;
@@ -3503,6 +3505,22 @@ async function paths() {
   await check("the path is drawn instead of the straight line", async () => (await a.eval("map.hasLayer(pathLine) && pathLine.getLatLngs().length > 3"))
     && (await a.eval("guideLine.getLatLngs().length")) === 0);
   await shot(a, "page-paths.png");
+  // Before the graphs are there: a share only while they are built.
+  const waits = await a.eval(`(() => {
+    const w = codexWalk.walk, kept = [w.view, plan.player];
+    const says = (status, inside) => {
+      w.view = { ...kept[0], path: null, status: { state: "building", ...status } };
+      plan.player = { ...kept[1], inside };
+      updateGuide();
+      return $("hud-text").textContent;
+    };
+    try {
+      return [null, "m30_00"].flatMap((inside) => [says({ waiting: true, done: 0, total: 0 }, inside), says({ done: 468, total: 1872 }, inside)]);
+    } finally { [w.view, plan.player] = kept; updateGuide(); }
+  })()`);
+  await check("paths not there yet: no share while they wait, one while they are built", waits.length === 4
+    && [0, 2].every((i) => waits[i].includes(" · getting the paths ready") && !waits[i].includes("%"))
+    && [1, 3].every((i) => waits[i].includes(" · paths 25%")), () => waits.join(" | "));
   await inLayers(a, "#paths-on");
   await sleep(300);
   await check("Path off: the straight line, no path", async () => !(await a.eval("map.hasLayer(pathLine)"))
@@ -4533,6 +4551,161 @@ async function guideNone() {
   await check("no grace light: still the drawn guide shown", async () => await a.eval(`$("guide-style-drawn").checked
     && !$("guide-style-note").hidden`));
   await a.close();
+}
+
+// --- co-op partners ------------------------------------------------------------------
+
+// `dataDir` is the file with the pretended partners (as /api/coop has them).
+async function coopPhase() {
+  const file = dataDir;
+  const partner = (key, name, place, more = {}) => ({ key, name, version: "0.5.9", newer: false, place, quiet: false, ...more });
+  const at = (x, y, m = "overworld", live = true) => ({ map: m, x, y, live });
+  const errors = [];
+  const listen = (page) => page.ws.addEventListener("message", (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+  });
+  const says = (list) => { writeFileSync(`${file}.new`, JSON.stringify(list)); renameSync(`${file}.new`, file); };
+  const a = await openPage(`${base}/?zoom=0`);
+  await a.eval(`followBox.checked = false; map.setView(ll(${CX}, ${CY}), 0, { animate: false }); 0`);
+  listen(a);
+  const names = () => a.eval(`[...document.querySelectorAll(".partner-name")].map((e) => e.textContent).sort().join(",")`);
+  const dots = () => a.eval(`[...codexCoop.dots.values()].filter((d) => map.hasLayer(d)).length`);
+  await check("coop: off until it is switched on, and called experimental", async () => await a.waitFor(`$("coop-state").textContent.startsWith("Off")`, 3000)
+    && await a.eval(`!$("coop-share").checked && !$("coop-share").disabled && [...document.querySelectorAll("h2")].some((h) => h.textContent === "Co-op partners (experimental)")`));
+  await a.eval(`$("coop-share").click(); 0`);
+  await check("coop: nobody there: said so in the settings, nothing on the map", async () =>
+    await a.waitFor(`$("coop-state").textContent.includes("Nobody")`, 3000) && await dots() === 0);
+  const nasty = "<img src=x onerror=alert(1)>";
+  says([partner(1, "Ada", at(CX + 60, CY - 40)), partner(2, nasty, at(CX - 80, CY + 30)), partner(3, "Far", at(4000, 5000, "underground"))]);
+  await check("coop: two partners on this map, by name", async () => await a.waitFor(`document.querySelectorAll(".partner-name").length === 2`, 4000)
+    && await dots() === 2 && await names() === ["Ada", nasty].sort().join(","), names);
+  await check("coop: a name is text, never a part of the page", async () => await a.eval(`!document.querySelector(".partner-name img, #coop-list img")`));
+  await check("coop: each in a colour of their own, not the player's", async () => await a.eval(`(() => {
+    const c = [...codexCoop.dots.values()].map((d) => d.options.fillColor); return new Set([...c, marker.options.fillColor]).size === c.length + 1; })()`));
+  await check("coop: the third is listed with their map", async () => await a.eval(`$("coop-list").children.length === 3
+    && $("coop-list").textContent.includes("Underground")`));
+  says([partner(1, "Ada", at(CX + 90, CY - 40)), partner(3, "Far", at(4000, 5000, "underground"))]);
+  await check("coop: one moves, one leaves", async () => await a.waitFor(`document.querySelectorAll(".partner-name").length === 1
+    && Math.abs(codexCoop.dots.get(1).getLatLng().lng - ${CX + 90}) < 0.1`, 4000));
+  await inLayers(a, "#layers-partners");
+  await check("coop: the layer hides them", async () => (await names()) === "");
+  await inLayers(a, "#layers-partners");
+  await check("coop: and shows them again", async () => (await names()) === "Ada");
+  // What is larger: the route with its way, and the trail.
+  const wp = (id, x, y) => ({ id, name: `Stop ${id}`, x, y, map: "overworld" });
+  writeFileSync(file.replace(/json$/, "more"), JSON.stringify({
+    route: { next: 2, file: { format: "wayfarers-codex-route", version: 1, name: "Ada's round", radius_m: 15,
+      waypoints: [wp(1, CX + 20, CY), wp(2, CX + 60, CY + 50), wp(3, CX - 40, CY + 60)], progress: [{ waypoint: 1, state: "reached", unix_ms: 1 }] } },
+    way: { map: "overworld", points: [[CX + 90, CY - 40], [CX + 60, CY + 50]] },
+    trail: { overworld: [[[CX, CY - 90], [CX + 90, CY - 40]], [[CX - 90, CY], [CX - 60, CY]]] },
+  }));
+  says([partner(1, "Ada", at(CX + 90, CY - 40), { about: { level: 87, health: 60 }, route_rev: 1, trail_rev: 1 }), partner(3, "Far", at(4000, 5000, "underground"))]);
+  const drawn = (c) => a.eval(`document.querySelectorAll("path.${c}").length`);
+  await check("coop: the partner's route, way and trail are drawn", async () => await a.waitFor(`document.querySelectorAll("path.partner-stop").length === 3`, 5000)
+    && await drawn("partner-route") === 1 && await drawn("partner-way") === 1 && await drawn("partner-trail") === 2);
+  await check("coop: in the partner's colour, not the own route's", async () => await a.eval(`document.querySelector("path.partner-way").getAttribute("stroke") === codexCoop.colour(1)`));
+  await check("coop: level, health and the route's progress in the list", async () => await a.waitFor(`["level 87", "60 % health", "Ada's round, 1 of 3"].every((t) => $("coop-list").textContent.includes(t))`, 3000),
+    () => a.eval(`$("coop-list").textContent`));
+  await inLayers(a, "#layers-partner-routes");
+  await check("coop: the routes' layer hides the route only", async () => await drawn("partner-stop") === 0 && await drawn("partner-trail") === 2);
+  await inLayers(a, "#layers-partner-routes");
+  await inLayers(a, "#layers-partner-trails");
+  await check("coop: the trails' layer hides the trail only", async () => await drawn("partner-stop") === 3 && await drawn("partner-trail") === 0);
+  await inLayers(a, "#layers-partner-trails");
+  const picture = await a.call("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(outDir, "coop-partner.png"), Buffer.from(picture.result.data, "base64"));
+  await a.eval(`document.querySelector("#coop-list .coop-copy").click(); 0`);
+  await a.idle();
+  await check("coop: Copy to my routes makes it a route of one's own, nothing reached", async () => {
+    const r = (await a.data()).routes.find((x) => x.name === "Ada's round");
+    return !!r && r.waypoints.length === 3 && !(r.progress || []).length;
+  });
+  await a.eval(`document.querySelectorAll("#coop-list .coop-show")[1].click(); 0`);
+  await check("coop: Show on map opens the partner's map at them", async () => await a.waitFor(`shownMap === "underground"
+    && document.querySelector(".partner-name")?.textContent === "Far"`, 4000));
+  await a.eval(`showMap("overworld"); 0`);
+  says([partner(1, "Ada", at(CX + 90, CY - 40), { quiet: true }), partner(4, "New", null, { newer: true })]);
+  await check("coop: a silent one is pale, a newer mod is told", async () => await a.waitFor(`codexCoop.dots.get(1).options.fillOpacity < 0.5
+    && $("coop-list").textContent.includes("newer version")`, 4000));
+  await a.eval(`$("coop-share").click(); 0`);
+  await check("coop: sharing off: saved, nobody seen", async () => await a.waitFor(`$("coop-state").textContent.startsWith("Off")
+    && !document.querySelector(".partner-name")`, 4000));
+  const b = await openPage(`${base}/`);
+  listen(b);
+  await check("coop: the switch is off on the next page too", async () => await b.waitFor(`!$("coop-share").checked`, 3000));
+  await b.eval(`$("coop-share").click(); 0`);
+  await check("coop: on again: they are back on both pages", async () => await a.waitFor(`$("coop-share").checked
+    && codexCoop.view.partners.length === 2`, 4000) && await b.waitFor(`codexCoop.view.partners.length === 2`, 4000));
+  check("coop: no script error on the pages", errors.length === 0, errors.slice(0, 3).join(" | "));
+}
+
+// Two mods, Ada's page `a` and Bo's page `b`, following one route together.
+async function togetherPhase() {
+  const errors = [];
+  const open = async (url) => {
+    const page = await openPage(url);
+    page.ws.addEventListener("message", (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+    });
+    await page.eval(`showTab("route"); 0`);
+    return page;
+  };
+  const a = await open(`${base}/`);
+  const b = await open(`${dataDir}/`);
+  const wp = (name, x, y) => ({ name, x: CX + x, y: CY + y, map: "overworld" });
+  const own = await a.eval(`api("POST", "/api/routes", ${JSON.stringify({ name: "Ada's own", waypoints: [wp("One", 200, 0), wp("Two", 240, 40), wp("Three", 280, 0)] })})
+    .then((r) => api("POST", "/api/active", { route: r.id }).then(() => r.id))`);
+  const names = (page) => page.eval(`(plan.data.routes.find((r) => r.id === codexCoop.view.partners[0]?.together?.route)?.waypoints || []).map((w) => w.name).join(",")`);
+  const both = async (want, ms = 5000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await names(a) === want && await names(b) === want) return true;
+    return false;
+  };
+  const say = async () => `${await names(a)} / ${await names(b)}`;
+  const box = `document.querySelector("#coop-list .coop-together input")`;
+  const says = `document.querySelector("#coop-list .coop-together").textContent`;
+  const seen = `codexCoop.view.partners.length === 1 && !!${box}`;
+  await a.waitFor(`!$("coop-share").disabled`, 4000);
+  await a.eval(`$("coop-share").click(); 0`);
+  await sleep(1500);
+  await check("together: one alone shares: neither sees the other", async () => await a.eval(`codexCoop.view.share && !codexCoop.view.partners.length`)
+    && await b.eval(`!codexCoop.view.share && !codexCoop.view.partners.length`));
+  await b.eval(`$("coop-share").click(); 0`);
+  await check("together: where the other looks is shown", async () => await a.waitFor(`document.querySelector(".partner-arrow-tip")?.style.transform === "rotate(90deg)"`, 8000));
+  await check("together: each sees the other", async () => await a.waitFor(seen, 8000) && await b.waitFor(seen, 8000));
+  await a.eval(`${box}.click(); 0`);
+  await check("together: one alone waits, the other is asked and gets nothing", async () => await a.waitFor(`${says}.includes("Waiting until Bo")`, 4000)
+    && await b.waitFor(`${says}.includes("Ada wants")`, 4000) && !(await b.data()).routes.length);
+  await b.eval(`${box}.click(); 0`);
+  await check("together: both on: Ada's route is there for both, and followed", async () => await both("One,Two,Three")
+    && (await a.data()).active === "together-with-bo" && (await b.data()).active === "together-with-ada", say);
+  await check("together: Ada's own route stays", async () => (await a.data()).routes.find((r) => r.id === own)?.waypoints.length === 3);
+  await b.eval(`editRoute((c) => { c.waypoints.push(${JSON.stringify(wp("Golden Seed", 300, 60))}); }); 0`);
+  await check("together: Bo adds one: it comes by itself, and Ada is told", async () => await both("One,Two,Three,Golden Seed")
+    && await a.waitFor(`!$("toast").hidden && $("toast").textContent.includes("Bo added “Golden Seed”") && !!document.querySelector("#toast .coop-undo")`, 3000),
+    async () => `${await say()}; ${await a.eval(`$("toast").textContent`)}`);
+  await check("together: who made the change is not told of it", async () => !(await b.eval(`$("toast").textContent`)).includes("Golden Seed"));
+  await a.clickSel("#toast .coop-undo");
+  await check("together: Undo in the note takes it back for both", async () => await both("One,Two,Three"), say);
+  await Promise.all([a.eval(`editRoute((c) => { c.waypoints.unshift(${JSON.stringify(wp("From Ada", 180, 0))}); }); 0`),
+    b.eval(`editRoute((c) => { c.waypoints.splice(1, 1); }); 0`)]);
+  await check("together: two edits at the same moment both stay", async () => await both("From Ada,One,Three"), say);
+  await b.eval(`document.querySelector("#waypoints .wp-row .wp-state").click(); 0`);
+  await check("together: Bo's tick shows at Ada's waypoint, and is not Ada's", async () => await a.waitFor(`document.querySelector("#waypoints .wp-row .wp-tag-partner")?.textContent === "✓ Bo"
+    && document.querySelectorAll(".wp-tag-partner").length === 1`, 5000) && !(await a.data()).routes.find((r) => r.id === "together-with-bo").progress.length);
+  await check("together: the shared route is drawn once", async () => await a.waitFor(`codexCoop.more.get(codexCoop.view.partners[0].key)?.route?.together === true`, 6000)
+    && await a.eval(`document.querySelectorAll("path.partner-stop").length`) === 0);
+  const picture = await a.call("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(outDir, "together.png"), Buffer.from(picture.result.data, "base64"));
+  await b.eval(`${box}.click(); 0`);
+  await a.waitFor(`${says}.includes("Waiting until Bo")`, 4000);
+  await a.eval(`editRoute((c) => { c.waypoints.length = 1; }); 0`);
+  await sleep(1000);
+  await check("together: off at Bo's: the route stays there as it was", async () => (await b.data()).routes.find((r) => r.id === "together-with-ada")?.waypoints.length === 3);
+  await b.eval(`${box}.click(); 0`);
+  await check("together: on again: both as one", async () => await both("From Ada"), say);
+  check("together: no script error on the pages", errors.length === 0, errors.slice(0, 3).join(" | "));
 }
 
 // --- quick routes, Go here, right-click, the explored map (stage 17b) ------------------
@@ -9388,6 +9561,43 @@ async function padPhase() {
   await tap("b");
   await check("report: B closes it", async () => await a.waitFor(`!$("report").open`, 2000));
 
+  // 13d. "Check for updates" and "Update available" (a made-up GitHub here:
+  // `tag` is its newest release, a number an error's status; the real one
+  // is out of the test browser's reach).
+  await a.eval(`window.hub = { asked: [], tag: "v0.0.1" }; window.realFetch = window.fetch;
+    window.fetch = (u, o) => String(u).startsWith("/") ? realFetch(u, o) : (hub.asked.push([String(u), o]), hub.tag === null ? Promise.reject(new TypeError("offline"))
+      : Promise.resolve(typeof hub.tag === "number" ? new Response("{}", { status: hub.tag }) : new Response(JSON.stringify({ tag_name: hub.tag, html_url: "https://example.com/bad" })))); 0`);
+  const HUB_KEY = "wayfarers-codex.update", HUB_PAGE = "https://github.com/Clodmony/wayfarers-codex/releases/tag/v";
+  const upd = () => a.eval(`$("update-state").hidden ? "" : $("update-state").textContent`);
+  const askHub = async (tag) => { await a.eval(`hub.tag = ${JSON.stringify(tag)}; $("update-check").click(); 0`); await a.waitFor(`!$("update-check").disabled`, 4000); return upd(); };
+  // The game started `hours` after the last question to GitHub.
+  const startHub = async (tag, hours) => { await a.eval(`hub.tag = ${JSON.stringify(tag)}; hub.asked.length = 0;
+    0`); await a.eval(`(async () => { const now = Date.now; Date.now = () => now() + ${hours} * 3600e3; try { await codexUpdate.launch(pageVersion); } finally { Date.now = now; } return 0; })()`);
+    return a.eval(`hub.asked.length`); };
+  await check("update: asked for by itself when the page reached the mod", async () => await a.eval(`$("update-auto").checked && JSON.parse(localStorage.getItem("${HUB_KEY}")).asked > Date.now() - 600000`));
+  await check("update: no note without an answer", async () => await a.eval(`$("update-new").hidden && $("update-state").hidden`));
+  await check("update: a start with the newest version says nothing", async () => (await startHub("v0.0.1", 2)) === 1 && (await upd()) === "" && await a.eval(`$("update-new").hidden`), upd);
+  await check("update: only the release is asked for, without cookies or the page's address", async () => await a.eval(`hub.asked.length === 1
+    && hub.asked[0][0] === "https://api.github.com/repos/Clodmony/wayfarers-codex/releases/latest" && hub.asked[0][1].credentials === "omit" && hub.asked[0][1].referrerPolicy === "no-referrer"`));
+  await a.eval(`localStorage.getItem("${HUB_KEY}") && (hub.tag = "v99.10.2", 0)`);
+  await check("update: a start with a newer one shows the note beside the version", async () => (await startHub("v99.10.2", 5)) === 1
+    && (await visible(a, "#update-new")) && await a.eval(`$("update-new").textContent === "Update available" && $("update-new").href === "${HUB_PAGE}99.10.2"
+      && $("update-new").parentElement.contains($("version")) && $("update-get").href === "${HUB_PAGE}99.10.2"`), upd);
+  await a.eval(`$("update-check").scrollIntoView({ block: "center" }); 0`);
+  await shot(a, "page-update.png");
+  await check("update: a reload within the hour shows it without asking again", async () => { await a.eval(`$("update-new").hidden = true; 0`);
+    return (await startHub("v99.10.2", 0)) === 0 && await a.eval(`!$("update-new").hidden`); });
+  await check("update: a start offline stays quiet and keeps the note", async () => (await startHub(null, 9)) === 1 && await a.eval(`!$("update-new").hidden`) && !/reached/.test(await upd()), upd);
+  await check("update: pressed, the newest version is told so and the note goes", async () => /^You have the newest version \(\d+\.\d+\.\d+\)\.$/.test(await askHub("v0.0.1"))
+    && await a.eval(`$("update-get").hidden && $("update-new").hidden`), upd);
+  await check("update: compares numbers, not letters", async () => await a.eval(`codexUpdate.newer("0.5.10", "0.5.9") && codexUpdate.newer("v0.6.0", "0.5.9") && codexUpdate.newer("1.0.0", "0.9.9")
+    && !codexUpdate.newer("0.5.9", "0.5.10") && !codexUpdate.newer("0.5.8", "0.5.8") && !codexUpdate.newer("<b>9.9.9</b>", "0.5.8")`));
+  await check("update: pressed, no answer, too many requests and nonsense are told", async () => /could not be reached/.test(await askHub(null)) && /in an hour/.test(await askHub(403))
+    && /no usable answer/.test(await askHub("newest")) && await a.eval(`$("update-get").hidden && $("update-new").hidden`), upd);
+  await check("update: switched off, a start does not ask", async () => { await a.eval(`$("update-auto").click(); 0`);
+    return (await startHub("v99.10.2", 20)) === 0 && await a.eval(`$("update-new").hidden`); });
+  await a.eval(`window.fetch = realFetch; localStorage.removeItem("${HUB_KEY}"); $("update-auto").checked = true; $("tab-route").focus(); 0`);
+
   // 14. Start: the logbook; LB/RB its sections; B back to the map.
   await tap("start");
   await a.waitFor(`codexLogbook.logbook.mode === "full"`, 3000);
@@ -9621,8 +9831,9 @@ async function padPhase() {
 
   // The address that opens on the readout.
   const c = await openPage(`${base}/?controller`);
-  await check("pad: ?controller opens on the readout", async () => await c.eval(`!$("pane-position").hidden && (() => {
-    const r = $("pad-state").getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight; })()`));
+  await check("pad: ?controller opens on the readout", async () => await c.waitFor(`!$("pane-position").hidden && $("pad-state").textContent !== "" && (() => {
+    const r = $("pad-state").getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight; })()`, 4000),
+    async () => await c.eval(`JSON.stringify($("pad-state").getBoundingClientRect())`));
   await c.close();
 
   // The logbook in a window of its own (stage 52), opened with the page's
@@ -9659,7 +9870,7 @@ if (FIREFOX && phase === "awake") {
 }
 try {
   await (phase === "persist" ? persist() : phase === "awake" ? awakePhase() : phase === "lan" ? lan() : phase === "version" ? versionPhase() : phase === "windows" ? windows()
-    : phase === "maps" ? maps() : phase === "nodlc" ? nodlc() : phase === "paths" ? paths() : phase === "springs" ? springsPhase()
+    : phase === "coop" ? coopPhase() : phase === "together" ? togetherPhase() : phase === "maps" ? maps() : phase === "nodlc" ? nodlc() : phase === "paths" ? paths() : phase === "springs" ? springsPhase()
     : phase === "items" ? itemsPhase() : phase === "itemsold" ? itemsOld() : phase === "gathered" ? gatheredPhase() : phase === "search" ? searchPhase() : phase === "places" ? placesPhase() : phase === "travel" ? travelPhase() : phase === "quests" ? questsPhase() : phase === "questrewards" ? questRewards() : phase === "questshots" ? questShots() : phase === "questrewardshots" ? questRewardShots() : phase === "placeslive" ? placesLive() : phase === "modslive" ? modsLive() : phase === "guide" ? guide() : phase === "guidenone" ? guideNone() : phase === "quick" ? quickPhase() : phase === "waypoints" ? waypointsPhase() : phase === "bestorder" ? bestOrderPhase() : phase === "queststops" ? questStopsPhase() : phase === "itemgates" ? itemGatesPhase() : phase === "pad" ? padPhase() : phase === "details" ? detailsPhase() : phase === "polish" ? polishPhase() : phase === "detailshots" ? detailShots()
     : phase === "merchants" ? merchantsPhase() : phase === "merchantshots" ? merchantShots() : phase === "lookup" ? lookupPhase() : phase === "dungeons" ? dungeonsPhase() : phase === "logbook" ? logbookPhase() : phase === "logbookfix" ? logbookFixPhase() : main());
 } catch (e) {

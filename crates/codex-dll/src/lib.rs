@@ -45,6 +45,8 @@ mod tests {
 
 #[cfg(windows)]
 mod character;
+#[cfg(windows)]
+mod coop;
 
 #[cfg(windows)]
 mod game;

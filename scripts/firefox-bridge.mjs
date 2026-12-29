@@ -19,6 +19,8 @@ const PREFS = {
   "network.captive-portal-service.enabled": false, "network.connectivity-service.enabled": false,
   "services.settings.server": "data:,#remote-settings-dummy/v1", "dom.w3c_touch_events.enabled": 1,
   "ui.prefersReducedMotion": 0,
+  // web/update.js asks GitHub: never from a test.
+  "network.dns.localDomains": "api.github.com",
 };
 const KEYS = { Enter: "\uE007", Escape: "\uE00C", Tab: "\uE004", PageUp: "\uE00E", PageDown: "\uE00F", End: "\uE010", Home: "\uE011",
   ArrowLeft: "\uE012", ArrowUp: "\uE013", ArrowRight: "\uE014", ArrowDown: "\uE015", Backspace: "\uE003", Delete: "\uE017" };
