@@ -5023,6 +5023,12 @@ impl Accept {
     }
 }
 
+/// Connections that may wait to be accepted, as many as std asks for. Not
+/// `SOMAXCONN`: windows-sys has the old Winsock's, 5, and Windows refuses
+/// the rest at once. A browser opens more than that for the page alone.
+#[cfg(windows)]
+const BACKLOG: i32 = 128;
+
 /// Binds and listens. `exclusive` asks Windows for `SO_EXCLUSIVEADDRUSE`
 /// (no other socket may bind the port on this address or a more specific
 /// one while it is open); the answer says whether it was set. Elsewhere
@@ -5038,9 +5044,8 @@ fn bind_listener(addr: SocketAddr, exclusive: bool) -> std::io::Result<(TcpListe
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
-        SOCKADDR, SOCKADDR_IN, SOL_SOCKET, SOMAXCONN, WSA_FLAG_NO_HANDLE_INHERIT,
-        WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket,
-        listen, setsockopt,
+        SOCKADDR, SOCKADDR_IN, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+        WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket, listen, setsockopt,
     };
     let SocketAddr::V4(v4) = addr else {
         // Only IPv4 is used; std does the rest.
@@ -5098,7 +5103,7 @@ fn bind_listener(addr: SocketAddr, exclusive: bool) -> std::io::Result<(TcpListe
         {
             return fail(s);
         }
-        if listen(s, SOMAXCONN as i32) != 0 {
+        if listen(s, BACKLOG) != 0 {
             return fail(s);
         }
         Ok((TcpListener::from_raw_socket(s as u64), excl))
@@ -12372,6 +12377,20 @@ mod tests {
             !bound,
             "a second socket with SO_REUSEADDR could bind port {port}"
         );
+    }
+
+    /// As many connections as a browser opens at once wait for the accept
+    /// thread; none is refused.
+    #[test]
+    fn a_burst_of_connections_is_not_refused() {
+        let (mine, _) = bind_listener("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let addr = mine.local_addr().unwrap();
+        // Nothing accepts them meanwhile.
+        let open: Vec<_> = (0..40)
+            .map(|_| TcpStream::connect_timeout(&addr, Duration::from_secs(5)))
+            .collect();
+        let refused = open.iter().filter(|c| c.is_err()).count();
+        assert_eq!(refused, 0, "of {}", open.len());
     }
 
     #[test]
