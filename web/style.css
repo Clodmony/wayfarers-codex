@@ -698,7 +698,10 @@ input[role=switch]:focus-visible { outline-offset: 3px; }
 #layers.folded .layers-chev { transform: rotate(45deg); margin-bottom: 4px; }
 #map-extras { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 4px; }
 #map:has(#layers:not(.folded)) .leaflet-top { z-index: 1020; }
-@media (max-height: 799px) { #map:has(#layers:not(.folded)) .leaflet-bottom { visibility: hidden; } }
+/* The open box ends above the buttons at the lower right, or, in a low
+   window, takes their place. */
+@media (max-height: 839px) { #map:has(#layers:not(.folded)) .leaflet-bottom { visibility: hidden; } }
+@media (min-height: 840px) and (min-width: 781px) { #layers:not(.folded) { max-height: calc(100dvh - 350px); } }
 .map-caption { bottom: var(--edge); left: var(--edge); gap: 16px; align-items: end; }
 .north, #scale { filter: drop-shadow(0 1px 3px #111); }
 #scale { color: white; border-bottom: 2px solid; font-size: 11px; font-weight: 600; text-align: center; padding-bottom: 3px; position: relative; margin-bottom: 5px; white-space: nowrap; }
@@ -1093,10 +1096,11 @@ button#report-open, button#update-check { flex: none; color: var(--muted); text-
 .report::backdrop { background: #070d12bd; }
 .report h2 { margin: 0 0 10px; }
 .report-note { display: block; margin: 12px 0; }
+.report-note select { display: block; margin-top: 5px; }
 .report-note textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 5px; font: inherit; color: var(--text);
   background: #0c0d10; border: 1px solid #676a73; border-radius: 5px; padding: 7px; }
-#report-text { max-height: 34vh; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
-#report-state { overflow-wrap: anywhere; user-select: text; }
+#report-text, .report-file { max-height: 34vh; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#report-state, #walk-share-state { overflow-wrap: anywhere; user-select: text; }
 .report-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 16px; }
 
 /* Co-op partners (coop.js). */

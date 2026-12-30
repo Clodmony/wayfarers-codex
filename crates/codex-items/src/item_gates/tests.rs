@@ -88,6 +88,9 @@ fn entries_get_their_gates_in_the_order_they_are_passed() {
     let mut e = entry(540_272, "enemy", "enemy", &["m14_00"]);
     e.npc = Some(41_914_012);
     assert_eq!(of(&e), "academy-key scarab");
+    let mut unseen = entry(540_370, "enemy", "enemy", &["m11_00"]);
+    unseen.npc = Some(41_914_034);
+    assert_eq!(of(&unseen), "scarab-invisible");
     e.npc = Some(36_000_024);
     assert_eq!(of(&e), "academy-key enemy-drop");
     // The Nameless White Masks invade: what they drop is looked for near them.

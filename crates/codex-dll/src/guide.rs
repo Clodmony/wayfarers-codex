@@ -19,7 +19,6 @@ use std::time::Instant;
 use codex_core::coords::{BlockId, Layer, MapName, WorldMapper, map_px};
 use codex_core::flow;
 use codex_core::glide;
-use codex_core::grace::{self, Act, Light, Look, Trail};
 use codex_core::guide::{self, Grace, GraceShape, Shape};
 use codex_core::line::{self, Line};
 use codex_core::server::Hub;
@@ -53,11 +52,6 @@ const ROOFED_RAY_UP: f32 = 1.6;
 const ROOFED_RAY_SLOPE: f32 = 0.15;
 /// The grace light is looked at every this many frames.
 const GRACE_EVERY: u64 = 10;
-/// The look moves at most this far from subtle (0) to clear (1) at each
-/// look at the grace light: the whole way takes about 17 s, so the lights
-/// of the clear look come and go one after the other, whatever changed
-/// (the game's clock, a rest that passed the time, the setting).
-const LEVEL_STEP: f32 = 0.01;
 /// The ground under a light is looked for from this far above the path's
 /// height to this far below it.
 const GRACE_RAY_UP: f32 = 2.0;
@@ -174,11 +168,6 @@ pub struct Guide {
     /// Test runs: the draw state's depth mode as found at our draw, frame by
     /// frame since the phase began.
     pub depth_seen: Vec<u32>,
-    /// The grace light: which of the game's own ray effects stand along
-    /// the way, and the instances themselves, by the trail's slot. Every
-    /// instance made is in here until it is given back.
-    trail: Trail,
-    effects: Vec<Held>,
     /// The grace light as a line: the way it runs along now, its look,
     /// and its lights by their number on the way. Every instance made is
     /// in here until it is given back.
@@ -206,13 +195,9 @@ pub struct Guide {
     last_global: Option<[f32; 3]>,
     /// How far the look is from subtle (0) to clear (1) now.
     grace_level: f32,
-    /// Test runs: the look to show instead of the setting's, and the
-    /// effect to show it with instead of the guidance rays.
-    pub look_override: Option<Look>,
+    /// Test runs: the effect to show the light with instead of its own.
     pub effect_override: Option<i32>,
-    /// Test runs: rays or line instead of the setting's, and the line's
-    /// look instead of the setting's.
-    pub shape_override: Option<GraceShape>,
+    /// Test runs: the line's look instead of the setting's.
     pub line_override: Option<line::Look>,
     /// The grace light as a flow: its runners (every instance made is in
     /// here until it is given back), its look, whether it is the shape
@@ -367,12 +352,6 @@ fn clock_hour() -> Option<f32> {
     let t = unsafe { eldenring::cs::WorldAreaTime::instance() }.ok()?;
     let (h, m) = (t.clock.hours() as f32, t.clock.minutes() as f32);
     (h < 24.0 && m < 60.0).then_some(h + m / 60.0)
-}
-
-/// One effect instance of the grace light.
-struct Held {
-    slot: u32,
-    effect: crate::fx::Effect,
 }
 
 /// The graces of `BonfireWarpParam` that lie on a map, without their
@@ -777,13 +756,12 @@ impl Guide {
     /// How many lights of the grace light stand now, and how many are
     /// fading out; and how many effect instances are held (test report).
     pub fn grace_count(&self) -> (usize, usize, usize) {
-        let (standing, fading) = self.trail.count();
         let leaving = self.lights.held().iter().filter(|h| h.leaving).count();
         (
-            standing + self.lights.held().len() - leaving
+            self.lights.held().len() - leaving
                 + self.runners.iter().filter(|r| r.gone.is_none()).count(),
-            fading + leaving + self.runners.iter().filter(|r| r.gone.is_some()).count(),
-            self.effects.len() + self.spot_fx.len() + self.runners.len(),
+            leaving + self.runners.iter().filter(|r| r.gone.is_some()).count(),
+            self.spot_fx.len() + self.runners.len(),
         )
     }
 
@@ -803,13 +781,6 @@ impl Guide {
     }
 
     #[cfg(feature = "game-tests")]
-    /// Test runs: every effect instance given back at once (before another
-    /// look is tried).
-    pub fn grace_release_for_test(&mut self) {
-        self.grace_release();
-    }
-
-    #[cfg(feature = "game-tests")]
     /// Why the grace light is off for the session, if it failed.
     pub fn grace_failure(&self) -> Option<&str> {
         self.grace_failed.as_deref()
@@ -824,12 +795,10 @@ impl Guide {
 
     /// Gives back every effect instance at once.
     fn grace_release(&mut self) {
-        self.trail.clear();
         self.grace_route = None;
         self.boundary = None;
         self.line = None;
         // Dropping an instance ends it and gives its reference back.
-        self.effects.clear();
         self.lights.clear();
         self.spot_fx.clear();
         self.glide = None;
@@ -846,20 +815,16 @@ impl Guide {
             return;
         }
         self.grace_failed = Some(why.to_string());
-        let held = std::mem::take(&mut self.effects);
         let spots = std::mem::take(&mut self.spot_fx);
         let runners = std::mem::take(&mut self.runners);
-        let count = held.len() + spots.len() + runners.len();
-        self.trail.clear();
+        let count = spots.len() + runners.len();
         self.lights.clear();
         self.grace_route = None;
         self.boundary = None;
         self.line = None;
-        let mut held = std::mem::ManuallyDrop::new(held);
         let mut spots = std::mem::ManuallyDrop::new(spots);
         let mut runners = std::mem::ManuallyDrop::new(runners);
         let dropped = catch_unwind(AssertUnwindSafe(|| {
-            while held.pop().is_some() {}
             while spots.pop().is_some() {}
             while runners.pop().is_some() {}
         }));
@@ -874,8 +839,8 @@ impl Guide {
     }
 
     /// The grace light: keeps the game's own light along the way to the
-    /// next waypoint, as a line of lights on the ground or as rays that stand
-    /// (the setting's shape). Everything is given back at once on
+    /// next waypoint, as lights that run along it or as a line of lights that
+    /// stand (the setting's shape). Everything is given back at once on
     /// a loading screen, a warp, a death, in a menu, on another map, when
     /// the style or the guide is switched off and when the route changes;
     /// a waypoint reached fades its lights out.
@@ -911,11 +876,7 @@ impl Guide {
             || self.menu_frames >= MENU_FRAMES
         {
             // The world the lights stood in is gone, or not to be seen.
-            if !self.effects.is_empty()
-                || !self.spot_fx.is_empty()
-                || !self.runners.is_empty()
-                || self.line.is_some()
-            {
+            if !self.spot_fx.is_empty() || !self.runners.is_empty() || self.line.is_some() {
                 self.grace_release();
             }
             return;
@@ -964,207 +925,98 @@ impl Guide {
             });
         let boundary = target.and_then(|t| Some((t.stop?, *t.path_local.last()?)));
         // The flow's runners tell a new stretch by themselves and fade.
-        let flows = self.shape_override.unwrap_or(frame.settings.shape) == GraceShape::Flow;
+        let flows = frame.settings.shape == GraceShape::Flow;
         let new_route = self.grace_route.as_deref() != route;
         if new_route || (!flows && self.boundary != boundary) {
-            if flows && self.effects.is_empty() && self.spot_fx.is_empty() {
+            if flows && self.spot_fx.is_empty() {
                 // They go on along the new way where it is near, and fade
                 // where it is not.
-            } else if !self.effects.is_empty()
-                || !self.spot_fx.is_empty()
-                || !self.runners.is_empty()
-            {
+            } else if !self.spot_fx.is_empty() || !self.runners.is_empty() {
                 self.grace_release();
             }
             self.grace_route = route.map(String::from);
             self.boundary = boundary;
         }
-        // The look: the setting's, by the game's clock; it moves there
-        // step by step while lights stand.
-        // As rays the look moves there step by step while lights stand;
-        // the line's lights come and go softly by themselves.
-        let shape = self.shape_override.unwrap_or(frame.settings.shape);
-        let as_line = shape != GraceShape::Rays;
-        if self.look_override.is_none() {
-            let wanted = frame.settings.brightness.level(clock_hour());
-            self.grace_level = if as_line || self.effects.is_empty() {
-                wanted
-            } else {
-                self.grace_level + (wanted - self.grace_level).clamp(-LEVEL_STEP, LEVEL_STEP)
-            };
-        }
+        // The look: the setting's, by the game's clock. The lights come
+        // and go softly by themselves.
+        let shape = frame.settings.shape;
+        self.grace_level = frame.settings.brightness.level(clock_hour());
         // The line: its way from here, as it is now; its lights go on
-        // along it. Rays that stood (the shape was changed) go at once.
-        if as_line {
-            if !self.effects.is_empty() {
-                self.trail.clear();
-                self.effects.clear();
+        // along it.
+        let previous_up = self.line_look.up;
+        self.line_look = self
+            .line_override
+            .unwrap_or_else(|| line::Look::mix(self.grace_level));
+        self.line_look = frame.settings.line_look(self.line_look);
+        if let Some(test) = self.line_override {
+            self.line_look.up = test.up;
+        }
+        if shape == GraceShape::Flow {
+            let look = self
+                .flow_override
+                .unwrap_or_else(|| flow::Look::mix(self.grace_level));
+            self.line_look.ahead = frame.settings.flow_look(look).ahead;
+        }
+        let way =
+            target.and_then(|t| line::line(t, position.local, &frame.settings, &self.line_look));
+        // In a fall, or a step off the way until it is searched anew,
+        // the flow stays on the line it has for a moment.
+        let keep = flows
+            && way.is_none()
+            && !new_route
+            && target.is_some_and(|t| !t.no_path)
+            && (self.line.as_ref()).is_some_and(|l| l.on_ground && l.frame == position.frame)
+            && self.flow_clock - self.line_at < LINE_KEPT_S;
+        if way.is_some() {
+            self.line_at = self.flow_clock;
+        }
+        if !keep {
+            self.line = way;
+        }
+        if shape == GraceShape::Flow {
+            // The flow runs along the same way; lights of the line
+            // that stood (the shape was changed) go at once.
+            self.lights.clear();
+            self.spot_fx.clear();
+            self.flow_on = true;
+            self.flow_look = self
+                .flow_override
+                .unwrap_or_else(|| flow::Look::mix(self.grace_level));
+            self.flow_look = frame.settings.flow_look(self.flow_look);
+            if let Some(test) = self.flow_override {
+                self.flow_look.up = test.up;
             }
-            let previous_up = self.line_look.up;
-            self.line_look = self
-                .line_override
-                .unwrap_or_else(|| line::Look::mix(self.grace_level));
-            self.line_look = frame.settings.line_look(self.line_look);
-            if let Some(test) = self.line_override {
-                self.line_look.up = test.up;
-            }
-            if shape == GraceShape::Flow {
-                let look = self
-                    .flow_override
-                    .unwrap_or_else(|| flow::Look::mix(self.grace_level));
-                self.line_look.ahead = frame.settings.flow_look(look).ahead;
-            }
-            let way = target
-                .and_then(|t| line::line(t, position.local, &frame.settings, &self.line_look));
-            // In a fall, or a step off the way until it is searched anew,
-            // the flow stays on the line it has for a moment.
-            let keep = flows
-                && way.is_none()
-                && !new_route
-                && target.is_some_and(|t| !t.no_path)
-                && (self.line.as_ref()).is_some_and(|l| l.on_ground && l.frame == position.frame)
-                && self.flow_clock - self.line_at < LINE_KEPT_S;
-            if way.is_some() {
-                self.line_at = self.flow_clock;
+            if let Some(t) = target {
+                self.epoch = flow::Epoch {
+                    run: t.run,
+                    waypoint: t.waypoint,
+                    apart: self.flow_look.apart,
+                };
             }
             if !keep {
-                self.line = way;
+                self.glide_step(target, position);
             }
-            if shape == GraceShape::Flow {
-                // The flow runs along the same way; lights of the line
-                // that stood (the shape was changed) go at once.
-                self.lights.clear();
-                self.spot_fx.clear();
-                self.flow_on = true;
-                self.flow_look = self
-                    .flow_override
-                    .unwrap_or_else(|| flow::Look::mix(self.grace_level));
-                self.flow_look = frame.settings.flow_look(self.flow_look);
-                if let Some(test) = self.flow_override {
-                    self.flow_look.up = test.up;
-                }
-                if let Some(t) = target {
-                    self.epoch = flow::Epoch {
-                        run: t.run,
-                        waypoint: t.waypoint,
-                        apart: self.flow_look.apart,
-                    };
-                }
-                if !keep {
-                    self.glide_step(target, position);
-                }
-                self.flow_frame(position, player, chunk);
-            } else {
-                self.flow_on = false;
-                self.glide = None;
-                self.flock.clear();
-                self.runners.clear();
-                self.flow_tracks.clear();
-                self.spots_step(position, player, chunk);
-                if self.measure && previous_up != self.line_look.up {
-                    let standing: Vec<_> = self
-                        .lights
-                        .held()
-                        .iter()
-                        .filter(|h| !h.leaving && h.rise == 1.)
-                        .map(|h| (h.id, h.at[1]))
-                        .collect();
-                    log(&format!(
-                        "guide test: height {:.1} -> {:.1} m, standing (id, y) {standing:?}",
-                        previous_up, self.line_look.up
-                    ));
-                }
+            self.flow_frame(position, player, chunk);
+        } else {
+            self.flow_on = false;
+            self.glide = None;
+            self.flock.clear();
+            self.runners.clear();
+            self.flow_tracks.clear();
+            self.spots_step(position, player, chunk);
+            if self.measure && previous_up != self.line_look.up {
+                let standing: Vec<_> = self
+                    .lights
+                    .held()
+                    .iter()
+                    .filter(|h| !h.leaving && h.rise == 1.)
+                    .map(|h| (h.id, h.at[1]))
+                    .collect();
+                log(&format!(
+                    "guide test: height {:.1} -> {:.1} m, standing (id, y) {standing:?}",
+                    previous_up, self.line_look.up
+                ));
             }
-            return;
-        }
-        self.line = None;
-        self.flow_on = false;
-        self.glide = None;
-        self.flock.clear();
-        self.runners.clear();
-        self.flow_tracks.clear();
-        self.lights.clear();
-        self.spot_fx.clear();
-        let look = self
-            .look_override
-            .unwrap_or_else(|| frame.settings.ray_look(Look::mix(self.grace_level)));
-        let effect_id = self.effect_override.unwrap_or(crate::fx::GUIDANCE_RAYS);
-        let mut lights = target
-            .map(|t| grace::lights(t, position.local, &frame.settings, &look))
-            .unwrap_or_default();
-        let moved = (0..3).any(|i| (chunk[i] - self.grace_chunk[i]).abs() > 0.01);
-        self.grace_chunk = chunk;
-        let havok_man = unsafe { CSHavokMan::instance() }.ok();
-        let ground = havok_man.map(|m| Ground::new(&m.phys_world, player, position, chunk));
-        grace::settle(&mut lights, |l| {
-            let g = ground.as_ref()?;
-            g.column(l.at, g.mist_floor(l.at, l.on_ground).0?)
-        });
-        let acts = self.trail.step(
-            frame_count,
-            target.map(|t| (t.route.as_str(), t.waypoint)),
-            &position.frame,
-            &lights,
-            moved,
-        );
-        if acts.is_empty() {
-            return;
-        }
-        let matrix = |l: &Light| {
-            crate::fx::Matrix::at(
-                [
-                    l.at[0] + chunk[0],
-                    l.at[1] + l.up + chunk[1],
-                    l.at[2] + chunk[2],
-                ],
-                l.yaw,
-                l.pitch,
-            )
-        };
-        for act in acts {
-            match act {
-                Act::Spawn { slot, light } => {
-                    let made = (self.effects.len() < grace::CAP)
-                        .then(|| crate::fx::Effect::spawn(effect_id, &matrix(&light)))
-                        .flatten()
-                        .map(|effect| Held { slot, effect });
-                    if self.look_override.is_some() {
-                        log(&format!(
-                            "guide: light {} {:.0} m ahead at {:.1?}, ground {:.1}, player {:.1?}",
-                            light.key, light.ahead, light.at, light.at[1], position.local
-                        ));
-                    }
-                    match made {
-                        Some(held) => {
-                            self.effects.push(held);
-                            self.grace_misses = 0;
-                        }
-                        None => {
-                            self.trail.not_made(slot);
-                            self.grace_misses += 1;
-                        }
-                    }
-                }
-                Act::Move { slot, light, .. } => {
-                    if let Some(h) = self.effects.iter_mut().find(|h| h.slot == slot) {
-                        h.effect.place(&matrix(&light));
-                    }
-                }
-                Act::Fade { slot } => {
-                    if let Some(h) = self.effects.iter_mut().find(|h| h.slot == slot) {
-                        h.effect.stop();
-                    }
-                }
-                Act::End { slot } => {
-                    if let Some(h) = self.effects.iter_mut().find(|h| h.slot == slot) {
-                        h.effect.end();
-                    }
-                }
-                Act::Release { slot } => self.effects.retain(|h| h.slot != slot),
-            }
-        }
-        if self.grace_misses >= GRACE_MISSES {
-            self.grace_fail("the game made no light effect");
         }
     }
 

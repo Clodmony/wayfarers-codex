@@ -1617,7 +1617,7 @@ function updateGuide() {
     if (window.codexWalk) window.codexWalk.draw();
     return;
   }
-  // Where the enemy is that drops it: no way, only that and the direction.
+  // Near the enemy that drops it: what to look for, and the direction.
   const look = typeof lookText === "function" ? lookText(r, next) : "";
   if (look && p && !elsewhere && !p.inside) {
     const deg = bearing(p, next);

@@ -137,6 +137,11 @@ pub const PAGE: Assets = &[
         body: include_str!("../../../web/report.js"),
     },
     Asset {
+        path: "/walk.js",
+        content_type: JS,
+        body: include_str!("../../../web/walk.js"),
+    },
+    Asset {
         path: "/update.js",
         content_type: JS,
         body: include_str!("../../../web/update.js"),

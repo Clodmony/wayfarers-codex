@@ -3,9 +3,9 @@
 //! The item list gives such an item the spot where its enemy waits. That
 //! is often a perch 8 to 12 m over the ground, and the item lies where
 //! the enemy died. So the way leads to walkable ground near the enemy,
-//! and once the player is there no path is drawn any more: they are told
-//! that an enemy here drops it, and look around. The stop still counts
-//! only once its item is picked up.
+//! and once the player is there they are also told that an enemy here
+//! drops it, and look around. The stop still counts only once its item is
+//! picked up.
 
 use crate::coords::MapName;
 use crate::itemgates::{Kind, Mark};
@@ -49,8 +49,8 @@ const STAY_GAP_S: f64 = 2.0;
 const CLUE_M: f32 = 5.0;
 const CLUE_STEP_M: f32 = 2.0;
 
-/// The gate of what a Teardrop Scarab carries (codex-items' table).
-const SCARAB_GATE: &str = "scarab";
+/// The gates of what a Teardrop Scarab carries (codex-items' table).
+const SCARAB_GATES: [&str; 2] = ["scarab", "scarab-invisible"];
 /// The fingercreepers' `NpcParam` rows (the hands of Caria Manor): they
 /// wait on walls and ledges and come down to the player. Every other
 /// enemy with lower ground beside it is a guard on a wall or a stair,
@@ -76,7 +76,7 @@ impl Drop {
         (mark.kind == Kind::Drop).then(|| Drop {
             map,
             at,
-            flees: mark.gate == SCARAB_GATE,
+            flees: SCARAB_GATES.contains(&mark.gate.as_str()),
             comes_down: npc.is_some_and(|n| HANDS.contains(&n)),
         })
     }
@@ -452,6 +452,8 @@ mod tests {
         assert!(!guard.comes_down && !guard.flees);
         let scarab = of("scarab", Kind::Drop, Some(41_913_020)).unwrap();
         assert!(scarab.flees && !scarab.comes_down);
+        let unseen = of("scarab-invisible", Kind::Drop, Some(41_914_034)).unwrap();
+        assert_eq!(unseen.reach(), scarab.reach());
         // It rolls away: its area is wider, both ways.
         assert!(scarab.reach().0 > guard.reach().0 && scarab.reach().1 > guard.reach().1);
         for kind in [Kind::Lock, Kind::Door, Kind::Boss, Kind::Night] {
@@ -603,7 +605,11 @@ mod tests {
         let mut ridden = Vec::new();
         let mut lost = Vec::new();
         for (map, at, npc, scarab, grace) in rows {
-            let gate = if scarab { SCARAB_GATE } else { "enemy-drop" };
+            let gate = if scarab {
+                SCARAB_GATES[0]
+            } else {
+                "enemy-drop"
+            };
             let drop = Drop::of(&mark(gate, Kind::Drop), map, at, npc).unwrap();
             let g = graphs.raw(map, &|_| {}).unwrap();
             let here = Here {

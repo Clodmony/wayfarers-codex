@@ -16,8 +16,8 @@ const GUIDE_STYLES = ["drawn", "grace", "both"];
 // none, which is the default.
 const GUIDE_BRIGHT = ["day", "clear", "subtle"];
 // What the grace light is drawn as; a server from before the choice
-// sends none: it shows rays.
-const GUIDE_SHAPES = ["flow", "line", "rays"];
+// sends none: it shows the flow.
+const GUIDE_SHAPES = ["flow", "line"];
 
 const graceLayer = L.layerGroup().addTo(map);
 
@@ -52,7 +52,7 @@ function travelLead(route, waypoint) {
 }
 
 // In the area of the enemy that carries the stop's items: what to look for
-// ("Dropped by an enemy here"). No way is drawn then. "" otherwise.
+// ("Dropped by an enemy here"). "" otherwise.
 function lookText(route, waypoint) {
   const t = guide.view && guide.view.target;
   return t && t.look && route && waypoint && t.route === route.id && t.waypoint === waypoint.id ? t.look : "";

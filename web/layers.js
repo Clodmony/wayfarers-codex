@@ -40,6 +40,7 @@
     { id: "partner-trails", label: "Partners’ trails", ...fromGroups("partner-trails", [coopTrailLayer]) },
     // The logbook's (stage 33b): saved with the character on the PC.
     { id: "trail", label: "Your trail", ...codexLogbook.layer("trail") },
+    { id: "ways", label: "Suggested ways", ...codexWalkRecord.row },
     { id: "journey", label: "Journey", ...codexLogbook.layer("journey") },
   ];
 
@@ -81,7 +82,7 @@
   $("layers-none").addEventListener("click", () => switchAll(false));
   sync();
   // The logbook's rows only once there is a logbook.
-  for (const id of ["trail", "journey"]) $(`layers-${id}`).closest("label").hidden = !codexLogbook.active();
+  for (const id of ["trail", "ways", "journey"]) $(`layers-${id}`).closest("label").hidden = !codexLogbook.active();
 
   // Folded or open: the player's choice once made (any window size), else
   // folded on every screen size.

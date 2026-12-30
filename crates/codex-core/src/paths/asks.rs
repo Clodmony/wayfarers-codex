@@ -7,7 +7,7 @@
 //! data is loaded, so the data a player has already gets it as well.
 
 use super::{Link, LinkKind, MapName, Point, dist3};
-use crate::ways::{Gate, GateKind};
+use crate::ways::{Gate, GateKind, WorldState};
 
 /// Which connection a row is about.
 enum Of {
@@ -378,6 +378,12 @@ fn capital(l: &mut Link) {
     }
 }
 
+/// A lift or sending gate of the burnt capital while the royal one stands.
+/// Many share their place with one of the royal city, which does work.
+pub(super) fn not_there_yet(l: &Link, state: &WorldState) -> bool {
+    state.known && BURNT_CITY.contains(&l.entity) && !state.flags.contains(&BURNT)
+}
+
 /// A spiritspring throws up the steed, not the player, and a fall into its
 /// wind is harmless on the steed only: both ways ask for his whistle. A
 /// sealed one gets its gate from [`ASKS`].
@@ -683,6 +689,13 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), ASKS.len(), "every row has its connection");
+
+        // Before: the burnt city's lifts are not there, so none is ever named.
+        graphs.set_state(with(&[], &[]));
+        let all = graphs.world_all(&|_| {}).unwrap();
+        let burnt = |h: &&super::super::Hop| BURNT_CITY.contains(&all.links[h.link].entity);
+        assert!(all.hops.iter().any(|h| burnt(&h)));
+        assert!((all.hops.iter().filter(burnt)).all(|h| h.cost.is_infinite()));
 
         // Burnt: the royal lifts give no way, and every connection keeps its
         // number, by which the rest of the program looks it up.

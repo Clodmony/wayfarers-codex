@@ -56,6 +56,8 @@ fn one() -> u32 {
 #[derive(Deserialize)]
 struct ItemPlace {
     #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
     map: Option<MapName>,
     #[serde(default)]
     x: Option<f32>,
@@ -233,6 +235,20 @@ pub struct LineInfo {
     pub done: Vec<Cond>,
 }
 
+/// The block of Leyndell, Ashen Capital; the Royal Capital's is `m11_00`.
+pub const ASH_BLOCK: &str = "m11_05";
+
+/// Whether a grace (`g<row>`) is the Ashen Capital's (rows 1105xx) or the
+/// Royal Capital's (1100xx); `None` for every other place.
+pub(super) fn ash_grace(id: &str) -> Option<bool> {
+    let row: u32 = id.strip_prefix('g')?.parse().ok()?;
+    match row / 100 {
+        1100 => Some(false),
+        1105 => Some(true),
+        _ => None,
+    }
+}
+
 /// A Site of Grace with a region, for the region of a position.
 #[derive(Clone, Debug, PartialEq)]
 struct RegionMark {
@@ -240,6 +256,8 @@ struct RegionMark {
     x: f32,
     y: f32,
     region: String,
+    /// Of which Leyndell, when it is one of its graces.
+    ash: Option<bool>,
 }
 
 /// Everything the logbook knows about the flags and the regions.
@@ -296,6 +314,7 @@ impl Catalog {
                     x: p.x,
                     y: p.y,
                     region: region.clone(),
+                    ash: ash_grace(&p.id),
                 });
             }
             let i = c.places.len();
@@ -333,12 +352,13 @@ impl Catalog {
             let region = e
                 .places
                 .first()
-                .and_then(|p| match (&p.dungeon, p.map, p.x, p.y) {
+                .map(|p| (p, p.block.as_deref() == Some(ASH_BLOCK)))
+                .and_then(|(p, ash)| match (&p.dungeon, p.map, p.x, p.y) {
                     (Some(d), ..) => c.dungeon_region.get(d).cloned().or_else(|| {
                         let d = items.dungeons.iter().find(|x| &x.id == d)?;
-                        c.region_at(d.map?, d.x?, d.y?)
+                        c.region_at(d.map?, d.x?, d.y?, ash)
                     }),
-                    (None, Some(m), Some(x), Some(y)) => c.region_at(m, x, y),
+                    (None, Some(m), Some(x), Some(y)) => c.region_at(m, x, y, ash),
                     _ => None,
                 });
             c.items.entry(e.flag).or_insert(ItemInfo { what, region });
@@ -374,16 +394,26 @@ impl Catalog {
     }
 
     /// The region at a pixel of a map: the nearest grace's on that map.
-    pub fn region_at(&self, map: MapName, x: f32, y: f32) -> Option<String> {
+    /// Leyndell's two states lie on the same spot: only the graces of the
+    /// one that stands (`ash`: the Ashen Capital) count.
+    pub fn region_at(&self, map: MapName, x: f32, y: f32, ash: bool) -> Option<String> {
         self.marks
             .iter()
-            .filter(|m| m.map == map)
+            .filter(|m| m.map == map && m.ash.is_none_or(|a| a == ash))
             .min_by(|a, b| {
                 let da = (a.x - x).powi(2) + (a.y - y).powi(2);
                 let db = (b.x - x).powi(2) + (b.y - y).powi(2);
                 da.total_cmp(&db)
             })
             .map(|m| m.region.clone())
+    }
+
+    /// The names of Leyndell's two states: the Ashen Capital's, the Royal
+    /// Capital's.
+    pub(super) fn leyndells(&self) -> Option<(&str, &str)> {
+        let of = |ash| self.marks.iter().find(|m| m.ash == Some(ash));
+        let (a, r) = (&of(true)?.region, &of(false)?.region);
+        (a != r).then_some((a, r))
     }
 
     /// The region of a small dungeon (`m31_03`), from its grace.
@@ -407,11 +437,18 @@ impl Catalog {
     }
 
     /// The grace nearest a pixel within `r` metres, by name (where a fast
-    /// travel landed).
-    pub fn grace_near(&self, map: MapName, x: f32, y: f32, r: f32) -> Option<&PlaceInfo> {
+    /// travel landed), in the Leyndell that stands.
+    pub fn grace_near(
+        &self,
+        map: MapName,
+        x: f32,
+        y: f32,
+        r: f32,
+        ash: bool,
+    ) -> Option<&PlaceInfo> {
         self.places
             .iter()
-            .filter(|p| !p.boss && p.map == map)
+            .filter(|p| !p.boss && p.map == map && ash_grace(&p.id).is_none_or(|a| a == ash))
             .map(|p| (p, (p.x - x).powi(2) + (p.y - y).powi(2)))
             .filter(|(_, d)| *d <= r * r)
             .min_by(|a, b| a.1.total_cmp(&b.1))

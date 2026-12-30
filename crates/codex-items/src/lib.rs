@@ -82,7 +82,7 @@ pub type Result<T> = std::result::Result<T, String>;
 /// plants of [`OUT_OF_REACH`] are left out; 22: 15 more of them. 23: a list up
 /// to 0.5.7 may lack what a file that could not be read holds, without saying
 /// so.)
-pub const FORMAT: u32 = 23;
+pub const FORMAT: u32 = 24;
 /// [`ItemsFile::texts_from`]: the names come from the game's memory, or from
 /// its text files.
 pub const TEXTS_GAME: &str = "game";

@@ -961,6 +961,10 @@ pub struct Hub {
     /// Travel to a grace from the page (stage 55): whether it is offered,
     /// the setting, the DLL's side and what the game says right now.
     travel: Mutex<TravelState>,
+    /// The gates' flags the walk record knows, of which character.
+    gates_seen: Mutex<Option<(crate::explored::Character, std::collections::HashSet<u32>)>>,
+    /// The way it noted last, and when.
+    way_noted: Mutex<Option<(u64, Target)>>,
 }
 
 /// What the hub keeps for the travel to a grace (stage 55).
@@ -1017,6 +1021,17 @@ struct LogbookLive {
 
 /// Each map's cells with walkable ground.
 type Land = Arc<std::collections::BTreeMap<MapName, logbook::LandCells>>;
+
+/// A gate this near the player (m) was opened by them.
+const GATE_NEAR_M: f32 = 25.0;
+/// The points of the walk record are up to 8 m apart: one this near is meant.
+const WALK_NEAR_M: f32 = 5.0;
+/// The newest suggested ways the page draws.
+const SHOWN_WAYS: usize = 500;
+/// More gate flags than this changed at once are a load.
+const MANY_GATES: usize = 12;
+/// A new way to the same goal is noted this long after the last at soonest.
+const WAY_AGAIN_MS: u64 = 3_000;
 
 /// How often the logbook tells the pages its overview changed, at most.
 const LOGBOOK_TELL_EVERY: Duration = Duration::from_secs(1);
@@ -2041,8 +2056,7 @@ impl Hub {
                 g.travel_search.clone(),
             )
         };
-        // In the area of an enemy's drop: no way and no travel, only what
-        // to look for.
+        // In the area of an enemy's drop: what to look for, and no travel.
         let look = next.as_ref().zip(gate.as_ref()).and_then(|(n, g)| {
             let s = self.state.lock().ok()?;
             let (route, waypoint, up) = s.looking.as_ref()?;
@@ -2199,7 +2213,8 @@ impl Hub {
             t.path_ends_short = ends_short;
             t.no_way_in = no_way_in;
             t.lift_exit = ride.is_some();
-            t.no_path = no_path;
+            // Told to look round: a jump off the known ground is no news.
+            t.no_path = no_path && look.is_none();
             if let Some(o) = &onward {
                 guide::lay_onward(&mut t, position, Some(&g.mapper), &o.legs, o.cut);
                 guide::lay_rest(&mut t, position, &g.mapper, &o.legs, &o.rest);
@@ -3252,6 +3267,122 @@ impl Hub {
         }
     }
 
+    /// The logbook's walk record: the gates' flags as they are, and what
+    /// opened or moved beside the player.
+    fn note_world(&self, state: &crate::ways::WorldState) {
+        use crate::ways::GateKind;
+        let who = self.character.lock().ok().and_then(|c| c.clone());
+        let flags = (state.known).then(|| who.map(|w| (w, state.flags.clone())));
+        let Ok(old) = self
+            .gates_seen
+            .lock()
+            .map(|mut s| std::mem::replace(&mut *s, flags.flatten()))
+        else {
+            return;
+        };
+        let now = now_ms();
+        let sorted = |mut v: Vec<u32>| {
+            v.sort_unstable();
+            v
+        };
+        let seen = self.gates_seen.lock().ok().and_then(|s| s.clone());
+        let Some((who, flags)) = seen else { return };
+        let Some((_, before)) = old.filter(|o| o.0 == who) else {
+            let on = sorted(flags.into_iter().collect());
+            self.with_logbook(|r| r.way(&serde_json::json!({ "t": now, "all": true, "on": on })));
+            return;
+        };
+        let on = sorted(flags.difference(&before).copied().collect());
+        let off = sorted(before.difference(&flags).copied().collect());
+        if on.is_empty() && off.is_empty() {
+            return;
+        }
+        self.with_logbook(|r| r.way(&serde_json::json!({ "t": now, "on": on, "off": off })));
+        // More at once is a load, not what the player did.
+        let here = self.latest().as_ref().and_then(Here::of);
+        let Some(here) = here.filter(|_| on.len() + off.len() <= MANY_GATES) else {
+            return;
+        };
+        let near = |p: &crate::paths::Point| {
+            (p[0] - here.at[0]).hypot(p[1] - here.at[1]) <= GATE_NEAR_M
+                && (!here.have_height || (p[2] - here.at[2]).abs() <= GATE_NEAR_M)
+        };
+        let log = |m: &str| self.log(m);
+        let mut told = std::collections::BTreeMap::new();
+        if let Ok(mut graphs) = self.graphs.lock() {
+            let raw = graphs.raw(here.map, &log);
+            let of_links = (graphs.links().iter())
+                .filter(|l| [l.from.map, l.to.map].contains(&here.map))
+                .filter_map(|l| l.gate.as_ref());
+            for g in (raw.iter().flat_map(|r| &r.gates().gates)).chain(of_links) {
+                if let Some(l) = &g.lift {
+                    let moved = on.contains(&l.position) || off.contains(&l.position);
+                    let stops = [l.upper, l.lower];
+                    if moved && (stops.iter().flatten().any(near) || near(&g.at)) {
+                        told.insert(g.id, logbook::GateSeen::Moved);
+                    }
+                    continue;
+                }
+                let what = match g.kind {
+                    GateKind::OneWay | GateKind::Door => "a door",
+                    GateKind::Key => "a locked door",
+                    GateKind::Lever => "a gate with a lever",
+                    GateKind::Seal => "a sealed doorway",
+                    GateKind::Wall => "a hidden wall",
+                    _ => continue,
+                };
+                if g.flags.iter().any(|f| on.contains(f))
+                    && (near(&g.at) || g.lever.as_ref().is_some_and(near))
+                {
+                    told.insert(g.id, logbook::GateSeen::Opened(what));
+                }
+            }
+        }
+        if told.is_empty() {
+            return;
+        }
+        self.with_logbook(|r| told.iter().for_each(|(&id, &seen)| r.gate(id, seen, now)));
+        self.logbook_changed();
+    }
+
+    /// The logbook's walk record: the way shown, when it is a new one.
+    fn note_way(&self, info: &PathInfo, here: &Here) {
+        let now = now_ms();
+        let Ok(mut last) = self.way_noted.lock() else {
+            return;
+        };
+        let same = (last.as_ref())
+            .is_some_and(|(t, to)| *to == info.target && now.saturating_sub(*t) < WAY_AGAIN_MS);
+        if same || !self.with_logbook(|r| r.walking()).unwrap_or(false) {
+            return;
+        }
+        *last = Some((now, info.target.clone()));
+        drop(last);
+        let line = |p: &[crate::paths::Point]| {
+            let tenth = |v: f32| (f64::from(v) * 10.).round() / 10.;
+            let p = logbook::walk::thinned(p);
+            p.iter().map(|p| p.map(tenth)).collect::<Vec<_>>()
+        };
+        let shut = |b: &Option<crate::ways::Blocked>| {
+            (b.as_ref()).map(|b| serde_json::json!([b.id, b.kind.as_str()]))
+        };
+        let parts: Vec<_> = if info.parts.is_empty() {
+            vec![serde_json::json!([info.map, line(&info.points)])]
+        } else {
+            let part = |p: &crate::navigate::PathPart| serde_json::json!([p.map, line(&p.points)]);
+            info.parts.iter().map(part).collect()
+        };
+        let t = &info.target;
+        let way = serde_json::json!({ "t": now, "way": {
+            "waypoint": t.waypoint, "to": [t.map.as_str(), t.x, t.y, t.h],
+            "from": [here.map.as_str(), here.at[0], here.at[1], here.at[2]],
+            "found": info.found, "reason": info.reason, "m": info.length_m.round(),
+            "ends_short": info.ends_short, "blocked": shut(&info.blocked),
+            "shorter": shut(&info.shorter_closed), "parts": parts,
+        }});
+        self.with_logbook(|r| r.way(&way));
+    }
+
     /// Writes the logbook now (tests, the game's end).
     pub fn save_logbook(&self) {
         if let Ok(mut l) = self.logbook.lock()
@@ -3763,12 +3894,6 @@ impl Hub {
     }
 
     /// No path is shown (nothing happens when none is).
-    fn publish_no_path(&self, epoch: u64) {
-        if self.state.lock().is_ok_and(|s| s.path.path.is_some()) {
-            self.publish_path(epoch, None, None);
-        }
-    }
-
     fn publish_path(&self, epoch: u64, path: Option<PathInfo>, here: Option<Here>) {
         let mut lift = None;
         let watch = if let Some(p) = &path {
@@ -4619,6 +4744,7 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
             s.items.len(),
             if follower.current().is_some() {"walk retained"} else {"checking path"}
         ));
+        hub.note_world(&s);
     }
     // Fast travel, a death or another character: what lay beside the
     // player, and the area they looked in, are not where they are now.
@@ -4656,7 +4782,8 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
     follower
         .looking
         .follow(stop.map(|n| (n.route.as_str(), n.waypoint.id)));
-    // In the area of an enemy's drop no way is drawn: the player looks.
+    // In the area of an enemy's drop the player is told what to look for.
+    // The way to it stays (the owner, 2026-12-29).
     let inside = match (&drop, here) {
         (Some(d), Some(h)) => {
             let path = hub.state.lock().ok().and_then(|s| s.path.path.clone());
@@ -4682,13 +4809,6 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
     let looking = follower.looking.stop().cloned();
     if !inside || here.is_some() {
         hub.set_looking(looking.map(|(route, waypoint)| (route, waypoint, up)));
-    }
-    if inside {
-        if follower.current().is_some() {
-            follower.clear();
-        }
-        hub.publish_no_path(epoch);
-        return;
     }
     // The enemy became known on the way to its spot (the gates were read
     // late): its ground is looked for at once.
@@ -4864,6 +4984,7 @@ fn path_step(hub: &Hub, follower: &mut Follower, started: Instant) {
                 ));
             }
             follower.resume(Some(info.clone()), generation);
+            hub.note_way(&info, &here);
             hub.publish_path(epoch, Some(info), Some(here));
             onward_step(hub, Some(&here));
         }
@@ -5023,6 +5144,12 @@ impl Accept {
     }
 }
 
+/// Connections that may wait to be accepted, as many as std asks for. Not
+/// `SOMAXCONN`: windows-sys has the old Winsock's, 5, and Windows refuses
+/// the rest at once. A browser opens more than that for the page alone.
+#[cfg(windows)]
+const BACKLOG: i32 = 128;
+
 /// Binds and listens. `exclusive` asks Windows for `SO_EXCLUSIVEADDRUSE`
 /// (no other socket may bind the port on this address or a more specific
 /// one while it is open); the answer says whether it was set. Elsewhere
@@ -5038,9 +5165,8 @@ fn bind_listener(addr: SocketAddr, exclusive: bool) -> std::io::Result<(TcpListe
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
-        SOCKADDR, SOCKADDR_IN, SOL_SOCKET, SOMAXCONN, WSA_FLAG_NO_HANDLE_INHERIT,
-        WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket,
-        listen, setsockopt,
+        SOCKADDR, SOCKADDR_IN, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+        WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket, listen, setsockopt,
     };
     let SocketAddr::V4(v4) = addr else {
         // Only IPv4 is used; std does the rest.
@@ -5098,7 +5224,7 @@ fn bind_listener(addr: SocketAddr, exclusive: bool) -> std::io::Result<(TcpListe
         {
             return fail(s);
         }
-        if listen(s, SOMAXCONN as i32) != 0 {
+        if listen(s, BACKLOG) != 0 {
             return fail(s);
         }
         Ok((TcpListener::from_raw_socket(s as u64), excl))
@@ -5820,6 +5946,70 @@ fn handle_logbook(
                 });
             respond_json(stream, "200 OK", &view)
         }
+        "/api/logbook/ways" if req.method == "GET" => {
+            let mut ways = hub.with_logbook(|r| r.ways(0)).unwrap_or_default();
+            ways.retain(|w| w["way"].is_object());
+            let over = ways.len().saturating_sub(SHOWN_WAYS);
+            ways.drain(..over);
+            respond_json(stream, "200 OK", &serde_json::json!({ "ways": ways }))
+        }
+        // The recorded point nearest to a place, with its height.
+        "/api/logbook/walk" if req.method == "GET" => {
+            let number = |k: &str| {
+                arg(k)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+            };
+            let (Some(map), Some(x), Some(y), Some(r)) = (
+                arg("map").and_then(MapName::parse),
+                number("x"),
+                number("y"),
+                number("r"),
+            ) else {
+                return respond_error(stream, "400 Bad Request", "map, x, y and r are needed");
+            };
+            let pieces = hub.with_logbook(|l| l.walk(map, 0)).unwrap_or_default();
+            let near = (pieces.iter().flatten())
+                .map(|p| ((p.at[0] - x).hypot(p.at[1] - y), p))
+                .filter(|(d, _)| *d <= r.max(WALK_NEAR_M))
+                // The later one of two walks over the same spot.
+                .min_by(|a, b| (a.0.round().total_cmp(&b.0.round())).then(b.1.t.cmp(&a.1.t)));
+            let point =
+                near.map(|(_, p)| serde_json::json!([p.t, p.at[0], p.at[1], p.at[2], p.marks]));
+            respond_json(stream, "200 OK", &serde_json::json!({ "point": point }))
+        }
+        "/api/logbook/record" if matches!(req.method.as_str(), "GET" | "POST") => {
+            // The last hours; none given: all of it.
+            let since = match arg("hours").map(str::parse::<u32>) {
+                None => 0,
+                Some(Ok(h)) => now_ms().saturating_sub(u64::from(h) * 3_600_000),
+                Some(Err(_)) => return respond_error(stream, "400 Bad Request", "hours: a number"),
+            };
+            let made = hub
+                .with_logbook(|r| r.record(since, crate::profile::VERSION))
+                .flatten();
+            let Some(text) = made else {
+                return respond_error(stream, "404 Not Found", "nothing was recorded in that time");
+            };
+            if req.method == "GET" {
+                return respond(stream, "200 OK", "application/json", &text);
+            }
+            let Some(src) = hub.report.get() else {
+                return respond_error(stream, "404 Not Found", "no place to save it");
+            };
+            match crate::report::save_walk(src, now_ms(), &text) {
+                Ok(file) => respond_json(
+                    stream,
+                    "200 OK",
+                    &serde_json::json!({ "file": file, "version": crate::profile::VERSION }),
+                ),
+                Err(e) => respond_error(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("the walk could not be saved: {e}"),
+                ),
+            }
+        }
         "/api/logbook/settings" if req.method == "POST" => {
             match serde_json::from_slice::<SettingsChange>(&req.body) {
                 Ok(change) => match hub.set_logbook_settings(change) {
@@ -5844,6 +6034,9 @@ fn handle_logbook(
         "/api/logbook"
         | "/api/logbook/events"
         | "/api/logbook/trail"
+        | "/api/logbook/walk"
+        | "/api/logbook/ways"
+        | "/api/logbook/record"
         | "/api/logbook/settings"
         | "/api/logbook/forget" => not_allowed(stream),
         _ => respond(stream, "404 Not Found", "text/plain", "not found\n"),
@@ -6128,6 +6321,13 @@ fn route(
     }
     if path == "/api/travel" {
         return handle_travel(&mut stream, hub, req);
+    }
+    if path == "/api/logbook/record" && who != Who::Pc {
+        return respond_error(
+            &mut stream,
+            "403 Forbidden",
+            "a walk is saved on the PC only",
+        );
     }
     if path == "/api/logbook" || path.starts_with("/api/logbook/") {
         return handle_logbook(&mut stream, hub, req, &path, query);
@@ -7794,6 +7994,80 @@ mod tests {
     }
 
     #[test]
+    fn a_door_the_player_opens_is_in_the_logbook_and_a_far_one_is_not() {
+        use crate::ways::{Gate, GateKind, GateTable, WorldState};
+        let dir = test_dir("logbook-doors-graph");
+        let mut builder = crate::paths::GraphBuilder::default();
+        for i in 0..40 {
+            let n = builder.add_node([1000. + i as f32 * 5., 1000., 5.]);
+            if n > 0 {
+                builder.add_two_way(n - 1, n);
+            }
+        }
+        let gate = |id: u32, kind, x| {
+            let mut g = Gate::transition(kind, id, [x, 1000., 5.], String::new());
+            g.flags = vec![id];
+            g
+        };
+        builder.set_gates(GateTable {
+            gates: vec![
+                gate(5, GateKind::OneWay, 1010.),
+                gate(6, GateKind::Door, 1100.),
+                gate(7, GateKind::Boss, 1005.),
+                gate(8, GateKind::Lever, 1012.),
+            ],
+            edges: vec![(1, 2, 2), (2, 3, 0), (3, 4, 3), (20, 21, 1)],
+            nodes: vec![],
+        });
+        std::fs::write(
+            dir.join("overworld.bin"),
+            builder.finish(MapName::Overworld).to_bytes(),
+        )
+        .unwrap();
+        let stop = serde_json::json!([{"x":1150,"y":1000,"h":5}]);
+        let hub = live_walk("logbook-doors", dir.clone(), stop);
+        hub.attach_logbook(&dir);
+        hub.set_character(Character::new(0, "Tester"));
+        let p = walking_at([1000., 1000., 5.]);
+        hub.publish(p.clone());
+        hub.observe_logbook(Some(&p));
+        let mut f = Follower::default();
+        let mut observe = |state: WorldState| {
+            hub.observe_world(&hub.gate_watch().unwrap(), state);
+            path_step(&hub, &mut f, Instant::now());
+        };
+        let with = |flags: &[u32]| {
+            let mut s = WorldState::observed();
+            s.flags.extend(flags);
+            s
+        };
+        let doors = || {
+            let page = hub.with_logbook(|r| r.events(&["door"], None, 9)).unwrap();
+            let told = page.events.into_iter();
+            told.map(|e| (e.id.unwrap(), e.what.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        // Open when the game was loaded: nothing the player did now.
+        observe(with(&[8]));
+        assert!(doors().is_empty());
+        observe(with(&[5, 6, 7, 8]));
+        assert_eq!(doors(), [("5".to_string(), "a door".to_string())]);
+        // A load screen in between: the save's state again.
+        observe(WorldState::default());
+        observe(with(&[]));
+        observe(WorldState::default());
+        observe(with(&[5, 8]));
+        assert_eq!(doors().len(), 1);
+        // The flags and the way that was shown are in the record.
+        let ways = hub.with_logbook(|r| r.ways(0)).unwrap();
+        assert_eq!(ways[0]["on"], serde_json::json!([8]));
+        let way = ways.iter().find(|w| w["way"].is_object()).unwrap();
+        // The boss stands before the door.
+        assert_eq!(way["way"]["blocked"][0], 7, "{way}");
+        assert!(ways.iter().any(|w| w["on"] == serde_json::json!([5, 6, 7])));
+    }
+
+    #[test]
     fn gate_flicker_preserves_the_drawing_but_never_an_unsafe_walk() {
         use crate::ways::{Gate, GateKind, GateTable, WorldState};
         let dir = test_dir("gate-flicker-graph");
@@ -7964,7 +8238,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_stop_leads_to_the_ground_under_it_then_lets_the_player_look() {
+    fn a_drop_stop_leads_to_the_ground_under_it_and_says_what_to_look_for() {
         // The enemy waits 11 m over the yard, where no walk leads.
         let hub = live_walk(
             "drop-stop",
@@ -7995,19 +8269,21 @@ mod tests {
         );
         assert_eq!(path.points.last().unwrap()[2], 5.);
         assert!(t.look.is_none() && t.path.is_some());
-        // Under it: no way any more, only what to look for.
+        // Under it: the way stays, with what to look for.
         for (x, y) in [(1096., 1000.), (1112., 1024.), (1072., 1000.)] {
             let (path, t) = at(x, y);
-            assert!(path.is_none() && t.path.is_none(), "{x} {y}");
+            assert!(path.unwrap().found && t.path.is_some(), "{x} {y}");
             let says = "Dropped by an enemy here, 11 m above you";
             assert_eq!(t.look.as_deref(), Some(says));
             assert!(!t.no_path && t.fast_travel.is_none());
             assert_eq!(crate::guide::notice::line(&t), None);
         }
-        // Well away: the way back. Near it again, it is the pickup that counts.
-        assert!(at(1040., 1000.).0.is_some());
+        // Well away: only the way back. Near it again, it is the pickup that
+        // counts.
+        let (path, t) = at(1040., 1000.);
+        assert!(path.is_some() && t.look.is_none());
         let (path, t) = at(1096., 1000.);
-        assert!(path.is_none() && t.waypoint == 1);
+        assert!(path.is_some() && t.waypoint == 1);
         assert!(hub.with_store(|s| s.reach_next("walk", 1, 1)).unwrap());
         let (path, t) = at(1096., 1000.);
         assert_eq!((t.waypoint, t.look.clone()), (2, None));
@@ -9504,6 +9780,50 @@ mod tests {
         onward_step(&hub, Here::of(&near).as_ref());
         hub.update_guide(&near);
         assert_eq!(target(&hub).onward_legs.len(), 1);
+    }
+
+    #[test]
+    fn a_walk_is_shown_and_saved_on_the_pc() {
+        let dir = test_dir("walk-record");
+        let hub = Hub::new();
+        hub.attach_logbook(&dir);
+        hub.set_character(Character::new(0, "Tester"));
+        let addr = start("127.0.0.1:0", hub.clone(), ASSETS).unwrap();
+        assert_eq!(call(addr, "GET", "/api/logbook/record", "").0, 404);
+        for i in 0..40u64 {
+            let mut p = walking_at([1000. + i as f32, 1000., 5. + i as f32 * 0.1]);
+            p.unix_ms = now_ms() - 10_000 + i * 200;
+            hub.observe_logbook(Some(&p));
+        }
+        let near = |at: &str| {
+            call(
+                addr,
+                "GET",
+                &format!("/api/logbook/walk?map=overworld&{at}"),
+                "",
+            )
+        };
+        let (st, v) = near("x=1000&y=1001&r=8");
+        assert_eq!((st, v["point"][1].as_f64()), (200, Some(1000.)));
+        assert!(near("x=1000&y=1100&r=8").1["point"].is_null());
+        assert_eq!(near("x=1000&y=NaN&r=8").0, 400);
+        let (st, shown) = call(addr, "GET", "/api/logbook/record?hours=3", "");
+        assert_eq!((st, &shown["walk_record"]), (200, &serde_json::json!(1)));
+        assert_eq!(call(addr, "GET", "/api/logbook/record?hours=x", "").0, 400);
+        hub.set_problem_report(crate::report::Source {
+            log: dir.join("codex.log"),
+            mod_dir: dir.clone(),
+            data_dir: dir.clone(),
+            version: "1.2.3",
+        });
+        let (st, saved) = call(addr, "POST", "/api/logbook/record?hours=3", "{}");
+        assert_eq!(st, 200, "{saved}");
+        let text = std::fs::read_to_string(saved["file"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            shown
+        );
+        assert!(!text.contains("Tester"));
     }
 
     #[test]
@@ -11222,7 +11542,7 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(
             v,
-            serde_json::json!({"record": true, "trail": false, "journey": true, "kills": true, "critters": true})
+            serde_json::json!({"record": true, "trail": false, "journey": true, "kills": true, "critters": true, "walk": true})
         );
         assert_eq!(json("/api/logbook")["settings"]["trail"], false);
         assert!(
@@ -12372,6 +12692,20 @@ mod tests {
             !bound,
             "a second socket with SO_REUSEADDR could bind port {port}"
         );
+    }
+
+    /// As many connections as a browser opens at once wait for the accept
+    /// thread; none is refused.
+    #[test]
+    fn a_burst_of_connections_is_not_refused() {
+        let (mine, _) = bind_listener("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let addr = mine.local_addr().unwrap();
+        // Nothing accepts them meanwhile.
+        let open: Vec<_> = (0..40)
+            .map(|_| TcpStream::connect_timeout(&addr, Duration::from_secs(5)))
+            .collect();
+        let refused = open.iter().filter(|c| c.is_err()).count();
+        assert_eq!(refused, 0, "of {}", open.len());
     }
 
     #[test]

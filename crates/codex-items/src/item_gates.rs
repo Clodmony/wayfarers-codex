@@ -13,6 +13,21 @@ use crate::{EntrySource, ItemEntry, Kind, Place};
 
 /// The game's teardrop scarabs (`NpcParam` rows).
 const SCARABS: std::ops::Range<i32> = 41_900_000..42_000_000;
+/// What the scarabs nobody sees carry: their place in the map gives them
+/// `SpEffectSetParam` 41900040 or 41900041, whose effect 12630 hides them
+/// until they are hit (read from the game's maps, 2026-12-30).
+const UNSEEN: [u32; 10] = [
+    540_120,
+    540_204,
+    540_304,
+    540_314,
+    540_334,
+    540_370,
+    540_410,
+    540_416,
+    540_510,
+    1_049_577_720,
+];
 /// Flags of what the characters hand over or drop: with them, not at a
 /// place, so no gate of a place holds for it.
 const OF_CHARACTERS: std::ops::Range<u32> = 400_000..401_000;
@@ -169,6 +184,13 @@ const ROWS: &[Row] = &[
     },
     // What carries it. Open once picked up, which every list knows.
     Row {
+        id: "scarab-invisible",
+        kind: How::Drop,
+        says: "Kill the invisible Teardrop Scarab (find its footprints)",
+        how: "Carried by an invisible Teardrop Scarab. It leaves glowing footprints: wait on them and strike when it comes round. One hit is enough. It comes back after a rest.",
+        ..ROW
+    },
+    Row {
         id: "scarab",
         kind: How::Drop,
         says: "Kill the Teardrop Scarab (it flees, back after a rest)",
@@ -242,7 +264,8 @@ fn blocked_by(id: &str, e: &ItemEntry) -> bool {
         "palace-key-chest" => e.flag == 114,
         "night-and-flame-door" => e.flag == 1_035_507_900,
         "finger-ruins-bell" => [2_050_407_000, 2_053_467_600].contains(&e.flag),
-        "scarab" => e.kind == Kind::Enemy && scarab,
+        "scarab-invisible" => e.kind == Kind::Enemy && scarab && UNSEEN.contains(&e.flag),
+        "scarab" => e.kind == Kind::Enemy && scarab && !UNSEEN.contains(&e.flag),
         // A named one is a character or an invader: not reviewed yet, but
         // for the three Nameless White Masks: invaders, whose spot is on no
         // floor a way leads to.

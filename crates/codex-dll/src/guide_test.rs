@@ -100,7 +100,7 @@
 //!   `range=<metres>` sets Path shown ahead for any style.
 //!   `flow` shows it as the flow, with `fspeed` (metres a second),
 //!   `apart`, `from`, `fahead` and `fup` (metres) for its look;
-//!   `rays` shows the grace light as rays instead of the line; `every`,
+//!   without it the grace light is the line; `every`,
 //!   `ahead`, `up` and `gap` set the line's look instead of the
 //!   setting's (a light at every n-th place, metres ahead, metres above
 //!   the ground, metres of the gap around the player); `effect=<id>` the
@@ -116,16 +116,6 @@
 //!   save is a copy; `18.5` is half past six), a short phase of its own. With `hold` the clock is
 //!   kept at that hour from then on (the same daylight in every phase),
 //!   until a `time` line without it.
-//! - `look <label> [subtle|clear|off] [key=value ...]`: the grace light
-//!   with a look of the test's own on the route of the walk before it,
-//!   the character standing where the walk ended (`look<n>_<label>`; the
-//!   script takes a row of screenshots of it). Starts from the subtle
-//!   look with every light standing; `off` shows no light at all (the
-//!   picture to compare with). Keys: `density`, `copies`, `fan`, `lift`
-//!   and `rise` (degrees), `apart`, `stack` and `up` (metres), `level`,
-//!   `effect` (another effect id), `hold` (frames), `brightness`
-//!   (`subtle`, `clear` or `day`: the setting itself, no look of the
-//!   test's). Every effect of the look before is given back first.
 //! - `fxprobe <from> <to>`: asks the effect system for an instance of
 //!   every effect id in the range (far under the ground, given back a
 //!   second later) and logs which ids it made one for.
@@ -139,7 +129,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codex_core::coords::map_px;
-use codex_core::grace::Look;
 use codex_core::guide::{GraceBrightness, GraceShape, GuideSettings, GuideStyle};
 use codex_core::server::Hub;
 use codex_core::store::{NewRoute, Waypoint};
@@ -200,60 +189,6 @@ struct PhaseResult {
     clock: String,
 }
 
-/// One `look` line of the flag file.
-#[derive(Clone, Copy, Debug)]
-struct LookSpec {
-    /// The look to show (`None`: the setting's own).
-    look: Option<Look>,
-    effect: Option<i32>,
-    brightness: Option<GraceBrightness>,
-    hold: u32,
-}
-
-fn look_spec(words: &[&str]) -> LookSpec {
-    let mut look = Look {
-        level: 1.0,
-        ..Look::SUBTLE
-    };
-    let mut spec = LookSpec {
-        look: None,
-        effect: None,
-        brightness: None,
-        hold: 600,
-    };
-    for word in words {
-        match word.split_once('=') {
-            None => match *word {
-                "off" => look.copies = 0,
-                "clear" => look = Look::CLEAR,
-                _ => {}
-            },
-            Some(("brightness", v)) => spec.brightness = GraceBrightness::parse(v),
-            Some((k, v)) => {
-                let Ok(x) = v.parse::<f32>() else { continue };
-                match k {
-                    "density" => look.density = x as u32,
-                    "copies" => look.copies = x as u32,
-                    "fan" => look.fan = x.to_radians(),
-                    "lift" => look.lift = x.to_radians(),
-                    "rise" => look.rise = x.to_radians(),
-                    "apart" => look.apart = x,
-                    "stack" => look.stack = x,
-                    "up" => look.up = x,
-                    "level" => look.level = x,
-                    "effect" => spec.effect = Some(x as i32),
-                    "hold" => spec.hold = (x as u32).clamp(60, 3600),
-                    _ => {}
-                }
-            }
-        }
-    }
-    if spec.brightness.is_none() {
-        spec.look = Some(look);
-    }
-    spec
-}
-
 /// One `walk` line of the flag file.
 #[derive(Clone, Debug)]
 struct WalkSpec {
@@ -279,7 +214,7 @@ struct WalkSpec {
     /// without a stop, with a screenshot every `step` metres (0: a walk
     /// with stops).
     speed: f32,
-    /// The grace light as a line or as rays, the line's look instead of
+    /// The grace light as a line or as the flow, the line's look instead of
     /// the setting's, and the effect instead of the usual one.
     shape: GraceShape,
     line: Option<codex_core::line::Look>,
@@ -474,8 +409,6 @@ pub struct GuideTest {
     walk: Option<Walk>,
     /// Frames the phase is held (walks end by themselves).
     hold: u32,
-    /// The `look` lines, by phase name.
-    looks: Vec<(String, LookSpec)>,
     /// The hour the clock is kept at.
     clock_hold: Option<(u32, u32)>,
     /// Where the phases began (frame and place), and whether the
@@ -609,7 +542,6 @@ impl GuideTest {
             walks: Vec::new(),
             walk: None,
             hold: PHASE_FRAMES,
-            looks: Vec::new(),
             clock_hold: None,
             home: None,
             go_home: false,
@@ -690,9 +622,7 @@ impl GuideTest {
                                 max: num(5).unwrap_or(150.0),
                                 turn: key("turn").unwrap_or(0.0).to_radians(),
                                 speed: key("speed").unwrap_or(0.0).clamp(0.0, 30.0),
-                                shape: if v.contains(&"rays") {
-                                    GraceShape::Rays
-                                } else if v.contains(&"flow") {
+                                shape: if v.contains(&"flow") {
                                     GraceShape::Flow
                                 } else {
                                     GraceShape::Line
@@ -741,14 +671,6 @@ impl GuideTest {
                 Some("home") => {
                     homes += 1;
                     late.push(format!("home{homes}"));
-                }
-                Some("look") => {
-                    let v: Vec<&str> = w.collect();
-                    if let Some(label) = v.first() {
-                        let name = format!("look{}_{label}", t.looks.len());
-                        t.looks.push((name.clone(), look_spec(&v[1..])));
-                        late.push(name);
-                    }
                 }
                 Some("fxprobe") => {
                     let v: Vec<i32> = w.filter_map(|x| x.parse().ok()).collect();
@@ -1102,19 +1024,6 @@ impl GuideTest {
             self.clock_hold = hold.then_some(h);
             self.hold = 180;
         }
-        if let Some(spec) = self.looks.iter().find(|(n, _)| *n == name).map(|(_, s)| *s) {
-            guide.grace_release_for_test();
-            guide.look_override = spec.look;
-            guide.effect_override = spec.effect;
-            // The looks are the rays' looks.
-            guide.shape_override = Some(GraceShape::Rays);
-            guide.line_override = None;
-            if let Some(b) = spec.brightness {
-                Self::set_settings(hub, |s| s.brightness = b);
-            }
-            self.hold = spec.hold;
-            self.note(format!("{name}: {spec:?}"));
-        }
         if let Some((from, to)) = name
             .strip_prefix("fxprobe_")
             .and_then(|r| r.split_once('_'))
@@ -1164,11 +1073,9 @@ impl GuideTest {
             }
             Self::seed_route(hub, position, &route, spec.h, &name);
             let (style, brightness, shape) = (spec.style, spec.brightness, spec.shape);
-            guide.look_override = None;
             guide.effect_override = spec.effect;
             guide.line_override = spec.line;
             guide.flow_override = spec.flow;
-            guide.shape_override = None;
             Self::set_settings(hub, |s| {
                 *s = GuideSettings {
                     style,

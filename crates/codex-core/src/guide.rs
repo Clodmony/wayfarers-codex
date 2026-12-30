@@ -102,9 +102,9 @@ impl GuideStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraceBrightness {
-    /// One thin ray every few metres (the look of 0.3.1).
+    /// Fewer lights, further apart.
     Subtle,
-    /// Several rays in one at each place: to be seen in daylight.
+    /// More lights, closer together: to be seen in daylight.
     Clear,
     /// Clear by day, subtle at night, by the game's clock.
     #[default]
@@ -149,13 +149,12 @@ pub enum GraceShape {
     /// One golden thread near the ground along the way (since stage 16;
     /// the default until stage 32).
     Line,
-    /// Rays that stand along the way every few metres (the look until
-    /// 0.3.2).
-    Rays,
     /// Light that runs along the way ahead of the player and leaves the
     /// guidance's own ribbons and sparkles behind (since stage 32, and
     /// the default: what a config or a page that names no shape gets).
+    /// The rays a config until 0.5.9 can name are gone and read as this.
     #[default]
+    #[serde(alias = "rays")]
     Flow,
 }
 
@@ -163,15 +162,16 @@ impl GraceShape {
     pub fn as_str(self) -> &'static str {
         match self {
             GraceShape::Line => "line",
-            GraceShape::Rays => "rays",
             GraceShape::Flow => "flow",
         }
     }
 
     pub fn parse(s: &str) -> Option<GraceShape> {
-        [GraceShape::Line, GraceShape::Rays, GraceShape::Flow]
-            .into_iter()
-            .find(|v| v.as_str() == s)
+        match s {
+            "line" => Some(GraceShape::Line),
+            "flow" | "rays" => Some(GraceShape::Flow),
+            _ => None,
+        }
     }
 }
 
@@ -317,11 +317,6 @@ impl GuideSettings {
         look
     }
 
-    pub fn ray_look(&self, mut look: crate::grace::Look) -> crate::grace::Look {
-        look.up = self.height_m as f32;
-        look
-    }
-
     /// Checks a change from the page.
     pub fn check(&self) -> Result<(), String> {
         if !valid_height(self.height_m) {
@@ -397,7 +392,7 @@ impl GuideSettings {
                 },
                 "shape" => match config::unquote(&value).and_then(GraceShape::parse) {
                     Some(v) => s.shape = v,
-                    None => problems.push(bad("\"line\" or \"rays\"")),
+                    None => problems.push(bad("\"flow\" or \"line\"")),
                 },
                 "path_ahead_m" => match value.parse::<u16>() {
                     Ok(m @ (0 | 5 | 10 | 20 | 30 | 40 | 60 | 80 | 150 | 300 | 500)) => {
@@ -1869,13 +1864,11 @@ pub fn drawn(
     } else {
         Vec::new()
     };
-    let grace_end = match settings.shape {
-        GraceShape::Flow => crate::line::AHEAD,
-        GraceShape::Line => crate::line::AHEAD,
-        GraceShape::Rays => crate::grace::END,
-    };
-    let range =
-        settings.ahead(if grace { grace_end } else { 0. }.max(if draw { TRAIL_END } else { 0. }));
+    let range = settings.ahead(if grace { crate::line::AHEAD } else { 0. }.max(if draw {
+        TRAIL_END
+    } else {
+        0.
+    }));
     // A boarding walk may consist of a single node, with no length for
     // mist. Mark the floor with a ring of gold dashes in every style.
     // Aboard, move that marker to the start of the exit walk. Never
@@ -2122,8 +2115,6 @@ pub(crate) mod tests {
         assert!(t.onward.is_empty());
         let line = crate::line::line(&t, player, &settings, &crate::line::Look::CLEAR).unwrap();
         assert!((line.curve.len() - 40.).abs() < 0.001);
-        let rays = crate::grace::lights(&t, player, &settings, &crate::grace::Look::CLEAR);
-        assert!(!rays.is_empty());
         // It leads on along the floor at the top, never up the ladder, and
         // no sign stands at its foot.
         let far = crate::line::Look {
@@ -2281,8 +2272,6 @@ pub(crate) mod tests {
             assert!(
                 !runners.is_empty() && runners.iter().all(|r| r.at[1] == 5. && r.s <= flow.ahead)
             );
-            let rays = crate::grace::lights(&t, player, &settings, &crate::grace::Look::CLEAR);
-            assert!(!rays.is_empty() && rays.iter().all(|r| r.at[1] == 5.));
             let short = crate::line::Look { ahead: 5., ..look };
             assert!(crate::line::line(&t, player, &settings, &short).is_none());
             let from = t.path_local[0];
@@ -2543,10 +2532,6 @@ pub(crate) mod tests {
             let flow = s.flow_look(crate::flow::Look::SUBTLE);
             let runners = l.runners(&flow, 0.);
             assert!(!runners.is_empty() && runners.iter().all(|r| r.s <= max));
-            let rays = crate::grace::lights(&t, [0.; 3], &s, &crate::grace::Look::SUBTLE);
-            assert!(
-                rays.iter().any(|r| r.ahead >= r.spawn_from) && rays.iter().all(|r| r.ahead <= max)
-            );
             let mut dashes = 0;
             for shape in shapes(&t, [0.; 3], &s) {
                 if let Shape::Line { to, .. } = shape {
@@ -2575,7 +2560,7 @@ pub(crate) mod tests {
         assert_eq!(s.style, GuideStyle::Both);
         assert_eq!(s.brightness, GraceBrightness::Clear);
         assert_eq!(s.height_m, 0.5);
-        assert_eq!(s.shape, GraceShape::Rays);
+        assert_eq!(s.shape, GraceShape::Flow);
         assert!(s.enabled && !s.trail && !s.arrow);
         // The old values, even ones the preview never accepted, are no problem.
         let (odd, problems) = GuideSettings::parse(
@@ -2678,7 +2663,7 @@ pub(crate) mod tests {
         let (mut settings, problems) = GuideSettings::parse(old);
         assert!(problems.is_empty());
         assert_eq!(settings.height_m, 1.2);
-        assert_eq!(settings.shape, GraceShape::Rays);
+        assert_eq!(settings.shape, GraceShape::Flow);
         assert_eq!(settings.style, GuideStyle::Both);
         assert_eq!(settings.brightness, GraceBrightness::Subtle);
         assert!(!settings.arrow);
@@ -2698,7 +2683,6 @@ pub(crate) mod tests {
             assert_eq!(GuideSettings::parse(&written), (settings.clone(), vec![]));
             assert_eq!(settings.line_look(Default::default()).up, m as f32);
             assert_eq!(settings.flow_look(Default::default()).up, m as f32);
-            assert_eq!(settings.ray_look(crate::grace::Look::CLEAR).up, m as f32);
         }
         let (bad, errors) = GuideSettings::parse(&format!("{old}height_m = 1.1\n"));
         assert_eq!(bad, settings);
@@ -2752,8 +2736,14 @@ pub(crate) mod tests {
         // A choice made before the flow was there is kept.
         let (s, _) = GuideSettings::parse("[guide]\nshape = \"line\"\n");
         assert_eq!(s.shape, GraceShape::Line);
-        let (s, _) = GuideSettings::parse("[guide]\nshape = \"rays\"\n");
-        assert_eq!(s.shape, GraceShape::Rays);
+        // The rays are gone (0.6.0): a config or a page that still names
+        // them gets the flow, without a word.
+        let (s, problems) = GuideSettings::parse("[guide]\nshape = \"rays\"\n");
+        assert_eq!((s.shape, problems), (GraceShape::Flow, vec![]));
+        assert_eq!(
+            serde_json::from_str::<GraceShape>("\"rays\"").unwrap(),
+            GraceShape::Flow
+        );
         let (s, _) = GuideSettings::parse("[guide]\nshape = \"flow\"\n");
         assert_eq!(s.shape, GraceShape::Flow);
         assert!(s.write_into("").contains("shape = \"flow\"\n"));
@@ -2761,15 +2751,15 @@ pub(crate) mod tests {
         assert_eq!(s.shape, GraceShape::Flow);
         assert!(problems[0].contains("shape") && problems[0].contains("line 2"));
         let s = GuideSettings {
-            shape: GraceShape::Rays,
+            shape: GraceShape::Line,
             ..GuideSettings::default()
         };
         let out = s.write_into("");
-        assert!(out.contains("shape = \"rays\"\n"), "{out}");
+        assert!(out.contains("shape = \"line\"\n"), "{out}");
         assert_eq!(GuideSettings::parse(&out).0, s);
         // The page's JSON: without the shape (an older page) it is the flow.
         let mut json = serde_json::to_value(&s).unwrap();
-        assert_eq!(json["shape"], "rays");
+        assert_eq!(json["shape"], "line");
         json.as_object_mut().unwrap().remove("shape");
         let back: GuideSettings = serde_json::from_value(json).unwrap();
         assert_eq!(back.shape, GraceShape::Flow);
@@ -4030,8 +4020,6 @@ pub(crate) mod tests {
         }
         // No grace light, in any shape.
         assert!(crate::grace::way_points(&t, player).is_none());
-        let look = crate::grace::Look::CLEAR;
-        assert!(crate::grace::lights(&t, player, &all, &look).is_empty());
         assert!(crate::line::line(&t, player, &all, &crate::line::Look::CLEAR).is_none());
     }
 

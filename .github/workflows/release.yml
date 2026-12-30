@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag whose draft release to build again, such as v0.5.9"
+        description: "Tag whose draft release to build again, such as v0.6.0"
         required: true
 
 permissions:

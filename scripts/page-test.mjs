@@ -4297,16 +4297,15 @@ async function guide() {
     async () => await text(a, "#guide-style"));
   await check("shape: the flow is the default, to be chosen with the grace light (the default style)",
     async () => (await g()).settings.shape === "flow" && await a.eval(`$("guide-shape-flow").checked && !$("guide-shape-flow").disabled
-      && !$("guide-shape-line").disabled && !$("guide-shape-rays").disabled`));
+      && !$("guide-shape-line").disabled && !$("guide-shape-rays")`));
   await check("shape: each choice says what it looks like", async () => /Line.*Points of gold every few metres.*one band on the ground.*line to follow/is.test(await text(a, "#guide-shape"))
-    && /Rays.*every few metres.*into the sky/is.test(await text(a, "#guide-shape"))
     && /Flow.*runs along the way ahead of you.*ribbons and sparkles.*direction/is.test(await text(a, "#guide-shape")), async () => await text(a, "#guide-shape"));
   await check("brightness: brighter by day is the default, to be chosen with the grace light",
     async () => (await g()).settings.brightness === "day" && await a.eval(`$("guide-bright-day").checked && !$("guide-bright-day").disabled
       && !$("guide-bright-clear").disabled && !$("guide-bright-subtle").disabled`));
   await check("brightness: each choice says what it looks like", async () => /Brighter by day.*day in the game.*subtle\s+at night/is.test(await text(a, "#guide-bright"))
-    && /Clear.*every 3 m.*daylight/is.test(await text(a, "#guide-bright"))
-    && /Subtle.*every 6 m.*one thin\s+ray/is.test(await text(a, "#guide-bright")),
+    && /Clear.*every 8 m in Flow.*every 3 m in Line/is.test(await text(a, "#guide-bright"))
+    && /Subtle.*every 11 m in\s+Flow.*every 6 m in Line/is.test(await text(a, "#guide-bright")),
     async () => await text(a, "#guide-bright"));
   await check("guide tab: graces counted", async () => /5 of 6 Sites of Grace discovered/.test(await text(a, "#guide-graces")),
     async () => await text(a, "#guide-graces"));
@@ -4395,26 +4394,27 @@ async function guide() {
     && config().includes('brightness = "subtle"') && v.settings.style === "grace" && v.settings.color === "#40a0ff"
     && (await a.eval(`$("guide-bright-subtle").checked && !$("guide-bright-clear").checked && !$("guide-bright-day").checked`)),
     config().replace(/\n/g, " | "));
-  // The grace light's shape: the line or the rays, saved and shown again.
+  // The grace light's shape: the line or the flow, saved and shown again.
   await check("shape: every choice can be made with the grace light", async () => await a.eval(`!$("guide-shape-line").disabled
-    && !$("guide-shape-rays").disabled && !$("guide-shape-flow").disabled && $("guide-shape-flow").checked`) && /shape = "flow"/.test(config()),
+    && !$("guide-shape-flow").disabled && $("guide-shape-flow").checked`) && /shape = "flow"/.test(config()),
     config().replace(/\n/g, " | "));
-  await a.clickSel("#guide-shape-rays");
+  await a.clickSel("#guide-shape-line");
   await a.idle();
   v = await g();
-  await check("shape rays: saved, the other settings kept", async () => v.settings.shape === "rays" && config().includes('shape = "rays"')
+  await check("shape line: saved, the other settings kept", async () => v.settings.shape === "line" && config().includes('shape = "line"')
     && v.settings.brightness === "subtle" && v.settings.style === "grace"
-    && (await a.eval(`$("guide-shape-rays").checked && !$("guide-shape-line").checked`)), config().replace(/\n/g, " | "));
+    && (await a.eval(`$("guide-shape-line").checked && !$("guide-shape-flow").checked`)), config().replace(/\n/g, " | "));
   await a.clickSel("#guide-shape-flow");
   await a.idle();
   v = await g();
   await check("shape flow: saved, the other settings kept", async () => v.settings.shape === "flow" && config().includes('shape = "flow"')
     && v.settings.brightness === "subtle" && v.settings.style === "grace"
-    && (await a.eval(`$("guide-shape-flow").checked && !$("guide-shape-rays").checked && !$("guide-shape-line").checked`)),
+    && (await a.eval(`$("guide-shape-flow").checked && !$("guide-shape-line").checked`)),
     config().replace(/\n/g, " | "));
-  await a.clickSel("#guide-shape-rays");
+  // The rays of 0.5.9 and before: an old page that still sends them gets the flow.
+  await a.eval(`api("PUT", "/api/guide", { ...codexGuide.view.settings, shape: "rays" }).then(() => reloadGuide())`);
   await a.idle();
-  await check("shape rays again: saved", async () => (await g()).settings.shape === "rays" && config().includes('shape = "rays"'));
+  await check("shape rays from an old page: read as the flow", async () => (await g()).settings.shape === "flow" && config().includes('shape = "flow"'));
   await a.eval(`$("guide-style").scrollIntoView(); 0`);
   await shot(a, "page-guide-style.png");
   await a.eval(`$("guide-height").scrollIntoView({block: "center"}); 0`);
@@ -4433,8 +4433,8 @@ async function guide() {
   await check("brightness: a page opened later shows the choice, to be changed with the style both",
     async () => await c.eval(`$("guide-bright-subtle").checked && !$("guide-bright-subtle").disabled && !$("guide-bright-day").checked`));
   await check("a new page keeps the chosen distance across styles", async () => await c.eval(`$("guide-ahead").value === "20" && !$("guide-ahead").disabled`));
-  await check("shape: a page opened later shows the choice", async () => await c.eval(`$("guide-shape-rays").checked
-    && !$("guide-shape-rays").disabled && !$("guide-shape-line").checked`));
+  await check("shape: a page opened later shows the choice", async () => await c.eval(`$("guide-shape-flow").checked
+    && !$("guide-shape-flow").disabled && !$("guide-shape-line").checked`));
   await c.clickSel("#guide-shape-line");
   await c.idle();
   await check("shape line: saved from the other page", async () => (await g()).settings.shape === "line" && config().includes('shape = "line"'));
@@ -4454,7 +4454,7 @@ async function guide() {
   await check("Drawn guide keeps the grace light height and disables the control", async () => v.settings.height_m === 0.8
     && await a.eval(`$("guide-height").value === "0.8" && $("guide-height").disabled`));
   await check("style drawn guide: the shape is kept and greyed", async () => v.settings.shape === "line"
-    && await a.eval(`$("guide-shape-line").checked && $("guide-shape-line").disabled && $("guide-shape-rays").disabled
+    && await a.eval(`$("guide-shape-line").checked && $("guide-shape-line").disabled
       && $("guide-shape-flow").disabled`));
   await a.clickSel("#guide-on");
   await a.idle();
@@ -6661,7 +6661,7 @@ function logbookFixture() {
     { name: "Springhare", npc_name_id: null, model: "c6100", npc_param_ids: [61000010], count: 9, regions: { Limgrave: 9 }, critter: true },
     { name: "Sheep", npc_name_id: null, model: "c6060", npc_param_ids: [60600010], count: 4, regions: { Limgrave: 3, Stormhill: 1 }, critter: true },
   ];
-  const state = { events: ev, trail, kills, settings: { record: true, trail: true, journey: true, kills: true, critters: true }, forgotAll: false, posts: [], gets: [] };
+  const state = { events: ev, trail, kills, settings: { record: true, trail: true, journey: true, kills: true, critters: true, walk: true }, forgotAll: false, posts: [], gets: [] };
   state.overview = overview;
   return state;
 }
@@ -6684,7 +6684,7 @@ async function logbookPage(url, state) {
       let body = {};
       try { body = JSON.parse(request.postData || "{}"); } catch { /* bad */ }
       state.posts.push({ path: u.pathname, body });
-      if (u.pathname === "/api/logbook/settings") { state.settings = { record: !!body.record, trail: !!body.trail, journey: !!body.journey, kills: body.kills ?? state.settings.kills, critters: body.critters ?? state.settings.critters }; return send(requestId, 200, state.settings); }
+      if (u.pathname === "/api/logbook/settings") { state.settings = { record: !!body.record, trail: !!body.trail, journey: !!body.journey, kills: body.kills ?? state.settings.kills, critters: body.critters ?? state.settings.critters, walk: body.walk ?? state.settings.walk }; return send(requestId, 200, state.settings); }
       if (u.pathname === "/api/logbook/forget") {
         if (body.what === "trail" || body.what === "all") state.trail = {};
         if (body.what === "journey" || body.what === "all") state.events = [];
@@ -7394,7 +7394,8 @@ async function logbookFixPhase() {
   }
   await check("logbookfix: Show on map: its map, centred, a popup from the logbook", async () => await a.waitFor(`$("logbook").hidden && location.hash === "" && shownMap === "underground"
     && map.distance(map.getCenter(), ll(${uw.x}, ${uw.y})) < 30 && /Died to Test Watcher/.test(document.querySelector(".lb-popup")?.textContent || "")
-    && /FROM YOUR LOGBOOK/.test(document.querySelector(".lb-popup")?.textContent || "")`, 3000));
+    && /FROM YOUR LOGBOOK/.test(document.querySelector(".lb-popup")?.textContent || "")`, 3000),
+  async () => await a.eval(`JSON.stringify([$("logbook").hidden, location.hash, shownMap, map.getCenter(), document.querySelector(".lb-popup")?.textContent, document.activeElement?.className])`));
   await jpeg(a, "logbook-map-event.jpg", "Desktop: Show on map: the event's map (here the Underground), centred, with a popup and Return to logbook");
   await a.clickSel(".lb-pop-open");
   await check("logbookfix: Return to logbook: the row again, its button focused", async () => await a.waitFor(`!$("logbook").hidden
@@ -7457,6 +7458,10 @@ async function logbookFixPhase() {
   JSON.stringify(st.settings));
   await a.clickSel("#lb-critters-switch");
   await check("logbookfix: critters on again", async () => await until(() => st.settings.critters === true) && await a.waitFor(`$("lb-critters-state").textContent === "Counted apart"`, 3000));
+  await a.clickSel("#lb-walk");
+  await check("logbookfix: heights, doors and ways off: saved, the rest stays on", async () => await until(() => st.settings.walk === false && st.settings.record === true && st.settings.critters === true));
+  await a.clickSel("#lb-walk");
+  await check("logbookfix: and on again", async () => await until(() => st.settings.walk === true));
   // Live: a new death on the event stream's `logbook`.
   st.events.unshift({ t: Date.UTC(2026, 11, 6, 20, 30), kind: "death", by: "Live Test Knight", map: "overworld", x: CX, y: CY, region: "Limgrave" });
   await a.eval(`setFilter(LB_KIND_LIST); 0`);
@@ -7679,6 +7684,33 @@ async function logbookPhase() {
   await a.clickSel("#logbook-close");
   await check("logbook: the trail's past from the server on the map", async () => tr.pieces.length > 0 && await a.waitFor(`trailPastLine.getLatLngs().length > 0 && map.hasLayer(trailPastLine)`, 5000),
     `${tr.pieces.length} pieces`);
+  // The walk record: the height on the trail, doors and lifts, the ways.
+  await a.eval(`map.setView(ll(4094, 8580), 1, { animate: false }); 0`);
+  await a.eval(`(() => { const p = map.latLngToContainerPoint(ll(4090, 8560)); const r = $("map").getBoundingClientRect();
+    $("map").dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: r.left + p.x, clientY: r.top + p.y })); })()`);
+  await check("logbook: the height where the pointer is on the trail", async () => await a.waitFor(`/^Height 100 m · /.test(document.querySelector(".walk-tip")?.textContent || "")`, 4000),
+    async () => await a.eval(`fetch("/api/logbook/walk?map=overworld&x=4090&y=8560&r=8").then((r) => r.text())`));
+  await check("logbook: suggested ways are off at first", async () => await a.eval(`!$("layers-ways").checked && !$("layers-ways").closest("label").hidden && !map.hasLayer(codexWalkRecord.layer)`));
+  await a.eval(`$("layers-ways").click(); 0`);
+  await check("logbook: the suggested ways on the map", async () => await a.waitFor(`codexWalkRecord.layer.getLayers().length >= 1 && map.hasLayer(codexWalkRecord.layer)`, 4000));
+  await a.eval(`$("layers-ways").click(); 0`);
+  await check("logbook: and off again", async () => await a.eval(`!map.hasLayer(codexWalkRecord.layer) && codexWalkRecord.layer.getLayers().length === 0`));
+  await lbOpen(a);
+  await check("logbook: the door and the lift in the timeline", async () => await a.waitFor(`(() => { const t = [...document.querySelectorAll("#lb-events .lb-event-row strong")].map((e) => e.textContent);
+    return t.includes("Opened a door") && t.some((x) => /^Rode a lift (up|down)$/.test(x)); })()`, 4000),
+  async () => await a.eval(`[...document.querySelectorAll("#lb-events .lb-event-row strong")].map((e) => e.textContent).join("|")`));
+  await a.clickSel("#lb-settings-jump");
+  await a.clickSel("#lb-share-walk");
+  await check("logbook: Share a walk says what is in the file", async () => await a.waitFor(`$("walk-share").open && /km walked in/.test($("walk-share-sum").textContent)
+    && /1 door opened · 1 lift ride/.test($("walk-share-sum").textContent) && !$("walk-share-save").disabled && $("walk-share-form").hidden`, 5000),
+  async () => await a.eval(`$("walk-share-sum").textContent + " / " + $("walk-share-state").textContent`));
+  await check("logbook: the file has no name in it", async () => !(await a.eval(`$("walk-share-text").textContent`)).includes(ov.character.name));
+  await jpeg(a, "logbook-share.jpg", "Desktop: Share a walk: how much, what the file holds, saved by the player, nothing sent");
+  await a.clickSel("#walk-share-save");
+  await check("logbook: saved, then the form opens with the version", async () => await a.waitFor(`/^Saved: .*wayfarers-codex-walk-\\d+\\.json$/.test($("walk-share-state").textContent)
+    && !$("walk-share-form").hidden && /template=walk\\.yml&version=\\d/.test($("walk-share-form").href)`, 5000), async () => await a.eval(`$("walk-share-state").textContent + $("walk-share-form").href`));
+  await a.clickSel("#walk-share-close");
+  await a.eval(`$("logbook-close").click(); 0`);
   // A live death: the event stream brings it.
   const before = ov.totals.deaths;
   const lastDeath = Math.max(0, ...(await serverEvents()).events.filter((e) => e.kind === "death").map((e) => e.t));
@@ -8203,7 +8235,7 @@ async function itemGatesPhase() {
   pick(...QUEST, 5503);
 
   // An enemy on a perch: the way goes to the ground under it, and once the
-  // player is there the bar says what to look for and no way is drawn.
+  // player is there the bar says what to look for; the way stays drawn.
   const perch = await post("/api/routes", { name: "Perch", radius_m: 5, waypoints: [
     { ...W("Perch Stone", 3731, 7217, 5516), h: 112 }] });
   await post("/api/active", { route: perch.id });
@@ -8211,7 +8243,7 @@ async function itemGatesPhase() {
   const hud = () => text(a, "#hud-text");
   await check("itemgates: a drop on a perch has a way, to the ground under it", async () => await a.waitFor(`codexWalk.walk.view?.path?.found
     && !codexWalk.walk.view.path.no_way_in && / on foot/.test(document.querySelector("#hud-text").textContent)`, 15000), async () => await hud());
-  await check("itemgates: ... and near it the bar says to look for the enemy and how far up, without a way", async () => await a.waitFor(`codexWalk.walk.view && !codexWalk.walk.view.path
+  await check("itemgates: ... and near it the bar says to look for the enemy and how far up, and the way stays", async () => await a.waitFor(`codexWalk.walk.view?.path?.found
     && /^Perch Stone · Dropped by an enemy here, 1[123] m above you$/.test(document.querySelector("#hud-text").textContent)`, 15000), async () => await hud());
   const bars = async (name) => {
     for (const [on, width, height, mobile] of [["desktop", 1280, 900, false], ["phone", 390, 844, true]]) {
@@ -8231,7 +8263,7 @@ async function itemGatesPhase() {
   const yard = await post("/api/routes", { name: "Yard", radius_m: 5, waypoints: [W("Yard Stone", 3731, 7217, 5517)] });
   await post("/api/active", { route: yard.id });
   await a.eval("reload()");
-  await check("itemgates: ... about level with the player it says no height", async () => await a.waitFor(`codexWalk.walk.view && !codexWalk.walk.view.path
+  await check("itemgates: ... about level with the player it says no height", async () => await a.waitFor(`codexWalk.walk.view?.path?.found
     && document.querySelector("#hud-text").textContent === "Yard Stone · Dropped by an enemy here"`, 15000), async () => await hud());
   await bars("level");
 
@@ -9677,6 +9709,28 @@ async function padPhase() {
   await a.eval(`window.codexLayers.setOpen(true, false); 0`);
   let withLayers = await a.eval(UNREACHED("document.body"));
   await check("pad: and the open Layers box", async () => { withLayers = await a.eval(UNREACHED("document.body")); return withLayers.missed.length === 0; }, () => JSON.stringify(withLayers));
+  // Every row shown (co-op partners too): the box never lies on the
+  // buttons at the lower right.
+  const covered = [];
+  for (const height of [700, 800, 839, 840, 900, 1080]) {
+    await size(a, 1280, height);
+    await sleep(250);
+    const c = await a.eval(`(() => {
+      const rows = [...document.querySelectorAll("#layers .layers-row")], was = rows.map((r) => r.hidden);
+      rows.forEach((r) => { r.hidden = false; });
+      const box = $("layers").getBoundingClientRect();
+      const on = [...document.querySelectorAll("#map .leaflet-bottom.leaflet-right button, #map .leaflet-bottom.leaflet-right a")].filter((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width && getComputedStyle(e).visibility !== "hidden" && r.left < box.right && r.right > box.left && r.top < box.bottom && r.bottom > box.top;
+      }).length;
+      rows.forEach((r, i) => { r.hidden = was[i]; });
+      return { on, bottom: Math.round(box.bottom) };
+    })()`);
+    covered.push({ height, ...c });
+  }
+  await check("pad: the open Layers box covers no button", async () => covered.every((c) => c.on === 0), () => JSON.stringify(covered));
+  await size(a, 1280, 800);
+  await sleep(250);
   await a.eval(`window.codexLayers.setOpen(false, false); 0`);
 
   // 16b. The travel hint (finding 44): its buttons in the bar and in the

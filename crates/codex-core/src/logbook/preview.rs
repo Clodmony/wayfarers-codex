@@ -148,6 +148,7 @@ struct Seed {
     flags: Vec<u32>,
     routes: Option<RouteMarks>,
     at: (MapName, f32, f32),
+    h: f32,
     /// The normal enemies killed so far.
     kills: Vec<KillSeen>,
 }
@@ -168,7 +169,10 @@ impl Seed {
         self.stay(1);
     }
 
-    fn feed(&mut self, p: Position) {
+    fn feed(&mut self, mut p: Position) {
+        if let Some(g) = p.global.as_mut() {
+            g.y = self.h;
+        }
         let mut l = live(self.level, self.play, self.deaths);
         l.kills = self.kills.len() as u32;
         l.recent_kills = self.kills[self.kills.len().saturating_sub(RECENT_KILLS)..].to_vec();
@@ -271,6 +275,7 @@ pub fn seed(data_dir: &Path, who: &Character, now: u64) -> usize {
             reached: vec![],
         }),
         at: (MapName::Overworld, 3671.0, 7217.0),
+        h: 100.0,
         kills: Vec::new(),
     };
     s.stay(3);
@@ -323,7 +328,14 @@ pub fn seed(data_dir: &Path, who: &Character, now: u64) -> usize {
     // Fast travel south: a chest.
     s.load_to(MapName::Overworld, 4072.0, 8579.0);
     s.set(9103);
+    s.rec.gate(9_401, GateSeen::Opened("a door"), s.t);
     s.go(4090.0, 8560.0, 1.8);
+    s.rec.way(&serde_json::json!({ "t": s.t, "way": {
+        "waypoint": 1, "to": ["overworld", 4120., 8600., 100.],
+        "from": ["overworld", 4090., 8560., 100.], "found": true, "reason": null, "m": 62.,
+        "ends_short": false, "blocked": null, "shorter": null,
+        "parts": [["overworld", [[4090., 8560., 100.], [4094., 8590., 100.], [4120., 8600., 100.]]]],
+    }}));
     s.set(9002);
     s.kill(6, 99_100_000, 9910, None);
     s.stay(1500);
@@ -371,8 +383,11 @@ pub fn seed(data_dir: &Path, who: &Character, now: u64) -> usize {
     s.flags.sort_unstable();
     s.stay(1);
     // Down to the river (a lift: no load screen), a quest step there.
+    s.rec.gate(9_402, GateSeen::Moved, s.t);
+    s.h = 40.0;
     s.at = (MapName::Underground, 5026.0, 6285.0);
-    s.stay(2);
+    s.stay(5);
+    s.h = 100.0;
     s.set(9104);
     s.go(5100.0, 6350.0, 1.8);
     s.set(9301);

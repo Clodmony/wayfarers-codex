@@ -134,16 +134,36 @@ than about 5 m or 10 s passed), in pieces split at warps and load screens:
 ## `POST /api/logbook/settings`
 
 `{ "record": bool, "trail": bool, "journey": bool, "kills": bool,
-"critters": bool }`: recording on or off, the trail and the journey
+"critters": bool, "walk": bool }`: recording on or off, the trail and the journey
 markers shown on the map (the page's layers control), the kill count on or
 off, harmless animals counted or not (stage 37; on by default, an older
-`settings.json` without it reads as on). Each is optional: what is left
+`settings.json` without it reads as on), the walk record kept or not (on by
+default, too). Each is optional: what is left
 out stays. Saved per character.
 
 ## `POST /api/logbook/forget`
 
 `{ "what": "trail" | "journey" | "all" }`: forget the trail, the events, or
 everything of this character's logbook (the totals start again).
+
+## The walk record
+
+Beside the trail, so that a walk can be checked against the route network
+(`logbook/walk.rs`): `walk-<map>.bin` (24 bytes a point: ms, x, y, height,
+marks; also in small dungeons) and `ways.jsonl` (the ways shown, and the
+gates' flags as they change). The trail's files are as before, so an older
+version reads them. Forgotten with the trail. Events of kind `door` (`what`:
+"a door", `id`: the gate's) and `lift` (`what`: "up" or "down") belong to it.
+
+- `GET /api/logbook/walk?map=&x=&y=&r=`: `{ "point": [t, x, y, height, marks] }`,
+  the recorded point nearest within `r` metres (at least 5), or `null`.
+- `GET /api/logbook/ways`: `{ "ways": [{ "t", "way": { "waypoint", "to",
+  "from", "found", "reason", "m", "ends_short", "blocked", "shorter",
+  "parts": [[map, [[x, y, height], …]], …] } }] }`, the newest 500.
+- `GET /api/logbook/record?hours=<n>` (the PC only): the file to share, all
+  of it without `hours`. No name, no save, times from the walk's start;
+  404 when nothing was recorded. `POST` saves it in `reports/` and answers
+  `{ "file", "version" }`.
 
 ## Storage and size
 

@@ -227,6 +227,7 @@ from your game files.
 | The page does not open | The game was started without the mod. Close it and start it with step 5: Steam's own **Play** button does not load the mod. |
 | The game does not start | Is Steam running? On Linux, see also [Proton](#the-game-does-not-start-proton). |
 | "Your routes and markers cannot be saved" | The mod is in a protected folder: move it, for example to `C:\Games`. |
+| The game closes a second or two after it starts (Windows) | See [The game crashes at start](#the-game-crashes-at-start-windows). |
 | Windows or the virus scanner warns | See [SmartScreen and Defender](#windows-smartscreen-and-defender). |
 
 More under [Troubleshooting](#troubleshooting).
@@ -389,6 +390,24 @@ version.
 If the page says "The player's position cannot be read" on a supported
 version, restart the game once; if it stays, please report it with
 `wayfarers_codex.log`.
+
+### The game crashes at start (Windows)
+
+On some Windows PCs, Elden Ring crashes a second or two after me3 starts it,
+even without any mod. Switching off Arxan, the game's built-in protection
+against changes to its code, stops that crash. Open the `.me3` file you start
+the game with in a text editor and look for this line near the top; if it is
+missing, add it right below `profileVersion = "v1"`:
+
+```toml
+disable_arxan = true
+```
+
+Newer releases have it in both of their profiles. An update that replaces
+only `wayfarers_codex.dll` does not add it to a profile you already have, and
+your own profile with other mods needs it too. It must stand above the first
+`[[...]]` line, or me3 ignores it. It changes only the running game, not the
+game's files.
 
 ### The game does not start (Proton)
 

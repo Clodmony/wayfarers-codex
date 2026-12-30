@@ -1,4 +1,6 @@
 profileVersion = "v1"
+# Without this the game crashes at start on some Windows PCs.
+disable_arxan = true
 
 # Wayfarer’s Codex: the live map of Elden Ring in your browser.
 # Start the game with this profile:

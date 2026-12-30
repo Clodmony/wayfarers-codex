@@ -1039,7 +1039,7 @@ fn the_overview_is_the_contracts_shape() {
     assert!(v["totals"]["explored_pct"]["dlc"].is_null());
     assert_eq!(
         v["settings"],
-        serde_json::json!({"record": true, "trail": true, "journey": true, "kills": true, "critters": true})
+        serde_json::json!({"record": true, "trail": true, "journey": true, "kills": true, "critters": true, "walk": true})
     );
     assert_eq!(v["totals"]["kills"], 0);
     assert!(v["kills"].as_array().unwrap().is_empty());
@@ -1464,4 +1464,215 @@ fn a_place_apart_is_written_down_as_before_the_ways_went_on_in_there() {
     let (now, before) = (start(true), start(false));
     assert!(!now.0.iter().any(|k| k == "travel"), "{:?}", now.0);
     assert_eq!(now, before);
+}
+
+#[test]
+fn the_walk_record_has_the_height_the_doors_and_the_lifts() {
+    let dir = scratch("walk-record");
+    let mut r = Run::new(Some(&dir));
+    r.walk([3600.0, 7200.0], [3640.0, 7200.0], 5.0);
+    r.rec.gate(77, GateSeen::Opened("a door"), r.t);
+    // Called, not ridden: the player stays where they are.
+    r.rec.gate(88, GateSeen::Moved, r.t);
+    for _ in 0..250 {
+        r.feed(at(r.t + 100, MapName::Overworld, 3640.0, 7200.0, 100.0));
+    }
+    assert!(!r.kinds().contains(&"lift".to_string()));
+    // Ridden up 20 m, told once.
+    r.rec.gate(88, GateSeen::Moved, r.t);
+    for i in 0..250 {
+        let h = 100.0 + (i as f32 * 0.2).min(20.0);
+        r.feed(at(r.t + 100, MapName::Overworld, 3640.0, 7200.0, h));
+    }
+    let lifts: Vec<_> = r.rec.events(&["lift"], None, 9).events;
+    assert_eq!(lifts.len(), 1);
+    assert_eq!(
+        (lifts[0].what.as_deref(), lifts[0].id.as_deref()),
+        (Some("up"), Some("88"))
+    );
+    assert_eq!(r.last("door").what.as_deref(), Some("a door"));
+
+    r.rec
+        .way(&serde_json::json!({ "t": r.t, "way": { "found": true } }));
+    let walk = r.rec.walk(MapName::Overworld, 0);
+    let top = walk.iter().flatten().map(|p| p.at[2]).fold(0.0, f32::max);
+    assert!(top > 119.0, "{walk:?}");
+    assert_eq!(r.rec.ways(0).len(), 1);
+
+    // What is handed on: no name, no time of day.
+    let text = r.rec.record(0, "1.2.3").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["walk"]["overworld"][0][0][0], 0.0);
+    let kinds: Vec<_> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e[1].clone())
+        .collect();
+    assert_eq!(kinds, ["door", "lift"]);
+    assert_eq!(v["ways"][0]["way"]["found"], true);
+    let day = (T0 / 10_000_000).to_string();
+    assert!(!text.contains("Tester") && !text.contains(&day), "{text}");
+    assert!(r.rec.record(r.t + 1, "1.2.3").is_none());
+
+    // Off: nothing more comes, what there is stays. Forgotten with the trail.
+    let off = |walk| SettingsChange {
+        walk: Some(walk),
+        ..Default::default()
+    };
+    r.rec.set_settings(off(false)).unwrap();
+    let had = r.rec.walk(MapName::Overworld, 0);
+    r.rec.gate(77, GateSeen::Opened("a door"), r.t);
+    r.walk([3640.0, 7200.0], [3690.0, 7200.0], 5.0);
+    assert_eq!(r.rec.walk(MapName::Overworld, 0), had);
+    assert_eq!(r.rec.events(&["door"], None, 9).events.len(), 1);
+    r.rec.set_settings(off(true)).unwrap();
+    r.rec.forget("trail", r.t).unwrap();
+    let book = dir.join(DIR).join(&who().key);
+    assert!(!book.join("walk-overworld.bin").exists() && !book.join(walk::WAYS).exists());
+    assert!(r.rec.walk(MapName::Overworld, 0).is_empty());
+}
+
+/// The settings and events of a version before the walk record are read, and
+/// that version reads this one's: it knows no field it would refuse.
+#[test]
+fn an_older_logbook_goes_on() {
+    let s: Settings =
+        serde_json::from_str(r#"{"record":true,"trail":false,"journey":true}"#).unwrap();
+    assert!(s.walk && !s.trail);
+}
+
+/// Leyndell's two states lie on one spot, their graces a step apart: the
+/// one that stands names the region, the items and the travels.
+#[test]
+fn the_leyndell_that_stands_names_the_place() {
+    let places = r#"{"places": [
+        {"id": "g1", "kind": "grace", "name": "Far Grace", "map": "overworld", "x": 3600, "y": 7200, "flags": [71001], "region": "Limgrave"},
+        {"id": "g110007", "kind": "grace", "name": "Bedchamber", "map": "overworld", "x": 4441.6, "y": 3627.7, "flags": [71107], "region": "Royal"},
+        {"id": "g110504", "kind": "grace", "name": "Burnt Bedchamber", "map": "overworld", "x": 4442.0, "y": 3626.9, "flags": [71124], "region": "Ashen"}
+    ]}"#;
+    let items = r#"{"entries": [
+        {"flag": 100, "kind": "ground", "items": [{"name": "Rune", "n": 1}], "places": [{"block": "m11_00", "map": "overworld", "x": 4442.0, "y": 3626.0}]},
+        {"flag": 101, "kind": "ground", "items": [{"name": "Ash", "n": 1}], "places": [{"block": "m11_05", "map": "overworld", "x": 4441.0, "y": 3628.0}]}
+    ]}"#;
+    let c = Catalog::from_lists(Some(items.as_bytes()), Some(places.as_bytes()), None);
+    assert_eq!(c.items[&100].region.as_deref(), Some("Royal"));
+    assert_eq!(c.items[&101].region.as_deref(), Some("Ashen"));
+    // Nearer the burnt city's grace each time.
+    for (block, burnt, region, grace) in [
+        ("m11_00_00_00", false, "Royal", "g110007"),
+        ("m11_05_00_00", true, "Ashen", "g110504"),
+        // On the land beside the city its state tells.
+        ("m60_45_52_00", false, "Royal", "g110007"),
+        ("m60_45_52_00", true, "Ashen", "g110504"),
+    ] {
+        let mut r = Run::new(None);
+        r.rec.catalog = c.clone();
+        if burnt {
+            r.set_flags(&[ASH_FLAG]);
+        }
+        r.walk([3600.0, 7200.0], [3610.0, 7200.0], 2.0);
+        for _ in 0..20 {
+            let t = r.t + 100;
+            r.feed(loading(t));
+        }
+        for i in 0..20 {
+            let mut p = at(
+                r.t + 100,
+                MapName::Overworld,
+                4442.0,
+                3626.5 + i as f32 * 0.01,
+                100.0,
+            );
+            p.block = block.into();
+            r.feed(p);
+        }
+        let e = r.last("travel");
+        assert_eq!(e.region.as_deref(), Some(region), "{block} {burnt}");
+        assert_eq!(e.id.as_deref(), Some(grace), "{block} {burnt}");
+    }
+}
+
+/// Entries from the Royal Capital that carry the burnt one's name (up to
+/// 0.5.9) are put right, but only while it is certain that they are wrong.
+#[test]
+fn old_entries_get_the_right_leyndell() {
+    let places = r#"{"places": [
+        {"id": "g110007", "kind": "grace", "name": "Bedchamber", "map": "overworld", "x": 4441.6, "y": 3627.7, "flags": [71107], "region": "Royal"},
+        {"id": "g110504", "kind": "grace", "name": "Burnt Bedchamber", "map": "overworld", "x": 4442.0, "y": 3626.9, "flags": [71124], "region": "Ashen"}
+    ]}"#;
+    let c = Catalog::from_lists(None, Some(places.as_bytes()), None);
+    let old = concat!(
+        r#"{"t":1000,"kind":"pickup","what":"Rune","id":"1","map":"overworld","x":4300.0,"y":3500.0,"region":"Ashen"}"#,
+        "\n",
+        r#"{"t":2000,"kind":"travel","what":"Burnt Bedchamber","id":"g110504","map":"overworld","x":4442.0,"y":3627.0,"region":"Ashen","from":{"map":"overworld","x":4300.0,"y":3500.0,"region":"Ashen"}}"#,
+        "\nnot readable\n",
+        r#"{"t":3000,"kind":"route","what":"Ashen","id":"r","map":"overworld","x":1.0,"y":1.0,"region":"Limgrave","route":"Ashen"}"#,
+        "\n",
+    );
+    for (name, ng, burnt, right) in [
+        ("whole", Some(0), false, true),
+        ("burnt", Some(0), true, false),
+        ("second", Some(1), false, false),
+        ("unread", None, false, false),
+    ] {
+        let dir = scratch(&format!("city-{name}"));
+        let book = dir.join(DIR).join(&who().key);
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(book.join("events.jsonl"), old).unwrap();
+        let totals = r#"{"format":1,"since_unix_ms":1,"seen_ms":70,"walked_m":0.0,"ridden_m":0.0,"deaths":3,"regions":{"Ashen":{"seen_ms":50,"deaths":1,"kills":4},"Royal":{"seen_ms":20,"deaths":2,"kills":5}},"bosses":{},"level":[],"deaths_hours":{},"steps":[],"last":{"level":null,"attributes":null,"runes_held":null,"ng_cycle":null,"play_ms":null,"equipment":null},"kills":9,"kill_params":{"7":{"model":1,"name_id":null,"name":null,"count":9,"regions":{"Ashen":4,"Royal":5}}}}"#;
+        std::fs::write(book.join("totals.json"), totals).unwrap();
+        let mut r = Run::new(Some(&dir));
+        r.rec.catalog = c.clone();
+        r.live.ng_cycle = ng;
+        if burnt {
+            r.set_flags(&[ASH_FLAG]);
+        }
+        // Not at once: the readings must agree for a while.
+        r.walk([4300.0, 3500.0], [4310.0, 3500.0], 2.0);
+        assert!(!book.join(city::OLD_EVENTS).exists());
+        r.walk([4310.0, 3500.0], [4330.0, 3500.0], 2.0);
+        r.rec.flush(r.t, true);
+        let now = std::fs::read_to_string(book.join("events.jsonl")).unwrap();
+        let regions = &r.rec.book.as_ref().unwrap().totals.regions;
+        if !right {
+            assert!(now.starts_with(old), "{name}");
+            assert!(!book.join(city::OLD_EVENTS).exists(), "{name}");
+            assert_eq!(regions["Ashen"].kills, 4, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        assert_eq!(
+            std::fs::read_to_string(book.join(city::OLD_EVENTS)).unwrap(),
+            old
+        );
+        assert!(now.contains("\nnot readable\n"));
+        // The route keeps the name it was given.
+        assert!(now.contains(old.lines().last().unwrap()));
+        let mut again = Recorder::new(Some(&dir));
+        again.switch(&who(), r.t + 1000);
+        for rec in [&r.rec, &again] {
+            let e = rec.events(&[], None, 1000).events;
+            assert!(e.iter().all(|e| e.region.as_deref() != Some("Ashen")));
+            let e = rec.events(&["travel"], None, 1).events.remove(0);
+            assert_eq!(e.id.as_deref(), Some("g110007"));
+            assert_eq!(e.what.as_deref(), Some("Bedchamber"));
+            assert_eq!(e.from.unwrap().region.as_deref(), Some("Royal"));
+            let t = &rec.book.as_ref().unwrap().totals;
+            assert!(!t.regions.contains_key("Ashen"));
+            assert_eq!(
+                (t.regions["Royal"].deaths, t.regions["Royal"].kills),
+                (3, 9)
+            );
+            assert!(t.regions["Royal"].seen_ms >= 70);
+            assert_eq!(
+                t.kill_params[&7].regions,
+                BTreeMap::from([("Royal".into(), 9)])
+            );
+        }
+        // Forgetting the journey forgets the kept copy too.
+        again.forget("journey", r.t + 2000).unwrap();
+        assert!(!book.join(city::OLD_EVENTS).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

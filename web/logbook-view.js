@@ -927,7 +927,7 @@
   // --- settings and forget -----------------------------------------------------------------------
 
   const FORGET = {
-    trail: ["Forget the walked trail?", "The recorded path for this character will be removed on every map. Timeline events, charts and totals are kept.", "Forget trail"],
+    trail: ["Forget the walked trail?", "The recorded path for this character will be removed on every map, with its heights and the suggested ways. Timeline events, charts and totals are kept.", "Forget trail"],
     journey: ["Forget timeline events?", "This character's timeline events and their map markers will be removed. The walked trail, charts and totals are kept.", "Forget events"],
     all: ["Forget this character's logbook?", "The walked trail, timeline, boss attempt history, charts and recorded totals will be cleared for this character. Save-derived totals can appear again when the save is read.", "Forget logbook"],
   };
@@ -968,6 +968,7 @@
         sw("lb-journey", "journey", "Show journey markers on the map", "Small marks where things happened, only when zoomed in."),
         sw("lb-kills-switch", "kills", "Count the enemies you defeat", "Normal enemies near you, by kind and region. Off: the game is not watched for them."),
         sw("lb-critters-switch", "critters", "Count harmless animals too", "Birds, sheep, springhares and other animals that flee, shown apart from the enemies. Off: they are left out."),
+        sw("lb-walk", "walk", "Record heights, doors, lifts and suggested ways", "Shows how a walk went and helps to correct routes. It stays on this PC unless you share it."),
         el("fieldset", { class: "lb-kinds", id: "lb-journey-kinds", disabled: !s.journey },
           el("legend", { textContent: "Markers of" }),
           el("div", { class: "lb-kind-grid" }, ...lbModel.journey().kinds.map((k) => el("label", {},
@@ -977,6 +978,10 @@
             el("button", { class: "small", id: "lb-jk-deaths", textContent: "Deaths only", onclick: () => setJourneyKinds(["death"]) }),
             el("button", { class: "small", id: "lb-jk-first", textContent: "As at first", onclick: () => setJourneyKinds(JOURNEY_FIRST) }))),
         el("p", { class: "muted", textContent: "Saved per character. The map's Layers box and these switches stay in step." })),
+      window.codexWalkRecord?.local() ? el("div", { class: "lb-forget-box lb-share-box" },
+        el("h4", { textContent: "Help improve the routes" }),
+        el("p", { textContent: "Make a file of your walk and add it to a form on GitHub. You see what is in it first, and nothing is sent by itself." }),
+        el("div", { class: "lb-forget-actions" }, el("button", { id: "lb-share-walk", textContent: "Share a walk…", onclick: () => codexWalkRecord.share() }))) : "",
       el("div", { class: "lb-forget-box" },
         el("h4", { textContent: "Forget a part of this record" }),
         el("p", { textContent: `For ${lbModel.characterName()} only. Your game save is unaffected.` }),

@@ -232,7 +232,7 @@
           <button id="mode-wp" class="mode" aria-pressed="false">Add waypoint</button>
           <button id="mode-select" class="mode mode-select" aria-pressed="false">Select many</button>
         </div>
-        <p id="route-none" class="muted">Select a route above or add a waypoint to start a quick route. You can also right-click or long-press the map to choose a destination.</p>
+        <p id="route-none" class="muted"><b>Pick a route to see the way in the game.</b> Select one above, or press Route on the map and click where you want to go. A right-click or long press on the map works too.</p>
         <div id="route-options" hidden>
           <label class="toggle legs"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0Zm10-10a3 3 0 1 0 6 0 3 3 0 1 0-6 0ZM7 14V9a2 2 0 0 1 2-2h1m7 3v5a2 2 0 0 1-2 2h-1"/></svg>Walking paths<input type="checkbox" id="route-legs" role="switch"></label>
           <p id="route-walk" class="muted small" hidden></p>
@@ -367,7 +367,7 @@
             <option value="150">150 m</option><option value="300">300 m</option><option value="500">500 m</option>
           </select>
         </label>
-        <p class="muted small">Flow defaults to 300 m, Line and drawn dashes to 60 m and Rays to 80 m. More than 80 m is for Flow only.</p>
+        <p class="muted small">Flow defaults to 300 m, Line and drawn dashes to 60 m. More than 80 m is for Flow only.</p>
         <fieldset class="guide-parts" id="guide-style">
           <legend>Style</legend>
           <label class="switch"><input type="radio" name="guide-style" id="guide-style-drawn" value="drawn">
@@ -390,9 +390,6 @@
             <span><b>Line</b><br><span class="muted small">Points of gold every few metres whose light runs
               together into one band on the ground, from where you stand along the way and on along the route: a
               line to follow.</span></span></label>
-          <label class="switch"><input type="radio" name="guide-shape" id="guide-shape-rays" value="rays">
-            <span><b>Rays</b><br><span class="muted small">Rays that stand along the way every few metres and
-              reach into the sky: to be seen from further away (the look until 0.3.2).</span></span></label>
         </fieldset>
         <fieldset class="guide-parts" id="guide-bright">
           <legend>The grace light is</legend>
@@ -400,11 +397,11 @@
             <span><b>Brighter by day</b><br><span class="muted small">Clear while it is day in the game, subtle
               at night. It changes over dawn and dusk, little by little.</span></span></label>
           <label class="switch"><input type="radio" name="guide-bright" id="guide-bright-clear" value="clear">
-            <span><b>Clear</b><br><span class="muted small">A light every 3 m, a strong band (as rays: six in
-              one at each place), day and night: bright enough for daylight, and still the game's own light.</span></span></label>
+            <span><b>Clear</b><br><span class="muted small">More lights, closer together, day and night: a
+              light every 8 m in Flow, every 3 m in Line.</span></span></label>
           <label class="switch"><input type="radio" name="guide-bright" id="guide-bright-subtle" value="subtle">
-            <span><b>Subtle</b><br><span class="muted small">A light every 6 m, pools of gold (as rays: one thin
-              ray every few metres), day and night: plenty at night, gentle in bright daylight.</span></span></label>
+            <span><b>Subtle</b><br><span class="muted small">Fewer lights, day and night: one every 11 m in
+              Flow, every 6 m in Line. Gentle in bright daylight.</span></span></label>
         </fieldset>
         <fieldset class="guide-parts">
           <legend>Grace light height</legend>
@@ -416,8 +413,8 @@
               <option value="1.2" selected>1.2 m (default)</option>
             </select>
           </label>
-          <p id="guide-height-help" class="muted small">Lower the light if it blocks your view. Flow, Line
-            and Rays change as you play. The light dips under low ceilings.</p>
+          <p id="guide-height-help" class="muted small">Lower the light if it blocks your view. It changes as
+            you play and dips under low ceilings.</p>
         </fieldset>
         <fieldset class="guide-parts" id="guide-drawn-parts">
           <legend>The drawn guide shows</legend>
@@ -577,6 +574,25 @@
       </div>
     </form>
   </dialog>
+  <dialog id="walk-share" class="report" aria-labelledby="walk-share-title">
+    <form method="dialog">
+      <h2 id="walk-share-title">Share a walk</h2>
+      <p>Makes a file of where you walked, with heights, doors, lifts, pickups, deaths, travel and the ways the mod
+        suggested. Your character's name, your save and your Steam account are not in it, and times count from the start of the walk.
+        <b>Nothing is sent</b>: you add the file to the form yourself.</p>
+      <label class="report-note">What to share
+        <select id="walk-share-hours"><option value="3">The last 3 hours</option><option value="24">The last 24 hours</option>
+          <option value="168">The last 7 days</option><option value="">Everything recorded</option></select></label>
+      <p id="walk-share-sum"></p>
+      <details><summary>What the file says</summary><pre id="walk-share-text" class="report-file" tabindex="0"></pre></details>
+      <p id="walk-share-state" role="status" hidden></p>
+      <div class="report-actions">
+        <button value="close" id="walk-share-close">Close</button>
+        <a id="walk-share-form" class="button-like" target="_blank" rel="noopener noreferrer" hidden>Open the form on GitHub</a>
+        <button type="button" id="walk-share-save" class="primary">Save the file</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/vendor/leaflet.js"></script>
   <script src="/app.js"></script>
   <script src="/plan.js"></script>
@@ -605,6 +621,7 @@
   <script src="/coop.js"></script>
   <script src="/logbook.js"></script>
   <script src="/logbook-view.js"></script>
+  <script src="/walk.js"></script>
   <script src="/layers.js"></script>
   <script src="/tips.js"></script>
   <script src="/report.js"></script>

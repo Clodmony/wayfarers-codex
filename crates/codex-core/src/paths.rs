@@ -4208,12 +4208,14 @@ pub struct World {
 }
 
 impl World {
-    /// What is shut for good in this state is no way the player could open:
+    /// What is shut for good in this state, or not there yet, is no way the player could open:
     /// no search takes it. The numbers of the hops stay as they are.
     pub(crate) fn leave_out_shut(&mut self, state: &WorldState) {
         for h in &mut self.hops {
-            let gate = self.links[h.link].gate.as_ref();
-            if gate.is_some_and(|g| g.shut_for_good(state)) {
+            let l = &self.links[h.link];
+            if (l.gate.as_ref()).is_some_and(|g| g.shut_for_good(state))
+                || asks::not_there_yet(l, state)
+            {
                 h.cost = f32::INFINITY;
             }
         }

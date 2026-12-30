@@ -1,4 +1,6 @@
 profileVersion = "v1"
+# Without this the game crashes at start on some Windows PCs.
+disable_arxan = true
 
 # Wayfarer’s Codex together with Seamless Co-op (not included: install it
 # yourself). Change the first path below to the full path of the ersc.dll in

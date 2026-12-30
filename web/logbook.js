@@ -45,11 +45,13 @@ const LB_KINDS = {
   map: { label: "Map changes", color: "#c3cdd0", svg: '<path d="M4 1.5v9M1.8 3.7 4 1.5l2.2 2.2M8 10.5v-9M5.8 8.3 8 10.5l2.2-2.2" stroke="currentColor" stroke-width="1.5" fill="none"/>' },
   waypoint: { label: "Waypoints", color: "#7fd1c7", svg: '<path d="M3 11.5V1.5h6.5L8 4l1.5 2.5H3" stroke="currentColor" stroke-width="1.4" fill="currentColor" fill-opacity=".5"/>' },
   route: { label: "Routes made", color: "#dccba9", svg: '<path d="M1.5 10.5C5 9.5 3.5 3 10.5 1.5" stroke="currentColor" stroke-width="1.8" fill="none" stroke-dasharray="2.2 1.6"/>' },
+  door: { label: "Doors opened", color: "#d9a066", svg: '<path d="M3 11V1.5h6V11M1.5 11h9M7 6.3h.6" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/>' },
+  lift: { label: "Lift rides", color: "#b8c4ff", svg: '<path d="M2 11V1M10 11V1M4 6h4M4.6 3.4 6 2l1.4 1.4M4.6 8.6 6 10l1.4-1.4" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round"/>' },
 };
 const LB_KIND_LIST = Object.keys(LB_KINDS);
 // Journey markers shown on the map at first: not the pickups (the items
 // layer shows them), routes and map changes (they would clutter).
-const JOURNEY_FIRST = ["death", "boss", "grace", "dungeon", "level", "quest"];
+const JOURNEY_FIRST = ["death", "boss", "grace", "dungeon", "level", "quest", "door", "lift"];
 // Markers only from this zoom on (2 m a pixel).
 const JOURNEY_ZOOM = -1;
 const ATTRS = ["vigor", "mind", "endurance", "strength", "dexterity", "intelligence", "faith", "arcane"];
@@ -59,6 +61,8 @@ const lbStore = {
   set(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* private mode */ } },
 };
 const lbFilter = new Set(lbStore.get("wayfarers-codex.logbook-kinds", LB_KIND_LIST).filter((k) => LB_KINDS[k]));
+// All kinds kept by a version before doors and lifts: still all.
+if (lbFilter.size === LB_KIND_LIST.length - 2 && !lbFilter.has("door") && !lbFilter.has("lift")) ["door", "lift"].forEach((k) => lbFilter.add(k));
 const journeyKinds = new Set(lbStore.get("wayfarers-codex.journey-kinds", JOURNEY_FIRST).filter((k) => LB_KINDS[k]));
 
 // --- formats ---------------------------------------------------------------------------
@@ -100,6 +104,8 @@ function lbText(e) {
     // The event's own place is where they landed, `what` the grace there.
     case "travel": return `Fast travel to ${e.to || what || e.region || "another place"}`;
     case "level": return e.level != null ? `Reached level ${e.level}` : "Levelled up";
+    case "door": return `Opened ${what || "a door"}`;
+    case "lift": return `Rode a lift${what ? ` ${what}` : ""}`;
     // `what` is the step's text (an older shape had it in `step`).
     case "quest": return what || (typeof e.step === "string" ? e.step : "") || "A quest step";
     default: return what || (LB_KINDS[e.kind] || {}).label || e.kind;
@@ -543,7 +549,7 @@ async function loadTrail(force) {
   if (again) loadTrail(true);
 }
 
-const settings = () => (logbook.overview && logbook.overview.settings) || { record: false, trail: false, journey: false, kills: false, critters: false };
+const settings = () => (logbook.overview && logbook.overview.settings) || { record: false, trail: false, journey: false, kills: false, critters: false, walk: false };
 // A logbook with a character: the map's switches and the actions work.
 const lbActive = () => logbook.state === "ok" && !!logbook.overview && !!logbook.overview.character;
 
@@ -564,7 +570,8 @@ function setSetting(name, value) {
       if (["record", "trail", "journey"].every((k) => typeof back[k] === "boolean")) {
         logbook.overview.settings = { record: back.record, trail: back.trail, journey: back.journey,
           kills: typeof back.kills === "boolean" ? back.kills : s.kills,
-          critters: typeof back.critters === "boolean" ? back.critters : s.critters };
+          critters: typeof back.critters === "boolean" ? back.critters : s.critters,
+          walk: typeof back.walk === "boolean" ? back.walk : s.walk };
       }
     }
     logbookView.settings();
@@ -577,7 +584,7 @@ function setSetting(name, value) {
 function forget(what) {
   enqueue(async () => {
     const r = await api("POST", "/api/logbook/forget", { what });
-    if (what !== "journey") { logbook.trail = {}; clearTrail(); drawTrailLayer(); }
+    if (what !== "journey") { logbook.trail = {}; clearTrail(); drawTrailLayer(); window.codexWalkRecord?.clear(); }
     if (what !== "trail") { logbook.events = []; logbook.more = true; logbook.complete = false; eventsChanged(); }
     toast({ trail: "Forgot the walked trail of this character.", journey: "Forgot the journey of this character.",
       all: "Forgot this character's whole logbook." }[what]);
@@ -672,7 +679,7 @@ function lbLayer(name) {
   };
 }
 function syncLayersRows() {
-  for (const id of ["trail", "journey"]) {
+  for (const id of ["trail", "ways", "journey"]) {
     const box = $(`layers-${id}`);
     if (box) box.closest("label").hidden = !lbActive();
   }

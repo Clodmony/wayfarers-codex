@@ -191,9 +191,25 @@ pub fn note(text: &str) -> String {
 
 /// Saves a report; gives its path as the player's system writes it.
 pub fn save(src: &Source, now_ms: u64, text: &str) -> std::io::Result<String> {
+    save_as(src, "report", "txt", now_ms, text)
+}
+
+/// Saves a walk record ([`crate::logbook::Recorder::record`]) beside them.
+pub fn save_walk(src: &Source, now_ms: u64, text: &str) -> std::io::Result<String> {
+    save_as(src, "walk", "json", now_ms, text)
+}
+
+fn save_as(
+    src: &Source,
+    what: &str,
+    end: &str,
+    now_ms: u64,
+    text: &str,
+) -> std::io::Result<String> {
+    let (start, end) = (format!("wayfarers-codex-{what}-"), format!(".{end}"));
     let dir = src.data_dir.join(REPORTS_DIR);
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("wayfarers-codex-report-{now_ms}.txt"));
+    let file = dir.join(format!("{start}{now_ms}{end}"));
     std::fs::write(&file, text)?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?
         .flatten()
@@ -201,7 +217,7 @@ pub fn save(src: &Source, now_ms: u64, text: &str) -> std::io::Result<String> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("wayfarers-codex-report-") && n.ends_with(".txt"))
+                .is_some_and(|n| n.starts_with(&start) && n.ends_with(&end))
         })
         .collect();
     old.sort();

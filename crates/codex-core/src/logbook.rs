@@ -25,9 +25,14 @@
 //!   `events.jsonl` (appended), `trail-<map>.bin` (appended, 16 bytes a
 //!   point), `totals.json` (written every 10 s while it changes) and
 //!   `settings.json`. Nothing here touches the game.
+//! - **The walk record** beside the trail ([`walk`]): the height, the ways
+//!   shown and the gates' flags, so that a walk can be checked against the
+//!   route network.
 
 pub mod catalog;
+mod city;
 pub mod preview;
+pub mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
@@ -250,9 +255,9 @@ impl Event {
 }
 
 /// The kinds of event, as the page filters them.
-pub const KINDS: [&str; 11] = [
+pub const KINDS: [&str; 13] = [
     "death", "pickup", "boss", "grace", "waypoint", "route", "map", "dungeon", "travel", "level",
-    "quest",
+    "quest", "door", "lift",
 ];
 
 /// What is shown and recorded (`settings.json`, per character).
@@ -269,6 +274,9 @@ pub struct Settings {
     /// counted, apart from the enemies (stage 37).
     #[serde(default = "yes")]
     pub critters: bool,
+    /// The walk record: height, doors and lifts, and the ways shown.
+    #[serde(default = "yes")]
+    pub walk: bool,
 }
 
 fn yes() -> bool {
@@ -283,6 +291,7 @@ impl Default for Settings {
             journey: true,
             kills: true,
             critters: true,
+            walk: true,
         }
     }
 }
@@ -296,6 +305,7 @@ pub struct SettingsChange {
     pub journey: Option<bool>,
     pub kills: Option<bool>,
     pub critters: Option<bool>,
+    pub walk: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -607,6 +617,11 @@ struct Book {
     trail: BTreeMap<MapName, Pieces>,
     /// Trail records not written yet: map, point (`None`: a new piece).
     trail_pending: Vec<(MapName, Option<TrailPoint>)>,
+    walk: walk::Walk,
+    /// The heights of the last seconds, and a lift beside the player that
+    /// moved: it was ridden when they went up or down with it.
+    heights: std::collections::VecDeque<(u64, f32)>,
+    lift: Option<(u64, u32)>,
     dirty: bool,
     saved_at: u64,
     problem: Option<String>,
@@ -644,7 +659,9 @@ struct Book {
     kills_seen: Option<u32>,
     level_seen: Option<u32>,
     /// Region cache: map, cell and region.
-    region_cache: Option<(MapName, i32, i32, bool, Option<String>)>,
+    /// The names of Leyndell put right ([`city`]).
+    city: city::Check,
+    region_cache: Option<(MapName, i32, i32, bool, bool, Option<String>)>,
 }
 
 /// The logbook of the character in the game: readings in, events,
@@ -756,6 +773,7 @@ impl Recorder {
         s.journey = change.journey.unwrap_or(s.journey);
         s.kills = change.kills.unwrap_or(s.kills);
         s.critters = change.critters.unwrap_or(s.critters);
+        s.walk = change.walk.unwrap_or(s.walk);
         if let Some(dir) = &b.dir {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let text = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
@@ -767,6 +785,9 @@ impl Recorder {
             b.anchor = None;
             b.trail_break = true;
             b.away = None;
+        }
+        if !(s.record && s.walk) {
+            b.walk.end();
         }
         b.settings = s;
         Ok(s)
@@ -789,7 +810,10 @@ impl Recorder {
             for m in MapName::ALL {
                 remove(&b.dir, &format!("trail-{}.bin", m.as_str()))?;
                 b.held.remove(&format!("trail-{}.bin", m.as_str()));
+                remove(&b.dir, &walk::file(m))?;
             }
+            remove(&b.dir, walk::WAYS)?;
+            b.walk.forget();
             b.trail.clear();
             b.trail_pending.clear();
             b.trail_last = None;
@@ -797,6 +821,7 @@ impl Recorder {
         }
         if matches!(what, "journey" | "all") {
             remove(&b.dir, "events.jsonl")?;
+            remove(&b.dir, city::OLD_EVENTS)?;
             b.held.remove("events.jsonl");
             b.events.clear();
         }
@@ -894,7 +919,182 @@ impl Recorder {
     }
 }
 
+/// What opened or moved beside the player ([`Recorder::gate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateSeen {
+    /// What it was, as the line of the timeline has it ("a door").
+    Opened(&'static str),
+    /// A lift went to its other stop.
+    Moved,
+}
+
+impl Recorder {
+    /// Whether the walk record is kept.
+    pub fn walking(&self) -> bool {
+        (self.book.as_ref()).is_some_and(|b| b.settings.record && b.settings.walk)
+    }
+
+    /// A gate opened or a lift moved beside the player.
+    pub fn gate(&mut self, id: u32, seen: GateSeen, now: u64) {
+        let Some(b) = self
+            .book
+            .as_mut()
+            .filter(|b| b.settings.record && b.settings.walk)
+        else {
+            return;
+        };
+        match seen {
+            GateSeen::Opened(what) => {
+                let e = Event::new(now, "door", &b.spot)
+                    .what(what)
+                    .id(id.to_string());
+                b.push(e);
+            }
+            GateSeen::Moved => b.lift = Some((now, id)),
+        }
+    }
+
+    /// A line for the ways file: a way shown, or the gates' flags.
+    pub fn way(&mut self, line: &serde_json::Value) {
+        if let Some(b) = self
+            .book
+            .as_mut()
+            .filter(|b| b.settings.record && b.settings.walk)
+        {
+            b.walk.line(line);
+        }
+    }
+
+    fn walk_bytes(&mut self, name: &str) -> Vec<u8> {
+        let Some(b) = self.book.as_mut() else {
+            return Vec::new();
+        };
+        b.save(b.saved_at);
+        (b.dir.as_ref())
+            .and_then(|d| std::fs::read(d.join(name)).ok())
+            .unwrap_or_default()
+    }
+
+    /// The walk on one map since `since`, with the height.
+    pub fn walk(&mut self, map: MapName, since: u64) -> Vec<Vec<walk::WalkPoint>> {
+        walk::read(&self.walk_bytes(&walk::file(map)), since)
+    }
+
+    /// The ways shown and the gates' flags since `since`.
+    pub fn ways(&mut self, since: u64) -> Vec<serde_json::Value> {
+        walk::read_lines(&self.walk_bytes(walk::WAYS), since)
+    }
+
+    /// The walk record since `since` as one text to hand on. It says no
+    /// name and no time of day: the times count from its start.
+    pub fn record(&mut self, since: u64, version: &str) -> Option<String> {
+        use serde_json::{Value, json};
+        let mut maps: Vec<_> = MapName::ALL.map(|m| (m, self.walk(m, since))).into();
+        maps.retain(|m| !m.1.is_empty());
+        let start = maps.iter().flat_map(|m| &m.1).map(|p| p[0].t).min()?;
+        let rel = |t: u64| t.saturating_sub(start) as f64 / 1000.;
+        let round = |v: f32| (f64::from(v) * 10.).round() / 10.;
+        let walk: serde_json::Map<String, Value> = (maps.iter())
+            .map(|(m, pieces)| {
+                let point = |p: &walk::WalkPoint| {
+                    let [x, y, h] = p.at.map(round);
+                    json!([(rel(p.t) * 10.).round() / 10., x, y, h, p.marks])
+                };
+                let all = pieces
+                    .iter()
+                    .map(|p| p.iter().map(point).collect::<Vec<_>>());
+                (m.as_str().to_string(), json!(all.collect::<Vec<_>>()))
+            })
+            .collect();
+        let mut ways = self.ways(start);
+        for w in &mut ways {
+            w["t"] = json!(rel(w["t"].as_u64().unwrap_or(start)));
+        }
+        const TOLD: [&str; 7] = ["death", "pickup", "boss", "grace", "travel", "door", "lift"];
+        let events = (self.book.as_ref()?.events.iter())
+            .filter(|e| e.t >= start && TOLD.contains(&e.kind.as_str()))
+            .map(|e| json!([rel(e.t), e.kind, e.id, e.map, e.x, e.y]));
+        // A line each for the walk's maps, the events and the ways.
+        let lines = |v: Vec<String>| v.join(",\n");
+        Some(format!(
+            "{{\"walk_record\":1,\"version\":{},\n\"walk\":{{\n{}\n}},\n\"events\":[\n{}\n],\n\"ways\":[\n{}\n]}}\n",
+            json!(version),
+            lines(
+                walk.iter()
+                    .map(|(k, v)| format!("{}:{v}", json!(k)))
+                    .collect()
+            ),
+            lines(events.map(|e| e.to_string()).collect()),
+            lines(ways.iter().map(Value::to_string).collect()),
+        ))
+    }
+}
+
+/// A lift was ridden when the player went this far up or down...
+const LIFT_M: f32 = 3.0;
+/// ... within this time before or after it moved.
+const LIFT_MS: u64 = 20_000;
+
 impl Book {
+    /// The walk record's reading: the place with its height, and whether the
+    /// lift that moved took the player along.
+    fn walk_step(&mut self, p: &Position, mounted: bool) -> bool {
+        let here = (p.walking()).filter(|_| p.status == Status::Tracking && !p.settling);
+        let (Some(w), Some(g), true) =
+            (here, &p.global, self.settings.record && self.settings.walk)
+        else {
+            if p.status == Status::NoPlayer || !self.settings.record || !self.settings.walk {
+                self.walk.end();
+                self.heights.clear();
+                self.lift = None;
+            }
+            return false;
+        };
+        let inside = p.inside.is_some() && !p.map.is_some_and(|m| m.live);
+        let marks = if mounted { walk::MOUNTED } else { 0 } | if inside { walk::INSIDE } else { 0 };
+        let t = p.unix_ms;
+        let at = [w.x, w.y, g.y];
+        self.walk.add(w.name, walk::WalkPoint { t, at, marks });
+        if self
+            .heights
+            .back()
+            .is_none_or(|b| t.saturating_sub(b.0) >= 500)
+        {
+            self.heights.push_back((t, g.y));
+        }
+        while (self.heights.front()).is_some_and(|f| t.saturating_sub(f.0) > LIFT_MS) {
+            self.heights.pop_front();
+        }
+        let Some((at, id)) = self.lift else {
+            return false;
+        };
+        if t.saturating_sub(at) > LIFT_MS {
+            self.lift = None;
+            return false;
+        }
+        // Told once the ride is over: no change of height for two seconds.
+        let still = |&(_, h): &(u64, f32)| (h - g.y).abs() < 0.2;
+        if !self.heights.iter().rev().take(4).all(still) {
+            return false;
+        }
+        let Some(from) = (self.heights.iter()).max_by(|a, b| {
+            let d = |h: &(u64, f32)| (h.1 - g.y).abs();
+            d(a).total_cmp(&d(b))
+        }) else {
+            return false;
+        };
+        let up = g.y - from.1;
+        if up.abs() < LIFT_M {
+            return false;
+        }
+        self.lift = None;
+        let e = Event::new(t, "lift", &self.spot)
+            .what(if up > 0. { "up" } else { "down" })
+            .id(id.to_string());
+        self.push(e);
+        true
+    }
+
     fn open(
         root: Option<&Path>,
         who: &Character,
@@ -910,6 +1110,9 @@ impl Book {
             events: Vec::new(),
             trail: BTreeMap::new(),
             trail_pending: Vec::new(),
+            walk: Default::default(),
+            heights: Default::default(),
+            lift: None,
             dirty: false,
             saved_at: now,
             problem: None,
@@ -938,6 +1141,7 @@ impl Book {
             deaths_seen: None,
             kills_seen: None,
             level_seen: None,
+            city: city::Check::default(),
             region_cache: None,
         };
         if let Some(dir) = &dir {
@@ -1195,6 +1399,8 @@ impl Book {
             self.trail_break = true;
         }
 
+        changed |= self.walk_step(p, live.is_some_and(|l| l.mounted));
+
         // Another map, another dungeon.
         if let Some(w) = walking {
             if self.map.is_some_and(|m| m != w.name) && record {
@@ -1230,6 +1436,7 @@ impl Book {
         if let Some(flags) = r.flags {
             changed |= self.flags_step(flags, t, cat, log);
         }
+        changed |= self.city_step(r, cat, log);
         if let Some(routes) = r.routes {
             changed |= self.routes_step(routes, t);
         }
@@ -1253,17 +1460,28 @@ impl Book {
         let m = p.walking().or(p.map)?;
         let (cx, cy) = ((m.x / 64.0).floor() as i32, (m.y / 64.0).floor() as i32);
         let inside = p.inside.is_some();
-        if let Some((cm, x, y, i, r)) = &self.region_cache
+        let ash = self.ash(p);
+        if let Some((cm, x, y, i, a, r)) = &self.region_cache
             && *cm == m.name
             && *x == cx
             && *y == cy
             && *i == inside
+            && *a == ash
         {
             return r.clone();
         }
-        let r = cat.region_at(m.name, m.x, m.y);
-        self.region_cache = Some((m.name, cx, cy, inside, r.clone()));
+        let r = cat.region_at(m.name, m.x, m.y, ash);
+        self.region_cache = Some((m.name, cx, cy, inside, ash, r.clone()));
         r
+    }
+
+    /// Whether Leyndell stands as the Ashen Capital: by the block the
+    /// player is in, elsewhere by the world's flag.
+    fn ash(&self, p: &Position) -> bool {
+        match BlockId::parse(&p.block) {
+            Some(b) if b.area() == 11 => b.block() == 5,
+            _ => (self.flags.as_ref()).is_some_and(|f| f.binary_search(&ASH_FLAG).is_ok()),
+        }
     }
 
     /// The kills the DLL saw since the last reading: counted by kind and
@@ -1423,7 +1641,7 @@ impl Book {
                     self.away = Some((self.spot.clone(), a, true));
                     self.trail_break = true;
                     self.anchor = Some(here);
-                    changed |= self.travel(here, cat);
+                    changed |= self.travel(here, self.ash(p), cat);
                 } else if d >= MIN_STEP_M {
                     let fall = match (a.h, here.h) {
                         (Some(h0), Some(h1)) => h0 - h1 > 2.0 && h0 - h1 > 1.5 * d,
@@ -1445,11 +1663,11 @@ impl Book {
                 // Another map or in or out of a dungeon: a lift, a door.
                 self.away = Some((self.spot.clone(), a, false));
                 self.anchor = Some(here);
-                changed |= self.travel(here, cat);
+                changed |= self.travel(here, self.ash(p), cat);
             }
             None => {
                 self.anchor = Some(here);
-                changed |= self.travel(here, cat);
+                changed |= self.travel(here, self.ash(p), cat);
             }
         }
         self.loading = false;
@@ -1499,7 +1717,7 @@ impl Book {
     /// After a load screen or a warp: a travel when the player is far
     /// from where they were and did not die just before (that is a
     /// respawn). Another map without either (a lift) is no travel.
-    fn travel(&mut self, here: Anchor, cat: &Catalog) -> bool {
+    fn travel(&mut self, here: Anchor, ash: bool, cat: &Catalog) -> bool {
         let Some((from, a, loaded)) = self.away.take() else {
             return false;
         };
@@ -1519,7 +1737,7 @@ impl Book {
             .spot
             .map
             .zip(self.spot.x.zip(self.spot.y))
-            .and_then(|(m, (x, y))| cat.grace_near(m, x, y, GRACE_LANDING_M))
+            .and_then(|(m, (x, y))| cat.grace_near(m, x, y, GRACE_LANDING_M, ash))
         {
             e.what = g.name.clone();
             e.id = Some(g.id.clone());
@@ -1731,12 +1949,19 @@ impl Book {
             self.dirty = false;
             return;
         };
-        if self.trail_pending.is_empty() && !self.dirty && self.held.is_empty() {
+        if self.trail_pending.is_empty()
+            && self.walk.is_empty()
+            && !self.dirty
+            && self.held.is_empty()
+        {
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.problem = Some(format!("{}: {e}", dir.display()));
             return;
+        }
+        if let Err(e) = self.walk.save(&dir) {
+            self.problem = Some(e);
         }
         let mut by_map: BTreeMap<MapName, Vec<u8>> = BTreeMap::new();
         for (m, pt) in self.trail_pending.drain(..) {
@@ -2035,6 +2260,9 @@ fn critter_counts(rows: &BTreeMap<i32, ParamKills>) -> CritterCounts {
     }
     c
 }
+
+/// The game's flag for Leyndell being the Ashen Capital.
+const ASH_FLAG: u32 = 300;
 
 /// The small dungeon the player is in (`m31_03`), from the block.
 fn small_dungeon(p: &Position) -> Option<String> {

@@ -263,6 +263,10 @@ pub fn player_entries(profile: &[u8], coop: bool) -> Entries {
     let mut out = Entries::default();
     let mut top = String::new();
     for s in &tables[0].statements {
+        // Ours since 0.6.0: the shipped profiles switch Arxan off.
+        if value_of(s, "disable_arxan").is_some_and(|v| v.trim() == "true") {
+            continue;
+        }
         match value_of(s.trim_start_matches([' ', '\t']), "profileVersion")
             .filter(|_| s.trim_start_matches([' ', '\t']).starts_with('p'))
         {
@@ -629,6 +633,17 @@ mod tests {
         for (text, coop) in [(SHIPPED, false), (SHIPPED_COOP, true)] {
             assert_eq!(player_entries(text.as_bytes(), coop), Entries::default());
         }
+    }
+
+    #[test]
+    fn the_arxan_line_is_ours_only_as_shipped() {
+        let with = |v: &str| format!("profileVersion = \"v1\"\ndisable_arxan = {v}\n");
+        assert_eq!(
+            player_entries(with("true").as_bytes(), false),
+            Entries::default()
+        );
+        let changed = player_entries(with("false").as_bytes(), false);
+        assert_eq!(changed.not_carried, ["disable_arxan = false"]);
     }
 
     #[test]

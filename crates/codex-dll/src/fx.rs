@@ -30,7 +30,8 @@ use pelite::pe64::{Pe, PeView};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 /// The Guidance of Grace: the thin golden rays the event scripts attach to
-/// the dummy asset at a grace.
+/// the dummy asset at a grace (test runs count them).
+#[cfg(feature = "game-tests")]
 pub const GUIDANCE_RAYS: i32 = 6400;
 
 /// The guidance's light without a way of its own: ribbons, sparkles and

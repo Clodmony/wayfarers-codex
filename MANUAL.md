@@ -128,8 +128,8 @@ phone shows the time itself.
   a spot for what happened there, click to go there; every chart has
   its values as a table, times in your device's time zone); **the
   journey** (picked up, died, defeated, lit, reached, made a route,
-  entered a map or a dungeon, fast travel, level up, quest steps),
-  newest first, by day, with time, kind, region and cause, filtered by
+  entered a map or a dungeon, fast travel, level up, quest steps, doors
+  opened, lifts ridden), newest first, by day, with time, kind, region and cause, filtered by
   kind (kept in this browser), with **Show on map ↗**: the event's map,
   centred on it, with a popup and **Return to logbook** back to the same
   row; and **keep what matters** (the settings below). A dash means not
@@ -142,7 +142,9 @@ phone shows the time itself.
   switched in the map's Layers box ("Your trail", "Journey") and in the
   logbook, which also picks the kinds of markers (at first deaths,
   bosses, graces, dungeons, level ups and quest steps; "Deaths only" in
-  one click). There too: **Record this character's journey** (on or
+  one click). Point at the trail to see the height you were at.
+  **Suggested ways** in the Layers box (off at first) draws the ways the
+  mod showed you, red where one ended at something closed. There too: **Record this character's journey** (on or
   off; what was recorded stays) and **Forget trail…**, **Forget
   events…** and **Forget this character's logbook…**, each asking first
   and saying what goes and what stays.
@@ -191,9 +193,10 @@ phone shows the time itself.
   waypoint, its distance and direction (or its map, when it is on another
   one), and waypoints tick off when you get within the reach distance on
   their map. A waypoint on what an enemy carries leads to the ground near
-  that enemy, not up to its perch; once you are there no way is shown any
-  more and the bar says "Dropped by an enemy here",
-  and how far above or below you when it is on another floor: look for it.
+  that enemy, not up to its perch; once you are there the bar says
+  "Dropped by an enemy here", and how far above or below you when it is on
+  another floor: look for it. Ten Teardrop Scarabs are invisible until you
+  hit them: the bar says so, and their glowing footprints show where they run.
   It ticks off when you pick the item up. A later waypoint's item right
   beside you is led to first, but never before the place you died or a
   waypoint you put first yourself ("Make next", or moved up in the list).
@@ -655,7 +658,7 @@ phone shows the time itself.
     names of NPCs, items and places in them are your game's.
 - **Guide tab:** the way to the next waypoint shown inside the game (see
   below): on or off, the style (drawn guide, grace light or both), the
-  grace light as a line or as rays and how bright it is, which parts of
+  grace light as a flow or as a line and how bright it is, which parts of
   the drawn guide, its colour,
   and for which walks a Site of Grace is suggested for fast travel.
 - **Co-op partners (Seamless Co-op; experimental):** in the **Position**
@@ -737,6 +740,17 @@ the version and the place filled in, and you attach the file there. The
 newest 20 reports are kept in `wayfarers_codex/reports`. Phones and tablets
 do not show the button, as the log is on the PC.
 
+## Share a walk
+
+The logbook records where you walk with heights, the doors you open, the
+lifts you ride and the ways the mod suggested. That shows where a route is
+wrong or missing. To help, open the logbook on the PC the game runs on, go
+to **Settings** and press **Share a walk…**: pick how much, look at what the
+file says, save it, and add it to the form on GitHub. Your character's name,
+your save and your Steam account are not in it, and nothing is sent by
+itself. "Record heights, doors, lifts and suggested ways" switches the
+recording off.
+
 ## Check for updates
 
 When the game starts, the page asks GitHub for the number of the newest
@@ -779,9 +793,9 @@ The tall light pillars of earlier versions are gone, in every style. An old
 
 **Path shown ahead** sets how much of the path you see in the game.
 Choose 5, 10, 20, 30, 40, 60, 80, 150, 300 or 500 m. **Style default** is
-300 m for Flow, 60 m for Line and drawn dashes, and 80 m for Rays; more than
+300 m for Flow and 60 m for Line and drawn dashes; more than
 80 m is for Flow only, and its lights stand further apart in the distance.
-This sets where rays start. Their light can travel farther. The setting is saved under
+The setting is saved under
 `[guide]` as `path_ahead_m` in `config.toml`. A missing value or 0
 keeps the style defaults. At short distances the lights can stand
 closer together so you still see the way.
@@ -839,26 +853,23 @@ What the grace light is drawn as, you choose on the Guide tab:
   run faster and further apart. Subtle has fewer of them on the same way.
 - **Line:** points of gold every few metres whose light runs together
   into one band on the ground (the default until 0.4.2).
-- **Rays:** the look until 0.3.2: the thin rays a Site of Grace sends
-  out, standing along the way every 14 m and reaching into the sky. They
-  show from further away, and less as a way to follow.
+
+The Rays of 0.5.9 and before are gone: whoever chose them gets Flow.
 
 And how bright it is:
 
 - **Brighter by day (the default):** clear while it is day in the game,
   subtle at night. It follows the game's clock and changes over dawn
   (05:30 to 06:30) and dusk (18:00 to 19:00), little by little.
-- **Clear:** a light every 3 m: a strong band that stands out in
-  daylight. (As rays: six ray effects in one at each place.)
-- **Subtle:** a light every 6 m: pools of gold with darker ground
-  between, plenty at night and gentle by day. (As rays: one thin ray at
-  each place.)
+- **Clear:** more lights, closer together: one every 8 m in Flow, every
+  3 m in Line.
+- **Subtle:** fewer lights: one every 11 m in Flow, every 6 m in Line,
+  gentle by day.
 
 **Grace light height** sets how high the light starts above the ground.
 Choose **0.2, 0.5, 0.8 or 1.2 m** on the Guide tab. The default is **1.2 m**,
 including after an update. A lower setting can help if nearby lights
-block your view. The change takes effect while you play, for Flow, Line
-and Rays. The light follows steps more evenly and dips under low ceilings.
+block your view. The change takes effect while you play. The light follows steps more evenly and dips under low ceilings.
 
 **Both:** the drawn guide with the golden light along it.
 
@@ -1037,7 +1048,7 @@ mod on its first start:
 | `state.json` | The route you follow. |
 | `config.toml` | Settings (`[lan] enabled`, `[coop] share = true` when you share with co-op partners, the item categories hidden on the map and `follow_mods = false` when mods are not followed under `[items]`, the guide's under `[guide]`, with `style = "drawn"`, `"grace"` or `"both"`, `brightness = "day"`, `"clear"` or `"subtle"`, and `height_m = 1.2`, `[explored] record = false` when the explored map is not recorded, and `[travel] button = false` when "Travel here" is hidden). |
 | `explored/` | The explored map, one file per character (`slot<n>-<number>.json`: the save slot and a number made from the name; the name is inside, to show it), a few KB each. |
-| `logbook/` | The logbook, one folder per character (named as the explored map's files): `events.jsonl` (what happened, a line each), `trail-<map>.bin` (where you went), `totals.json` (the statistics) and `settings.json`. A whole playthrough stays a few MB. |
+| `logbook/` | The logbook, one folder per character (named as the explored map's files): `events.jsonl` (what happened, a line each), `trail-<map>.bin` (where you went), `walk-<map>.bin` and `ways.jsonl` (the same with heights, and the ways the mod suggested), `totals.json` (the statistics) and `settings.json`. A whole playthrough stays a few MB. |
 | `profile-mods/` | A copy of the mods you added to `wayfarers-codex.me3` and `wayfarers-codex-coop.me3` (their `[[packages]]` and `[[natives]]` entries), one text file for each profile, updated on every start. When a new release's zip has replaced a profile, the mod puts the entries back from here and the page asks for a restart. Edit the profile, not these files. Removed with the mod when you uninstall it. |
 | `coop/` | The routes followed together with co-op partners, one file each. A partner’s Steam ID is not in it, only a number made from it. |
 | `devices.json` | Paired phones and tablets (no passwords, only a fingerprint of each device's key). |

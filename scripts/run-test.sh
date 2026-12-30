@@ -1163,6 +1163,8 @@ path = '$MODS'
 fi
 cat > "$RUN/test.me3" << EOF
 profileVersion = "v1"
+# As in the shipped profiles.
+disable_arxan = true
 savefile = "$TEST_SAVE"
 
 [[supports]]
@@ -1675,11 +1677,9 @@ v["place"]=int(sys.argv[1]); print(json.dumps(v))' "$current" >> "$RUN/paths.out
       game_shot "$RUN/guide_${gphase}_b.png"
       shot2_done=$gphase
     fi
-    # A look of the grace light: a row of screenshots once its rays stand
-    # (they pulse; scripts/ray-contrast.py compares the rows).
     # A "burst" phase: ten shots, to see whether a frame differs from the next.
-    if [[ $gphase == @(look|burst)* && $gphase != "${burst_done:-}" && $(field frames <<< "$gt") -ge 240 ]]; then
-      for i in $(seq 1 "$([[ $gphase == burst* ]] && echo 10 || echo 5)"); do
+    if [[ $gphase == burst* && $gphase != "${burst_done:-}" && $(field frames <<< "$gt") -ge 240 ]]; then
+      for i in $(seq 1 10); do
         game_shot "$RUN/guide_${gphase}_s$i.png"
         sleep 0.3
       done
@@ -2396,7 +2396,7 @@ except Exception:
     r = {}
 ph = {p["name"]: p for p in r.get("phases", [])}
 checks = "ahead" in ph
-CAP = 48  # codex_core::grace::CAP (the rays); the line's is 32 (codex_core::line::CAP)
+CAP = 32  # codex_core::line::CAP
 FLOW_CAP = 96  # FLOW_HELD in codex-dll's guide.rs: the flowing lights with those still fading
 def check(ok, text):
     print(("PASS" if ok else "FAIL") + "  " + text)
@@ -2735,7 +2735,7 @@ check(stats.get("goods_not_in_game") == [17000] and stats.get("treasures_without
       and not any(i["name"].startswith("Item ") and i["t"] == 1 for e in f.get("entries") or [] for i in e["items"]),
       f"goods without a param row and a name are left out: {stats.get('goods_not_in_game')}")
 areas = {a["id"]: a["name"] for a in f.get("areas") or []}
-check(f.get("format") == 23 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
+check(f.get("format") == 24 and areas.get("m10_00") == "Stormveil Castle" and areas.get("m14_00") == "Academy of Raya Lucaria" and len(areas) >= 20,
       f"areas: {len(areas)} blocks with a layout of their own and a name (m10_00: {areas.get('m10_00')})")
 ms = f.get("merchants") or []
 shops = {s["id"]: s for s in f.get("shops") or []}

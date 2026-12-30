@@ -1,0 +1,22 @@
+name: Share a walk
+description: A walk from your logbook, to correct and add routes.
+labels: [walk]
+body:
+  - type: textarea
+    id: file
+    attributes:
+      label: The file
+      description: Drag the file the mod saved in here (wayfarers-codex-walk-….json).
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Anything to look at (optional)
+      description: A place where the route was wrong, or a way the mod did not know.
+  - type: input
+    id: version
+    attributes:
+      label: Wayfarer’s Codex version
+    validations:
+      required: true
